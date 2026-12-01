@@ -21,6 +21,7 @@ export default function Navbar({
   aiQuota = { used: 0, limit: 25 },
   theme = 'light',
   onToggleTheme,
+  dueReviewCount = 0,
 }) {
   const [showNotifications, setShowNotifications] = useState(false);
   const [showProfileMenu, setShowProfileMenu] = useState(false);
@@ -58,7 +59,7 @@ export default function Navbar({
             </div>
             <div>
               <span className="font-extrabold text-lg tracking-tight text-slate-900 dark:text-slate-100">
-                Cogniar<span className="text-indigo-600 dark:text-indigo-400">.AI</span>
+                cognira<span className="text-indigo-600 dark:text-indigo-400">AI</span>
               </span>
               <p className="text-[11px] text-slate-500 dark:text-slate-400 font-medium hidden sm:block">
                 Learning Workspace
@@ -139,8 +140,10 @@ export default function Navbar({
                 aria-label="Notifications"
               >
                 <Bell className="w-4 h-4" />
-                {unreadCount > 0 && (
-                  <span className="absolute top-1.5 right-1.5 w-2 h-2 bg-indigo-600 rounded-full ring-2 ring-white dark:ring-slate-900" />
+                {(unreadCount > 0 || dueReviewCount > 0) && (
+                  <span className="absolute -top-0.5 -right-0.5 min-w-[16px] h-4 px-1 bg-indigo-600 text-white text-[10px] font-bold rounded-full flex items-center justify-center ring-2 ring-white dark:ring-slate-900">
+                    {dueReviewCount > 0 ? dueReviewCount : unreadCount}
+                  </span>
                 )}
               </button>
 

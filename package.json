@@ -1,5 +1,5 @@
 {
-  "name": "l_m_s",
+  "name": "cogniraai-lms",
   "private": true,
   "version": "0.1.0",
   "type": "module",
@@ -13,6 +13,7 @@
     "@supabase/supabase-js": "^2.120.0",
     "@tailwindcss/vite": "^4.3.5",
     "lucide-react": "^1.84.0",
+    "mongodb": "^7.9.1",
     "pdfjs-dist": "^5.6.205",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",

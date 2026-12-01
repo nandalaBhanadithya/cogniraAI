@@ -109,6 +109,7 @@ export default function TeacherStudio({
 
     let extractedText = transcriptExcerpt;
     let pageCount = 0;
+    let pdfBase64 = null;
 
     if (isFileObj && isPdf) {
       try {
@@ -117,6 +118,15 @@ export default function TeacherStudio({
         pageCount = pdfResult.pageCount;
         setPdfStats({ pageCount: pdfResult.pageCount });
         setTranscriptExcerpt(pdfResult.text);
+
+        if (fileOrName.size <= 4 * 1024 * 1024) {
+          pdfBase64 = await new Promise((resolve) => {
+            const reader = new FileReader();
+            reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : null);
+            reader.onerror = () => resolve(null);
+            reader.readAsDataURL(fileOrName);
+          });
+        }
       } catch {
         setGuardrailAlert('Unable to parse PDF text. Please ensure the PDF is not password-protected.');
         setUploadStage('idle');
@@ -135,7 +145,7 @@ export default function TeacherStudio({
 
     const actionToRun =
       isPdf || (extractedText && extractedText.length > 300)
-        ? 'generate_pdf_quiz'
+        ? 'process_pdf_material'
         : 'teacher_process';
 
     const aiData = await executeAiAction(actionToRun, {
@@ -162,11 +172,16 @@ export default function TeacherStudio({
       return;
     }
 
-    const chapters = aiData.chapters || [
-      { time: '00:00', title: 'Core Concepts & Overview' },
-      { time: '08:30', title: 'Key Examples & Edge Cases' },
-      { time: '16:15', title: 'Summary & Practice Review' },
+    const topicIndex = aiData.topicIndex || [
+      {
+        sectionTitle: `${fileName.replace(/\.[^/.]+$/, '')} — Core Concepts`,
+        pageRef: 'Pages 1–3',
+        importance: 'High',
+        keyConcepts: ['Core Principles', 'Applied Reasoning'],
+        highlightSnippet: 'Key architectural principles and boundary conditions extracted from your PDF.',
+      },
     ];
+    const chapters = aiData.chapters || [];
 
     const generatedQuestions = aiData.questions || [];
     const fallbackQuizzes = aiData.quizzes || [];
@@ -175,12 +190,18 @@ export default function TeacherStudio({
       const matRes = await saveCourseMaterial({
         title: fileName.replace(/\.[^/.]+$/, ''),
         subject: 'Course Curriculum',
+        sourceType: isPdf ? 'pdf' : 'video',
+        pageCount: pageCount || 10,
         extractedText: (extractedText || fileName).slice(0, MAX_PDF_ACADEMIC_CHARS),
-        chapters,
+        topicIndex,
+        pdfBase64,
+        fileName,
+        mimeType: isFileObj ? fileOrName.type || 'application/pdf' : 'application/pdf',
       });
       if (matRes?.data) {
         const quizRes = await saveQuiz({
           materialId: matRes.data.id,
+          title: fileName.replace(/\.[^/.]+$/, ''),
           difficultyTarget: '5-8/10',
           questions: generatedQuestions,
         });
@@ -200,6 +221,8 @@ export default function TeacherStudio({
       duration: pageCount ? `${pageCount} pages` : '42m',
       status: 'Ready',
       dateUploaded: 'Just now',
+      isPdf: isPdf || topicIndex.length > 0,
+      topicIndex,
       chapters,
       questions: generatedQuestions,
       quizzes: fallbackQuizzes,
@@ -428,17 +451,44 @@ export default function TeacherStudio({
                 <div className="p-4 rounded-2xl bg-white dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700 space-y-2">
                   <span className="text-xs font-bold text-slate-800 dark:text-slate-200 flex items-center space-x-1.5">
                     <Layers className="w-3.5 h-3.5 text-indigo-500" />
-                    <span>Chapters</span>
+                    <span>
+                      {generatedAiResult.topicIndex?.length > 0
+                        ? 'Document Concept Index'
+                        : 'Video Chapters'}
+                    </span>
                   </span>
-                  {generatedAiResult.chapters.map((ch, idx) => (
-                    <div
-                      key={idx}
-                      className="flex items-center justify-between text-xs p-2 rounded-xl bg-slate-50 dark:bg-slate-900/60"
-                    >
-                      <span className="font-medium text-slate-800 dark:text-slate-200">{ch.title}</span>
-                      <span className="font-mono text-indigo-600 dark:text-indigo-400">{ch.time}</span>
-                    </div>
-                  ))}
+                  {generatedAiResult.topicIndex?.length > 0
+                    ? generatedAiResult.topicIndex.map((sec, idx) => (
+                        <div
+                          key={idx}
+                          className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-900/60 space-y-1 text-xs"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-semibold text-slate-800 dark:text-slate-200">
+                              {sec.sectionTitle}
+                            </span>
+                            <span className="font-mono text-[11px] text-indigo-600 dark:text-indigo-400 shrink-0">
+                              {sec.pageRef}
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                            {sec.highlightSnippet}
+                          </p>
+                        </div>
+                      ))
+                    : generatedAiResult.chapters.map((ch, idx) => (
+                        <div
+                          key={idx}
+                          className="flex items-center justify-between text-xs p-2 rounded-xl bg-slate-50 dark:bg-slate-900/60"
+                        >
+                          <span className="font-medium text-slate-800 dark:text-slate-200">
+                            {ch.title}
+                          </span>
+                          <span className="font-mono text-indigo-600 dark:text-indigo-400">
+                            {ch.time}
+                          </span>
+                        </div>
+                      ))}
                 </div>
 
                 <div className="p-4 rounded-2xl bg-white dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700 space-y-2">

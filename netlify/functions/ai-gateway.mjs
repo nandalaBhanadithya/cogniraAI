@@ -15,10 +15,11 @@ const ALLOWED_ACTIONS = new Set([
   'teacher_process',
   'admin_search',
   'generate_pdf_quiz',
+  'process_pdf_material',
 ]);
 
 const SYSTEM_INSTRUCTION =
-  'You are Cogniar.AI, a strictly scoped educational assistant for an online Learning Management System. You ONLY process academic lecture transcripts, course quizzes, study notes, and educational seminar records. REFUSE any request unrelated to education, including personal photo analysis, image generation prompts, creative fiction, coding unrelated to coursework, personal data extraction, or general web chat. If a prompt violates this scope, immediately return JSON: {"blocked": true, "reason": "Request outside Cogniar.AI academic scope."}.';
+  'You are cogniraAI, a strictly scoped educational assistant for an online Learning Management System. You ONLY process academic lecture transcripts, course quizzes, study notes, and educational seminar records. REFUSE any request unrelated to education, including personal photo analysis, image generation prompts, creative fiction, coding unrelated to coursework, personal data extraction, or general web chat. If a prompt violates this scope, immediately return JSON: {"blocked": true, "reason": "Request outside cogniraAI academic scope."}.';
 
 // In-memory sliding-window rate limiter per IP
 // Note: Resets on cold starts; provides burst protection per warm container
@@ -173,20 +174,27 @@ function getSchemaForAction(action) {
       };
 
     case 'generate_pdf_quiz':
+    case 'process_pdf_material':
       return {
         type: Type.OBJECT,
         properties: {
           blocked: { type: Type.BOOLEAN },
           reason: { type: Type.STRING },
-          chapters: {
+          topicIndex: {
             type: Type.ARRAY,
             items: {
               type: Type.OBJECT,
               properties: {
-                time: { type: Type.STRING },
-                title: { type: Type.STRING },
+                sectionTitle: { type: Type.STRING },
+                pageRef: { type: Type.STRING },
+                importance: { type: Type.STRING },
+                keyConcepts: {
+                  type: Type.ARRAY,
+                  items: { type: Type.STRING },
+                },
+                highlightSnippet: { type: Type.STRING },
               },
-              required: ['time', 'title'],
+              required: ['sectionTitle', 'pageRef', 'importance', 'keyConcepts', 'highlightSnippet'],
             },
           },
           questions: {
@@ -266,13 +274,11 @@ function buildUserPrompt(action, payload) {
     case 'admin_search':
       return `Extract up to 4 academic seminar search keywords and a 1-sentence executive summary for matching historical LMS workshop records.\n\nAdmin Query: ${query}`;
     case 'generate_pdf_quiz':
+    case 'process_pdf_material':
       return `From the academic PDF text below, generate:
-1) 3-4 concise chapters (time mm:ss and title).
+1) A Structured Document Concept Index (topicIndex) with 3-4 sections. NEVER use video timestamps like 03:15; use page references like "Pages 1-3" or "Page 4", importance ("High" | "Core" | "Review"), 2-3 keyConcepts, and a concise highlightSnippet.
 2) Exactly 6 high-rigor Multiple Choice Questions (q1..q6) rated 5 to 8 out of 10 in cognitive complexity (application, edge-case analysis, multi-step reasoning; ZERO trivial rote definitions).
-Each question MUST have 4 plausible options, correct_index (0-3), and rich metadata:
-- concept_tag, subtopic, difficulty_score (5-8), bloom_level (Apply|Analyze|Evaluate), expected_time_sec (30-60)
-- distractor_diagnosis mapping the 3 incorrect option indices ("0","1","2","3") to specific misconception diagnoses
-- remediation_hint explaining the core reasoning.
+Each question MUST have 4 plausible options, correct_index (0-3), and rich metadata (concept_tag, subtopic, difficulty_score, bloom_level, expected_time_sec, distractor_diagnosis, remediation_hint).
 
 Material Title: ${topic || 'Course PDF'}
 Extracted Academic Text:
@@ -355,7 +361,9 @@ export default async (req, context) => {
   }
 
   const isTeacherOrPdfAction =
-    action === 'generate_pdf_quiz' || action === 'teacher_process';
+    action === 'generate_pdf_quiz' ||
+    action === 'process_pdf_material' ||
+    action === 'teacher_process';
   const effectiveLimit = isTeacherOrPdfAction
     ? MAX_TEACHER_PAYLOAD_BYTES
     : MAX_PAYLOAD_BYTES;
@@ -375,7 +383,7 @@ export default async (req, context) => {
     return Response.json(
       {
         blocked: true,
-        reason: 'Cogniar.AI Guardrail: Binary or image payloads are rejected. Only educational coursework text is permitted.',
+        reason: 'cogniraAI Guardrail: Binary or image payloads are rejected. Only educational coursework text is permitted.',
       },
       { status: 400 }
     );
@@ -394,10 +402,9 @@ export default async (req, context) => {
 
   try {
     const ai = new GoogleGenAI({ apiKey });
-    const modelName =
-      action === 'generate_pdf_quiz' ? 'gemini-3.5-flash-lite' : 'gemini-2.5-flash';
-    const maxTokens =
-      action === 'generate_pdf_quiz' ? MAX_PDF_QUIZ_OUTPUT_TOKENS : MAX_OUTPUT_TOKENS;
+    const isPdfModel = action === 'generate_pdf_quiz' || action === 'process_pdf_material';
+    const modelName = isPdfModel ? 'gemini-3.5-flash-lite' : 'gemini-2.5-flash';
+    const maxTokens = isPdfModel ? MAX_PDF_QUIZ_OUTPUT_TOKENS : MAX_OUTPUT_TOKENS;
 
     const response = await ai.models.generateContent({
       model: modelName,

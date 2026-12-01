@@ -1,10 +1,10 @@
 // src/components/FloatingNotepad.jsx
 import React, { useState, useRef, useEffect, useCallback } from 'react';
+import { createPortal } from 'react-dom';
 import {
   FileText,
   Clock,
   Minus,
-  Maximize2,
   Copy,
   Check,
   Download,
@@ -16,12 +16,19 @@ import {
   Sliders,
   AlertTriangle,
   Loader2,
+  PenLine,
+  PenTool,
+  Trash2,
+  BookmarkPlus,
 } from 'lucide-react';
 import {
   executeAiAction,
   MAX_ACADEMIC_CHARS,
   validateAcademicText,
 } from '../services/aiClient';
+
+const BUBBLE_SIZE = 44;
+const SAFE_MARGIN = 20;
 
 export default function FloatingNotepad({
   isOpen,
@@ -30,41 +37,116 @@ export default function FloatingNotepad({
   formatTime,
   onJumpToTime,
   activeVideoTitle,
+  activeOriginContext = null,
+  onSaveNoteToDrawer,
   onAiStateUpdate,
   theme = 'light',
+  fullscreenHostEl = null,
 }) {
-  const [isMinimized, setIsMinimized] = useState(false);
+  const [isBubble, setIsBubble] = useState(false);
   const [opacity, setOpacity] = useState(80); // 5% to 95%
   const [notes, setNotes] = useState(`# Module 4: Neural Network Optimization Notes
 
 ## Key Concepts & Timestamps:
 - [03:15] Gradient descent struggles in ill-conditioned quadratic ravines; eigenvalues of the Hessian determine oscillation frequency.
 - [06:40] Vectorized chain rule requires keeping track of tensor contraction indices.
-- [08:42] Weight decay effectively applies an L2 penalty to keep weights within a stable hypersphere.
-
-## Review Reminders:
-- Revisit SQL Left vs. Inner Joins before Friday's assessment.`);
+- [08:42] Weight decay effectively applies an L2 penalty to keep weights within a stable hypersphere.`);
 
   const [activeTab, setActiveTab] = useState('edit'); // 'edit' | 'preview'
   const [copied, setCopied] = useState(false);
+  const [savedToast, setSavedToast] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
   const [isPolishing, setIsPolishing] = useState(false);
   const [guardrailAlert, setGuardrailAlert] = useState(null);
   const [isOverVideo, setIsOverVideo] = useState(false);
+  const [autoCollapseIdle, setAutoCollapseIdle] = useState(false);
 
-  // Dragging state
+  // Stylus / Pen Ink Canvas State
+  const [stylusMode, setStylusMode] = useState(false);
+  const [inkColor, setInkColor] = useState('adaptive'); // 'adaptive' | '#4f46e5' | '#e11d48'
+  const [strokeWidth, setStrokeWidth] = useState(2.5);
+  const [strokes, setStrokes] = useState([]);
+  const [capturedOrigin, setCapturedOrigin] = useState(null);
+  const canvasRef = useRef(null);
+  const activeStrokeRef = useRef(null);
+  const isDrawingRef = useRef(false);
+
+  // Expanded panel position
   const [position, setPosition] = useState({
     x: typeof window !== 'undefined' ? Math.max(20, window.innerWidth - 460) : 600,
     y: 100,
   });
-  const [isDragging, setIsDragging] = useState(false);
+
+  // Bubble dot position + snapping state
+  const [bubblePos, setBubblePos] = useState({
+    x: typeof window !== 'undefined' ? window.innerWidth - BUBBLE_SIZE - SAFE_MARGIN : 600,
+    y: typeof window !== 'undefined' ? window.innerHeight - BUBBLE_SIZE - SAFE_MARGIN : 500,
+  });
+  const [isSnapping, setIsSnapping] = useState(false);
+
+  const [isDraggingPanel, setIsDraggingPanel] = useState(false);
+  const [isDraggingBubble, setIsDraggingBubble] = useState(false);
   const dragRef = useRef(null);
   const startDragOffset = useRef({ x: 0, y: 0 });
+  const bubbleStartClient = useRef({ x: 0, y: 0 });
+  const bubbleMovedRef = useRef(false);
+  const lastActivityRef = useRef(Date.now());
 
-  // Smart Video Player Overlap Detection (>= 30% overlap)
+  const recordActivity = () => {
+    lastActivityRef.current = Date.now();
+  };
+
+  const captureOriginIfNeeded = useCallback(() => {
+    if (!capturedOrigin && activeOriginContext) {
+      setCapturedOrigin({ ...activeOriginContext });
+    }
+  }, [capturedOrigin, activeOriginContext]);
+
+  useEffect(() => {
+    if (!autoCollapseIdle || isBubble || !isOpen) return;
+    const timer = setInterval(() => {
+      if (Date.now() - lastActivityRef.current >= 15000) {
+        setIsBubble(true);
+      }
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [autoCollapseIdle, isBubble, isOpen]);
+
+  const snapToNearestCorner = useCallback(
+    (rawX, rawY) => {
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      const topSafe = fullscreenHostEl ? SAFE_MARGIN : 80;
+      const corners = [
+        { x: SAFE_MARGIN, y: topSafe },
+        { x: vw - BUBBLE_SIZE - SAFE_MARGIN, y: topSafe },
+        { x: SAFE_MARGIN, y: vh - BUBBLE_SIZE - SAFE_MARGIN },
+        { x: vw - BUBBLE_SIZE - SAFE_MARGIN, y: vh - BUBBLE_SIZE - SAFE_MARGIN },
+      ];
+
+      let best = corners[0];
+      let bestDist = Infinity;
+      for (const c of corners) {
+        const d = Math.hypot(rawX - c.x, rawY - c.y);
+        if (d < bestDist) {
+          bestDist = d;
+          best = c;
+        }
+      }
+      setIsSnapping(true);
+      setBubblePos(best);
+      setTimeout(() => setIsSnapping(false), 320);
+    },
+    [fullscreenHostEl]
+  );
+
   const checkVideoOverlap = useCallback(() => {
+    if (fullscreenHostEl) {
+      setIsOverVideo(true);
+      return;
+    }
     const notepadEl = dragRef.current;
-    const videoEl = document.getElementById('cogniar-video-player');
+    const videoEl = document.getElementById('cogniraai-video-player');
     if (!notepadEl || !videoEl) {
       setIsOverVideo(false);
       return;
@@ -82,17 +164,21 @@ export default function FloatingNotepad({
     const yOverlap = Math.max(0, Math.min(nRect.bottom, vRect.bottom) - Math.max(nRect.top, vRect.top));
     const overlapRatio = (xOverlap * yOverlap) / nArea;
     setIsOverVideo(overlapRatio >= 0.3);
-  }, []);
+  }, [fullscreenHostEl]);
 
   useEffect(() => {
     checkVideoOverlap();
-  }, [position, isMinimized, isOpen, theme, checkVideoOverlap]);
+  }, [position, isBubble, isOpen, theme, fullscreenHostEl, checkVideoOverlap]);
 
   useEffect(() => {
     const handleResizeOrScroll = () => {
       setPosition((prev) => ({
         x: Math.min(prev.x, Math.max(20, window.innerWidth - 380)),
-        y: Math.min(prev.y, Math.max(80, window.innerHeight - 200)),
+        y: Math.min(prev.y, Math.max(20, window.innerHeight - 200)),
+      }));
+      setBubblePos((prev) => ({
+        x: Math.min(prev.x, window.innerWidth - BUBBLE_SIZE - SAFE_MARGIN),
+        y: Math.min(prev.y, window.innerHeight - BUBBLE_SIZE - SAFE_MARGIN),
       }));
       checkVideoOverlap();
     };
@@ -104,9 +190,94 @@ export default function FloatingNotepad({
     };
   }, [checkVideoOverlap]);
 
-  const handleMouseDown = (e) => {
+  // Redraw ink strokes on canvas
+  const useDarkSurface = theme === 'dark' || isOverVideo;
+  const resolvedAdaptiveInk = useDarkSurface ? '#F8FAFC' : '#09090B';
+
+  const redrawCanvas = useCallback(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+
+    const all = activeStrokeRef.current ? [...strokes, activeStrokeRef.current] : strokes;
+    for (const stroke of all) {
+      if (!stroke.points || stroke.points.length < 2) continue;
+      ctx.strokeStyle = stroke.color === 'adaptive' ? resolvedAdaptiveInk : stroke.color;
+      for (let i = 1; i < stroke.points.length; i++) {
+        const p0 = stroke.points[i - 1];
+        const p1 = stroke.points[i];
+        const pressureFactor = p1.isPen ? 0.5 + (p1.pressure || 0.5) : 1;
+        ctx.lineWidth = (stroke.width || 2.5) * pressureFactor;
+        ctx.beginPath();
+        ctx.moveTo(p0.x, p0.y);
+        ctx.lineTo(p1.x, p1.y);
+        ctx.stroke();
+      }
+    }
+  }, [strokes, resolvedAdaptiveInk]);
+
+  useEffect(() => {
+    redrawCanvas();
+  }, [redrawCanvas, isBubble, activeTab]);
+
+  // Pointer Events for Stylus & Mouse Ink
+  const getCanvasPoint = (e) => {
+    const canvas = canvasRef.current;
+    if (!canvas) return { x: 0, y: 0, pressure: 0.5, isPen: false };
+    const rect = canvas.getBoundingClientRect();
+    const scaleX = canvas.width / (rect.width || 1);
+    const scaleY = canvas.height / (rect.height || 1);
+    return {
+      x: (e.clientX - rect.left) * scaleX,
+      y: (e.clientY - rect.top) * scaleY,
+      pressure: typeof e.pressure === 'number' && e.pressure > 0 ? e.pressure : 0.5,
+      isPen: e.pointerType === 'pen',
+    };
+  };
+
+  const handleCanvasPointerDown = (e) => {
+    if (!stylusMode && e.pointerType !== 'pen') return;
+    e.preventDefault();
+    recordActivity();
+    captureOriginIfNeeded();
+    isDrawingRef.current = true;
+    const pt = getCanvasPoint(e);
+    activeStrokeRef.current = {
+      color: inkColor,
+      width: strokeWidth,
+      points: [pt],
+    };
+    e.currentTarget.setPointerCapture?.(e.pointerId);
+  };
+
+  const handleCanvasPointerMove = (e) => {
+    if (!isDrawingRef.current || !activeStrokeRef.current) return;
+    e.preventDefault();
+    const pt = getCanvasPoint(e);
+    activeStrokeRef.current.points.push(pt);
+    redrawCanvas();
+  };
+
+  const handleCanvasPointerUp = (e) => {
+    if (!isDrawingRef.current || !activeStrokeRef.current) return;
+    isDrawingRef.current = false;
+    const finished = activeStrokeRef.current;
+    activeStrokeRef.current = null;
+    if (finished.points.length > 1) {
+      setStrokes((prev) => [...prev, finished]);
+    }
+    e.currentTarget.releasePointerCapture?.(e.pointerId);
+  };
+
+  // Expanded panel drag handlers
+  const handlePanelMouseDown = (e) => {
     if (e.target.closest('button') || e.target.closest('input')) return;
-    setIsDragging(true);
+    recordActivity();
+    setIsDraggingPanel(true);
     startDragOffset.current = {
       x: e.clientX - position.x,
       y: e.clientY - position.y,
@@ -114,25 +285,106 @@ export default function FloatingNotepad({
   };
 
   useEffect(() => {
-    const handleMouseMove = (e) => {
-      if (!isDragging) return;
+    if (!isDraggingPanel) return;
+    const handleMove = (e) => {
+      const topMin = fullscreenHostEl ? 12 : 70;
       const newX = Math.max(10, Math.min(window.innerWidth - 360, e.clientX - startDragOffset.current.x));
-      const newY = Math.max(70, Math.min(window.innerHeight - 100, e.clientY - startDragOffset.current.y));
+      const newY = Math.max(topMin, Math.min(window.innerHeight - 100, e.clientY - startDragOffset.current.y));
       setPosition({ x: newX, y: newY });
     };
-    const handleMouseUp = () => setIsDragging(false);
-
-    if (isDragging) {
-      window.addEventListener('mousemove', handleMouseMove);
-      window.addEventListener('mouseup', handleMouseUp);
-    }
+    const handleUp = () => setIsDraggingPanel(false);
+    window.addEventListener('mousemove', handleMove);
+    window.addEventListener('mouseup', handleUp);
     return () => {
-      window.removeEventListener('mousemove', handleMouseMove);
-      window.removeEventListener('mouseup', handleMouseUp);
+      window.removeEventListener('mousemove', handleMove);
+      window.removeEventListener('mouseup', handleUp);
     };
-  }, [isDragging]);
+  }, [isDraggingPanel, fullscreenHostEl]);
+
+  // Bubble dot pointer drag + 4-corner magnetic snap handlers
+  const handleBubblePointerDown = (e) => {
+    e.preventDefault();
+    setIsSnapping(false);
+    setIsDraggingBubble(true);
+    bubbleMovedRef.current = false;
+    bubbleStartClient.current = { x: e.clientX, y: e.clientY };
+    startDragOffset.current = {
+      x: e.clientX - bubblePos.x,
+      y: e.clientY - bubblePos.y,
+    };
+  };
+
+  useEffect(() => {
+    if (!isDraggingBubble) return;
+    const handlePointerMove = (e) => {
+      const dist = Math.hypot(
+        e.clientX - bubbleStartClient.current.x,
+        e.clientY - bubbleStartClient.current.y
+      );
+      if (dist > 6) bubbleMovedRef.current = true;
+      const newX = Math.max(
+        SAFE_MARGIN,
+        Math.min(window.innerWidth - BUBBLE_SIZE - SAFE_MARGIN, e.clientX - startDragOffset.current.x)
+      );
+      const newY = Math.max(
+        SAFE_MARGIN,
+        Math.min(window.innerHeight - BUBBLE_SIZE - SAFE_MARGIN, e.clientY - startDragOffset.current.y)
+      );
+      setBubblePos({ x: newX, y: newY });
+    };
+
+    const handlePointerUp = (e) => {
+      setIsDraggingBubble(false);
+      if (!bubbleMovedRef.current) {
+        const panelW = Math.min(440, window.innerWidth * 0.9);
+        const panelH = 540;
+        const expandX = Math.max(
+          16,
+          Math.min(
+            window.innerWidth - panelW - 16,
+            bubblePos.x > window.innerWidth / 2 ? bubblePos.x - panelW + BUBBLE_SIZE : bubblePos.x
+          )
+        );
+        const topMin = fullscreenHostEl ? 16 : 76;
+        const expandY = Math.max(
+          topMin,
+          Math.min(
+            window.innerHeight - panelH - 16,
+            bubblePos.y > window.innerHeight / 2 ? bubblePos.y - panelH + BUBBLE_SIZE : bubblePos.y
+          )
+        );
+        setPosition({ x: expandX, y: expandY });
+        setIsBubble(false);
+        recordActivity();
+      } else {
+        const finalX = Math.max(
+          SAFE_MARGIN,
+          Math.min(window.innerWidth - BUBBLE_SIZE - SAFE_MARGIN, e.clientX - startDragOffset.current.x)
+        );
+        const finalY = Math.max(
+          SAFE_MARGIN,
+          Math.min(window.innerHeight - BUBBLE_SIZE - SAFE_MARGIN, e.clientY - startDragOffset.current.y)
+        );
+        snapToNearestCorner(finalX, finalY);
+      }
+    };
+
+    window.addEventListener('pointermove', handlePointerMove);
+    window.addEventListener('pointerup', handlePointerUp);
+    return () => {
+      window.removeEventListener('pointermove', handlePointerMove);
+      window.removeEventListener('pointerup', handlePointerUp);
+    };
+  }, [isDraggingBubble, bubblePos, fullscreenHostEl, snapToNearestCorner]);
+
+  const handleMinimizeToBubble = () => {
+    setIsBubble(true);
+    snapToNearestCorner(position.x, position.y);
+  };
 
   const handleNotesChange = (val) => {
+    recordActivity();
+    captureOriginIfNeeded();
     if (val.length > MAX_ACADEMIC_CHARS) {
       setGuardrailAlert('Only educational coursework text is permitted (max 3,000 chars).');
       setNotes(val.slice(0, MAX_ACADEMIC_CHARS));
@@ -148,6 +400,7 @@ export default function FloatingNotepad({
   };
 
   const handlePolishNotes = async () => {
+    recordActivity();
     setIsPolishing(true);
     setGuardrailAlert(null);
     const result = await executeAiAction('notepad_polish', {
@@ -177,10 +430,39 @@ export default function FloatingNotepad({
   };
 
   const handlePinTimestamp = () => {
+    recordActivity();
+    captureOriginIfNeeded();
     const timeFormatted = formatTime(currentVideoTime);
     const pinString = `\n- [${timeFormatted}] Note at ${timeFormatted}: `;
     handleNotesChange(notes + pinString);
-    if (isMinimized) setIsMinimized(false);
+    if (isBubble) setIsBubble(false);
+  };
+
+  const handleSaveToDrawer = async () => {
+    if (!onSaveNoteToDrawer) return;
+    const tsMatches = Array.from(notes.matchAll(/\[(\d{1,2}:\d{2})\]/g)).map((m) => m[1]);
+    const origin = capturedOrigin || activeOriginContext || {
+      sourceType: 'video',
+      materialId: 'vid-1',
+      title: activeVideoTitle || 'Lecture Notes',
+      startTimestamp: currentVideoTime,
+      startPage: null,
+    };
+    const firstHeading = notes
+      .split('\n')
+      .find((line) => line.trim().startsWith('#'))
+      ?.replace(/^#+\s*/, '')
+      .trim();
+
+    await onSaveNoteToDrawer({
+      title: firstHeading || origin.title || 'Study Note',
+      typedText: notes,
+      strokesJson: strokes,
+      originContext: origin,
+      timestamps: Array.from(new Set(tsMatches)),
+    });
+    setSavedToast(true);
+    setTimeout(() => setSavedToast(false), 2500);
   };
 
   const parseSecondsFromTimestamp = (timestampStr) => {
@@ -201,7 +483,7 @@ export default function FloatingNotepad({
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = url;
-    link.download = `Cogniar_Notes_${new Date().toISOString().slice(0, 10)}.md`;
+    link.download = `cogniraAI_Notes_${new Date().toISOString().slice(0, 10)}.md`;
     link.click();
     URL.revokeObjectURL(url);
   };
@@ -212,7 +494,6 @@ export default function FloatingNotepad({
   const alpha = opacity / 100;
   const blurPx = opacity >= 20 ? 12 : opacity <= 5 ? 0 : ((opacity - 5) / 15) * 12;
   const frameFactor = opacity >= 20 ? 1 : opacity <= 5 ? 0 : (opacity - 5) / 15;
-  const useDarkSurface = theme === 'dark' || isOverVideo;
 
   const bgColor = useDarkSurface
     ? `rgba(15, 23, 42, ${alpha})`
@@ -280,9 +561,29 @@ export default function FloatingNotepad({
     );
   };
 
-  return (
+  const notepadNode = isBubble ? (
+    <div
+      onPointerDown={handleBubblePointerDown}
+      style={{
+        left: `${bubblePos.x}px`,
+        top: `${bubblePos.y}px`,
+        width: `${BUBBLE_SIZE}px`,
+        height: `${BUBBLE_SIZE}px`,
+      }}
+      title="Drag to any corner or click to open Study Notepad"
+      className={`fixed z-50 rounded-full backdrop-blur-md shadow-lg border flex items-center justify-center cursor-grab active:cursor-grabbing select-none ${
+        useDarkSurface
+          ? 'bg-slate-900/75 border-slate-400/30 text-white'
+          : 'bg-white/80 border-slate-300/80 text-slate-900'
+      } ${isSnapping ? 'transition-all duration-300 ease-out' : ''}`}
+    >
+      <PenLine className="w-4 h-4" />
+      <span className="absolute top-2 right-2 w-2 h-2 rounded-full bg-indigo-500" />
+    </div>
+  ) : (
     <div
       ref={dragRef}
+      onMouseMove={recordActivity}
       style={{
         left: `${position.x}px`,
         top: `${position.y}px`,
@@ -295,13 +596,11 @@ export default function FloatingNotepad({
         transition:
           'background-color 250ms ease, backdrop-filter 250ms ease, border-color 250ms ease, box-shadow 250ms ease, color 200ms ease',
       }}
-      className={`fixed z-50 rounded-2xl border flex flex-col overflow-hidden ${
-        isMinimized ? 'w-80 h-14' : 'w-[90vw] sm:w-[440px] h-[520px]'
-      }`}
+      className="fixed z-50 w-[90vw] sm:w-[440px] h-[540px] rounded-2xl border flex flex-col overflow-hidden"
     >
       {/* Header / Drag Handle */}
       <div
-        onMouseDown={handleMouseDown}
+        onMouseDown={handlePanelMouseDown}
         style={{
           backgroundColor: headerBg,
           borderColor,
@@ -341,11 +640,11 @@ export default function FloatingNotepad({
 
           <button
             type="button"
-            onClick={() => setIsMinimized(!isMinimized)}
+            onClick={handleMinimizeToBubble}
             className={`p-1 rounded-lg hover:bg-slate-500/20 transition-colors cursor-pointer ${mutedTextClass}`}
-            title={isMinimized ? 'Expand Notepad' : 'Minimize'}
+            title="Minimize to Corner Bubble"
           >
-            {isMinimized ? <Maximize2 className="w-3.5 h-3.5" /> : <Minus className="w-3.5 h-3.5" />}
+            <Minus className="w-3.5 h-3.5" />
           </button>
 
           <button
@@ -359,144 +658,225 @@ export default function FloatingNotepad({
         </div>
       </div>
 
-      {/* Opacity Slider Panel (5% to 95%) */}
-      {showSettings && !isMinimized && (
-        <div
-          style={{ borderColor }}
-          className="px-4 py-2.5 border-b flex items-center justify-between text-xs"
-        >
-          <div className="flex items-center space-x-2">
-            <span className={`font-semibold ${textShadowClass}`}>Opacity:</span>
+      {/* Opacity Slider Panel */}
+      {showSettings && (
+        <div style={{ borderColor }} className="px-4 py-2.5 border-b space-y-2 text-xs">
+          <div className="flex items-center justify-between">
+            <div className="flex items-center space-x-2">
+              <span className={`font-semibold ${textShadowClass}`}>Opacity:</span>
+              <input
+                type="range"
+                min="5"
+                max="95"
+                value={opacity}
+                onChange={(e) => setOpacity(Number(e.target.value))}
+                className="w-36 h-1.5 bg-slate-300 dark:bg-slate-700 rounded-lg appearance-none cursor-pointer accent-indigo-600"
+              />
+            </div>
+            <span className="font-mono text-[11px] font-bold px-2 py-0.5 rounded bg-indigo-500/15">
+              {opacity}%
+            </span>
+          </div>
+          <label className="flex items-center space-x-2 text-[11px] cursor-pointer">
             <input
-              type="range"
-              min="5"
-              max="95"
-              value={opacity}
-              onChange={(e) => setOpacity(Number(e.target.value))}
-              className="w-36 h-1.5 bg-slate-300 dark:bg-slate-700 rounded-lg appearance-none cursor-pointer accent-indigo-600"
+              type="checkbox"
+              checked={autoCollapseIdle}
+              onChange={(e) => setAutoCollapseIdle(e.target.checked)}
+              className="rounded accent-indigo-600"
             />
-          </div>
-          <span className="font-mono text-[11px] font-bold px-2 py-0.5 rounded bg-indigo-500/15">
-            {opacity}%
-          </span>
+            <span className={mutedTextClass}>Auto-collapse to bubble after 15s idle</span>
+          </label>
         </div>
       )}
 
-      {/* Minimized view indicator */}
-      {isMinimized && (
-        <div className={`px-3 py-1 flex items-center justify-between text-xs ${mutedTextClass}`}>
-          <span className="truncate max-w-[180px] text-[11px]">
-            {activeVideoTitle || 'Module 4'}
-          </span>
-          <span className="text-[10px] font-mono font-bold">
-            [{formatTime(currentVideoTime)}]
-          </span>
-        </div>
-      )}
-
-      {/* Main Expanded Body */}
-      {!isMinimized && (
-        <div className="flex-1 flex flex-col overflow-hidden">
-          {/* Sub Toolbar */}
-          <div
-            style={{ borderColor }}
-            className="flex items-center justify-between px-3 py-1.5 border-b text-xs"
+      {/* Sub-Toolbar: Mode, Stylus Pen, Swatches, Save to Drawer */}
+      <div
+        style={{ borderColor }}
+        className="flex flex-wrap items-center justify-between gap-1.5 px-3 py-1.5 border-b text-xs"
+      >
+        <div className="flex items-center space-x-1">
+          <button
+            type="button"
+            onClick={() => {
+              setStylusMode(false);
+              setActiveTab('edit');
+            }}
+            className={`flex items-center space-x-1 px-2 py-1 rounded-md font-semibold cursor-pointer ${
+              !stylusMode && activeTab === 'edit'
+                ? 'bg-indigo-600 text-white'
+                : `${mutedTextClass} hover:bg-slate-500/15`
+            }`}
           >
-            <div className="flex items-center space-x-1">
-              <button
-                type="button"
-                onClick={() => setActiveTab('edit')}
-                className={`flex items-center space-x-1 px-2 py-1 rounded-md font-semibold transition-colors cursor-pointer ${
-                  activeTab === 'edit'
-                    ? 'bg-indigo-600 text-white'
-                    : `${mutedTextClass} hover:bg-slate-500/15`
-                }`}
-              >
-                <Edit3 className="w-3 h-3" />
-                <span>Editor</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setActiveTab('preview')}
-                className={`flex items-center space-x-1 px-2 py-1 rounded-md font-semibold transition-colors cursor-pointer ${
-                  activeTab === 'preview'
-                    ? 'bg-indigo-600 text-white'
-                    : `${mutedTextClass} hover:bg-slate-500/15`
-                }`}
-              >
-                <Eye className="w-3 h-3" />
-                <span>Links</span>
-              </button>
-            </div>
+            <Edit3 className="w-3 h-3" />
+            <span>Type</span>
+          </button>
 
-            <div className="flex items-center space-x-1">
-              <button
-                type="button"
-                onClick={handlePolishNotes}
-                disabled={isPolishing}
-                className="flex items-center space-x-1 px-2 py-1 rounded-md bg-indigo-500/15 hover:bg-indigo-500/25 font-bold text-[11px] transition-colors disabled:opacity-60 cursor-pointer"
-              >
-                {isPolishing ? (
-                  <Loader2 className="w-3 h-3 animate-spin" />
-                ) : (
-                  <Sparkles className="w-3 h-3" />
-                )}
-                <span>{isPolishing ? 'Polishing...' : 'Polish Notes'}</span>
-              </button>
+          <button
+            type="button"
+            onClick={() => {
+              setStylusMode(!stylusMode);
+              setActiveTab('edit');
+            }}
+            title="Toggle Stylus / Pen Ink Overlay"
+            className={`flex items-center space-x-1 px-2 py-1 rounded-md font-semibold cursor-pointer ${
+              stylusMode
+                ? 'bg-indigo-600 text-white'
+                : `${mutedTextClass} hover:bg-slate-500/15`
+            }`}
+          >
+            <PenTool className="w-3 h-3" />
+            <span>Stylus</span>
+          </button>
 
-              <button
-                type="button"
-                onClick={handleCopyNotes}
-                title="Copy notes"
-                className={`p-1 rounded hover:bg-slate-500/15 transition-colors cursor-pointer ${mutedTextClass}`}
-              >
-                {copied ? <Check className="w-3 h-3 text-emerald-500" /> : <Copy className="w-3 h-3" />}
-              </button>
+          <button
+            type="button"
+            onClick={() => {
+              setStylusMode(false);
+              setActiveTab('preview');
+            }}
+            className={`flex items-center space-x-1 px-2 py-1 rounded-md font-semibold cursor-pointer ${
+              !stylusMode && activeTab === 'preview'
+                ? 'bg-indigo-600 text-white'
+                : `${mutedTextClass} hover:bg-slate-500/15`
+            }`}
+          >
+            <Eye className="w-3 h-3" />
+            <span>Links</span>
+          </button>
+        </div>
 
-              <button
-                type="button"
-                onClick={handleDownloadNotes}
-                title="Download Markdown"
-                className={`p-1 rounded hover:bg-slate-500/15 transition-colors cursor-pointer ${mutedTextClass}`}
+        <div className="flex items-center space-x-1">
+          {stylusMode && (
+            <div className="flex items-center space-x-1 mr-1 pr-1 border-r border-slate-300/40">
+              {[
+                { id: 'adaptive', bg: useDarkSurface ? '#FFFFFF' : '#09090B', label: 'Adaptive' },
+                { id: '#4f46e5', bg: '#4f46e5', label: 'Indigo' },
+                { id: '#e11d48', bg: '#e11d48', label: 'Rose' },
+              ].map((sw) => (
+                <button
+                  key={sw.id}
+                  type="button"
+                  onClick={() => setInkColor(sw.id)}
+                  title={sw.label}
+                  style={{ backgroundColor: sw.bg }}
+                  className={`w-3.5 h-3.5 rounded-full border cursor-pointer ${
+                    inkColor === sw.id ? 'ring-2 ring-indigo-500 ring-offset-1' : 'border-slate-400'
+                  }`}
+                />
+              ))}
+              <select
+                value={strokeWidth}
+                onChange={(e) => setStrokeWidth(Number(e.target.value))}
+                className="text-[10px] font-mono bg-transparent border border-slate-400/40 rounded px-1 py-0.5"
               >
-                <Download className="w-3.5 h-3.5" />
-              </button>
-            </div>
-          </div>
-
-          {/* Guardrail Alert Banner */}
-          {guardrailAlert && (
-            <div className="px-3 py-2 bg-amber-500/20 border-b border-amber-400/40 flex items-start space-x-2 text-[11px]">
-              <AlertTriangle className="w-3.5 h-3.5 text-amber-500 shrink-0 mt-0.5" />
-              <span className="font-semibold flex-1">{guardrailAlert}</span>
-              <button
-                type="button"
-                onClick={() => setGuardrailAlert(null)}
-                className="font-bold cursor-pointer"
-              >
-                ✕
-              </button>
+                <option value={2}>2px</option>
+                <option value={3.5}>4px</option>
+                <option value={6}>6px</option>
+              </select>
+              {strokes.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setStrokes([])}
+                  title="Clear ink strokes"
+                  className="p-1 text-rose-500 hover:bg-rose-500/15 rounded cursor-pointer"
+                >
+                  <Trash2 className="w-3 h-3" />
+                </button>
+              )}
             </div>
           )}
 
-          {/* Text Area or Interactive Timestamp Preview */}
-          <div className="flex-1 p-3.5 overflow-y-auto">
-            {activeTab === 'edit' ? (
-              <textarea
-                value={notes}
-                onChange={(e) => handleNotesChange(e.target.value)}
-                style={{ color: textColor }}
-                placeholder="Write study notes here... Click [+ Pin] to insert video timestamps."
-                className={`w-full h-full bg-transparent text-xs sm:text-sm font-mono leading-relaxed outline-none resize-none placeholder:opacity-60 ${textShadowClass}`}
-              />
-            ) : (
-              <div className="h-full">
-                {renderPreviewWithClickableTimestamps(notes)}
-              </div>
-            )}
-          </div>
+          <button
+            type="button"
+            onClick={handlePolishNotes}
+            disabled={isPolishing}
+            className="flex items-center space-x-1 px-2 py-1 rounded-md bg-indigo-500/15 hover:bg-indigo-500/25 font-bold text-[11px] transition-colors disabled:opacity-60 cursor-pointer"
+          >
+            {isPolishing ? <Loader2 className="w-3 h-3 animate-spin" /> : <Sparkles className="w-3 h-3" />}
+            <span>Polish</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={handleSaveToDrawer}
+            title="Save linked note to Study Drawer"
+            className="flex items-center space-x-1 px-2 py-1 rounded-md bg-emerald-500/20 hover:bg-emerald-500/30 font-bold text-[11px] transition-colors cursor-pointer"
+          >
+            {savedToast ? <Check className="w-3 h-3 text-emerald-500" /> : <BookmarkPlus className="w-3 h-3" />}
+            <span>{savedToast ? 'Saved' : 'Save'}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={handleCopyNotes}
+            title="Copy notes"
+            className={`p-1 rounded hover:bg-slate-500/15 cursor-pointer ${mutedTextClass}`}
+          >
+            {copied ? <Check className="w-3 h-3 text-emerald-500" /> : <Copy className="w-3 h-3" />}
+          </button>
+
+          <button
+            type="button"
+            onClick={handleDownloadNotes}
+            title="Download Markdown"
+            className={`p-1 rounded hover:bg-slate-500/15 cursor-pointer ${mutedTextClass}`}
+          >
+            <Download className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      </div>
+
+      {guardrailAlert && (
+        <div className="px-3 py-2 bg-amber-500/20 border-b border-amber-400/40 flex items-start space-x-2 text-[11px]">
+          <AlertTriangle className="w-3.5 h-3.5 text-amber-500 shrink-0 mt-0.5" />
+          <span className="font-semibold flex-1">{guardrailAlert}</span>
+          <button
+            type="button"
+            onClick={() => setGuardrailAlert(null)}
+            className="font-bold cursor-pointer"
+          >
+            ✕
+          </button>
         </div>
       )}
+
+      {/* Hybrid Typed + Stylus Ink Canvas Area */}
+      <div className="relative flex-1 overflow-hidden">
+        <div className="absolute inset-0 p-3.5 overflow-y-auto">
+          {activeTab === 'edit' ? (
+            <textarea
+              value={notes}
+              onChange={(e) => handleNotesChange(e.target.value)}
+              style={{ color: textColor }}
+              placeholder="Write study notes here... Toggle Stylus to draw with pen or mouse."
+              className={`w-full h-full bg-transparent text-xs sm:text-sm font-mono leading-relaxed outline-none resize-none placeholder:opacity-60 ${textShadowClass}`}
+            />
+          ) : (
+            <div className="h-full">{renderPreviewWithClickableTimestamps(notes)}</div>
+          )}
+        </div>
+
+        {/* Transparent Pointer-Events Ink Canvas Overlay */}
+        <canvas
+          ref={canvasRef}
+          width={440}
+          height={420}
+          onPointerDown={handleCanvasPointerDown}
+          onPointerMove={handleCanvasPointerMove}
+          onPointerUp={handleCanvasPointerUp}
+          onPointerCancel={handleCanvasPointerUp}
+          style={{
+            touchAction: 'none',
+            pointerEvents: stylusMode ? 'auto' : 'none',
+          }}
+          className={`absolute inset-0 w-full h-full ${stylusMode ? 'cursor-crosshair' : ''}`}
+        />
+      </div>
     </div>
   );
+
+  if (fullscreenHostEl) {
+    return createPortal(notepadNode, fullscreenHostEl);
+  }
+  return notepadNode;
 }

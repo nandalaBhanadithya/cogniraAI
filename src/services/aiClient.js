@@ -7,7 +7,7 @@ import {
 export const MAX_ACADEMIC_CHARS = 3000;
 export const MAX_PDF_ACADEMIC_CHARS = 12000;
 export const DAILY_QUOTA_LIMIT = 25;
-const QUOTA_STORAGE_KEY = 'cogniar_ai_daily_quota';
+const QUOTA_STORAGE_KEY = 'cogniraai_ai_daily_quota';
 const OLLAMA_BASE_URL = 'http://localhost:11434';
 const GATEWAY_URL = '/.netlify/functions/ai-gateway';
 
@@ -21,7 +21,7 @@ const OFF_TOPIC_OR_INJECTION_PATTERNS = [
 ];
 
 const GUARDRAIL_BANNER_MESSAGE =
-  'Cogniar.AI Guardrail: Only educational coursework text is permitted (max 3,000 chars).';
+  'cogniraAI Guardrail: Only educational coursework text is permitted (max 3,000 chars).';
 
 // --- Quota Helpers ---
 function getTodayKey() {
@@ -78,7 +78,7 @@ export function validateAcademicText(text, maxChars = MAX_ACADEMIC_CHARS) {
     return {
       valid: false,
       guardrailTriggered: true,
-      reason: `Cogniar.AI Guardrail: Only educational coursework text is permitted (max ${maxChars.toLocaleString()} chars).`,
+      reason: `cogniraAI Guardrail: Only educational coursework text is permitted (max ${maxChars.toLocaleString()} chars).`,
     };
   }
   for (const pattern of OFF_TOPIC_OR_INJECTION_PATTERNS) {
@@ -162,7 +162,7 @@ async function tryOllamaPolish(notes, topic) {
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 8000);
 
-    const prompt = `You are Cogniar.AI educational assistant. Polish these lecture notes while keeping all [mm:ss] timestamps intact. Return JSON only: {"blocked": false, "polishedNotes": "...", "keyTakeaways": ["...", "..."]}.\n\nTopic: ${topic}\nNotes:\n${notes.slice(0, MAX_ACADEMIC_CHARS)}`;
+    const prompt = `You are cogniraAI educational assistant. Polish these lecture notes while keeping all [mm:ss] timestamps intact. Return JSON only: {"blocked": false, "polishedNotes": "...", "keyTakeaways": ["...", "..."]}.\n\nTopic: ${topic}\nNotes:\n${notes.slice(0, MAX_ACADEMIC_CHARS)}`;
 
     const res = await fetch(`${OLLAMA_BASE_URL}/api/generate`, {
       method: 'POST',
@@ -268,15 +268,39 @@ function getStaticFallbackResponse(action, payload) {
       };
     }
 
-    case 'generate_pdf_quiz': {
+    case 'generate_pdf_quiz':
+    case 'process_pdf_material': {
       const topicTitle = payload.topic || 'Uploaded Course Material';
       const snippet = (payload.extracted_text || '').slice(0, 140).replace(/\s+/g, ' ').trim();
       return {
         blocked: false,
-        chapters: [
-          { time: '00:00', title: `${topicTitle} — Core Principles & Formal Definitions` },
-          { time: '06:20', title: 'Boundary Conditions & Failure Mode Analysis' },
-          { time: '14:10', title: 'Multi-Step Architecture Tradeoffs' },
+        topicIndex: [
+          {
+            sectionTitle: `${topicTitle} — Core Principles & Invariants`,
+            pageRef: 'Pages 1–3',
+            importance: 'High',
+            keyConcepts: ['Core Invariants', 'Selective Ordering', 'Complexity Bounds'],
+            highlightSnippet:
+              snippet
+                ? `${snippet}...`
+                : 'Primary architectural invariants and selective predicate ordering rules.',
+          },
+          {
+            sectionTitle: 'Boundary Conditions & Skewed Workload Analysis',
+            pageRef: 'Pages 4–7',
+            importance: 'Core',
+            keyConcepts: ['Tail Latency', 'NULL Selectivity', 'Skew Amplification'],
+            highlightSnippet:
+              'Edge cases and skewed distributions amplify intermediate state size unless bounded by partial indexes or partitioning.',
+          },
+          {
+            sectionTitle: 'Memory-Compute Tradeoffs & Scaling Patterns',
+            pageRef: 'Pages 8–10',
+            importance: 'Review',
+            keyConcepts: ['Activation Checkpointing', 'Idempotency', 'System Partitioning'],
+            highlightSnippet:
+              'Selective recomputation trades modest compute FLOPs to avoid peak memory bottlenecks at scale.',
+          },
         ],
         questions: [
           {
@@ -441,7 +465,9 @@ function getStaticFallbackResponse(action, payload) {
 // --- Unified 3-Tier Execution Entrypoint ---
 export async function executeAiAction(action, payload = {}) {
   const maxAllowedChars =
-    action === 'generate_pdf_quiz' || action === 'teacher_process'
+    action === 'generate_pdf_quiz' ||
+    action === 'process_pdf_material' ||
+    action === 'teacher_process'
       ? MAX_PDF_ACADEMIC_CHARS
       : MAX_ACADEMIC_CHARS;
 

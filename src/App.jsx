@@ -18,25 +18,40 @@ import {
   initialHistoricalRecords 
 } from './data/mockLmsData';
 import { detectInitialAiTier, getAiQuotaStatus } from './services/aiClient';
+import { getCachedSavedNotes, saveLinkedNote, DEFAULT_STUDENT_ID } from './services/dbClient';
 
 export default function App() {
   // Navigation, Theme & Exam State
   const [currentRole, setCurrentRole] = useState('student'); // 'student' | 'teacher' | 'admin'
   const [theme, setTheme] = useState(() => {
     try {
-      return localStorage.getItem('cogniar_theme') || 'light';
+      return localStorage.getItem('cogniraai_theme') || 'light';
     } catch {
       return 'light';
     }
   });
   const [isExamActive, setIsExamActive] = useState(false);
+  const [videoFullscreenHostEl, setVideoFullscreenHostEl] = useState(null);
+  const [savedNotes, setSavedNotes] = useState(() => getCachedSavedNotes(DEFAULT_STUDENT_ID));
+  const [activeOriginContext, setActiveOriginContext] = useState(null);
+  const [dueReviewCount, setDueReviewCount] = useState(0);
+
+  const handleSaveNoteToDrawer = async (notePayload) => {
+    const res = await saveLinkedNote({
+      studentId: DEFAULT_STUDENT_ID,
+      ...notePayload,
+    });
+    if (res?.data) {
+      setSavedNotes((prev) => [res.data, ...prev]);
+    }
+  };
   const [aiTier, setAiTier] = useState({ tier: 'cloud', label: 'Cloud AI: Ready' });
   const [aiQuota, setAiQuota] = useState(() => getAiQuotaStatus());
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', theme === 'dark');
     try {
-      localStorage.setItem('cogniar_theme', theme);
+      localStorage.setItem('cogniraai_theme', theme);
     } catch {
       // ignore
     }
@@ -206,6 +221,7 @@ export default function App() {
           aiQuota={aiQuota}
           theme={theme}
           onToggleTheme={toggleTheme}
+          dueReviewCount={dueReviewCount}
         />
       )}
 
@@ -231,6 +247,11 @@ export default function App() {
             onOpenNotepad={() => setNotepadOpen(true)}
             onAiStateUpdate={handleAiStateUpdate}
             onExamStateChange={setIsExamActive}
+            onVideoFullscreenHostChange={setVideoFullscreenHostEl}
+            savedNotes={savedNotes}
+            onSavedNotesHydrated={setSavedNotes}
+            onOriginContextChange={setActiveOriginContext}
+            onDueReviewCountChange={setDueReviewCount}
           />
         )}
 
@@ -273,8 +294,11 @@ export default function App() {
           formatTime={formatTime}
           onJumpToTime={handleSeekTime}
           activeVideoTitle={activeVideo?.title}
+          activeOriginContext={activeOriginContext}
+          onSaveNoteToDrawer={handleSaveNoteToDrawer}
           onAiStateUpdate={handleAiStateUpdate}
           theme={theme}
+          fullscreenHostEl={videoFullscreenHostEl}
         />
       )}
 
@@ -282,7 +306,7 @@ export default function App() {
       {!isExamActive && (
         <footer className="border-t border-slate-200/80 dark:border-slate-800 bg-white/70 dark:bg-slate-900/70 py-4 text-center text-xs text-slate-500 dark:text-slate-400">
           <div className="max-w-7xl mx-auto px-4 flex flex-col sm:flex-row items-center justify-between gap-2">
-            <span className="font-medium text-slate-600 dark:text-slate-300">Cogniar.AI Learning Workspace</span>
+            <span className="font-medium text-slate-600 dark:text-slate-300">cogniraAI Learning Workspace</span>
             <span className="text-slate-400 dark:text-slate-500">Calm, distraction-free study environment</span>
           </div>
         </footer>

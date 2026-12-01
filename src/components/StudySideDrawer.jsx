@@ -1,0 +1,660 @@
+// src/components/StudySideDrawer.jsx
+import React, { useState, useEffect, useRef, useCallback } from 'react';
+import {
+  X,
+  BookOpen,
+  FileText,
+  Clock,
+  PenTool,
+  Highlighter,
+  Eraser,
+  ChevronLeft,
+  ChevronRight,
+  Video,
+  Check,
+  PanelRightOpen,
+  Sparkles,
+} from 'lucide-react';
+import { getPdfByMaterial, savePdfAnnotations } from '../services/dbClient';
+
+const HIGHLIGHT_COLORS = [
+  { id: 'yellow', rgba: 'rgba(250, 204, 21, 0.38)', swatch: '#facc15', label: 'Yellow' },
+  { id: 'mint', rgba: 'rgba(52, 211, 153, 0.35)', swatch: '#34d399', label: 'Mint' },
+  { id: 'pink', rgba: 'rgba(244, 114, 182, 0.35)', swatch: '#f472b6', label: 'Pink' },
+];
+
+const PEN_COLORS = [
+  { id: 'ink-dark', color: '#0f172a', label: 'Ink' },
+  { id: 'ink-indigo', color: '#4f46e5', label: 'Indigo' },
+  { id: 'ink-rose', color: '#e11d48', label: 'Rose' },
+];
+
+export default function StudySideDrawer({
+  isOpen,
+  onOpen,
+  onClose,
+  activeTab = 'notes', // 'notes' | 'cheatsheets'
+  onTabChange,
+  savedNotes = [],
+  materials = [],
+  initialMaterialId = null,
+  initialPage = 1,
+  onJumpToSource,
+  formatTime,
+}) {
+  const [selectedMaterialId, setSelectedMaterialId] = useState(initialMaterialId);
+  const [currentPage, setCurrentPage] = useState(initialPage || 1);
+  const [totalPages, setTotalPages] = useState(1);
+  const [pdfVaultData, setPdfVaultData] = useState(null);
+  const [annotations, setAnnotations] = useState([]); // [{ pageNumber, tool, color, width, points }]
+  const [tool, setTool] = useState('highlighter'); // 'pen' | 'highlighter' | 'eraser'
+  const [penColor, setPenColor] = useState('#4f46e5');
+  const [highlightColor, setHighlightColor] = useState(HIGHLIGHT_COLORS[0].rgba);
+  const [savingStatus, setSavingStatus] = useState('');
+
+  const pdfRenderCanvasRef = useRef(null);
+  const inkCanvasRef = useRef(null);
+  const activeStrokeRef = useRef(null);
+  const isDrawingRef = useRef(false);
+
+  // Sync external deep-link requests (e.g. from Flashcards "View Source PDF (Page X)")
+  useEffect(() => {
+    if (initialMaterialId) {
+      setSelectedMaterialId(initialMaterialId);
+      setCurrentPage(initialPage || 1);
+    }
+  }, [initialMaterialId, initialPage]);
+
+  const activeMaterial =
+    materials.find((m) => (m._id || m.id) === selectedMaterialId) || null;
+
+  // Lazy-load PDF binary + annotations from MongoDB pdf_vault / localStorage
+  useEffect(() => {
+    if (!selectedMaterialId || activeTab !== 'cheatsheets') return;
+    let cancelled = false;
+    setPdfVaultData(null);
+
+    getPdfByMaterial(selectedMaterialId).then((vault) => {
+      if (cancelled) return;
+      setPdfVaultData(vault);
+      setAnnotations(Array.isArray(vault?.annotationsJson) ? vault.annotationsJson : []);
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedMaterialId, activeTab]);
+
+  // Render PDF page to background canvas (via pdfjs-dist if binary exists, else clean Document Sheet)
+  useEffect(() => {
+    if (!activeMaterial || activeTab !== 'cheatsheets') return;
+    let cancelled = false;
+
+    async function renderPage() {
+      const canvas = pdfRenderCanvasRef.current;
+      if (!canvas) return;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+
+      if (pdfVaultData?.pdfBase64) {
+        try {
+          const pdfjsLib = await import('pdfjs-dist');
+          pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
+            'pdfjs-dist/build/pdf.worker.min.mjs',
+            import.meta.url
+          ).toString();
+
+          const base64Part = pdfVaultData.pdfBase64.includes(',')
+            ? pdfVaultData.pdfBase64.split(',')[1]
+            : pdfVaultData.pdfBase64;
+          const binaryStr = atob(base64Part);
+          const bytes = new Uint8Array(binaryStr.length);
+          for (let i = 0; i < binaryStr.length; i++) {
+            bytes[i] = binaryStr.charCodeAt(i);
+          }
+
+          const pdf = await pdfjsLib.getDocument({ data: bytes }).promise;
+          if (cancelled) return;
+          setTotalPages(pdf.numPages || 1);
+          const safePage = Math.max(1, Math.min(pdf.numPages || 1, currentPage));
+          const page = await pdf.getPage(safePage);
+          const viewport = page.getViewport({ scale: 1.35 });
+          canvas.width = viewport.width;
+          canvas.height = viewport.height;
+          await page.render({ canvasContext: ctx, viewport }).promise;
+          return;
+        } catch {
+          // Fall back to clean document sheet below
+        }
+      }
+
+      // Clean Document Sheet fallback for pre-seeded demo PDFs
+      const pagesCount = activeMaterial.pageCount || activeMaterial.topicIndex?.length || 1;
+      setTotalPages(pagesCount);
+      canvas.width = 620;
+      canvas.height = 780;
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+      ctx.fillStyle = '#4f46e5';
+      ctx.font = 'bold 12px sans-serif';
+      ctx.fillText(`cogniraAI Lecture Cheatsheet • Page ${currentPage} of ${pagesCount}`, 36, 44);
+
+      ctx.fillStyle = '#0f172a';
+      ctx.font = 'bold 20px sans-serif';
+      ctx.fillText(activeMaterial.title.slice(0, 48), 36, 78);
+
+      ctx.strokeStyle = '#e2e8f0';
+      ctx.beginPath();
+      ctx.moveTo(36, 94);
+      ctx.lineTo(584, 94);
+      ctx.stroke();
+
+      const topics = activeMaterial.topicIndex || [];
+      let y = 130;
+      topics.forEach((sec, idx) => {
+        ctx.fillStyle = '#312e81';
+        ctx.font = 'bold 14px sans-serif';
+        ctx.fillText(`${idx + 1}. ${sec.sectionTitle} (${sec.pageRef})`, 36, y);
+        y += 24;
+
+        ctx.fillStyle = '#334155';
+        ctx.font = '13px sans-serif';
+        const words = (sec.highlightSnippet || '').split(' ');
+        let line = '';
+        for (const w of words) {
+          const test = line ? `${line} ${w}` : w;
+          if (ctx.measureText(test).width > 540) {
+            ctx.fillText(line, 44, y);
+            y += 20;
+            line = w;
+          } else {
+            line = test;
+          }
+        }
+        if (line) {
+          ctx.fillText(line, 44, y);
+          y += 32;
+        }
+      });
+
+      if (activeMaterial.extractedText) {
+        ctx.fillStyle = '#475569';
+        ctx.font = '12px sans-serif';
+        const excerptWords = activeMaterial.extractedText.slice(0, 600).split(' ');
+        let line = '';
+        y += 10;
+        for (const w of excerptWords) {
+          const test = line ? `${line} ${w}` : w;
+          if (ctx.measureText(test).width > 540) {
+            ctx.fillText(line, 36, y);
+            y += 18;
+            line = w;
+            if (y > 740) break;
+          } else {
+            line = test;
+          }
+        }
+        if (line && y <= 740) ctx.fillText(line, 36, y);
+      }
+    }
+
+    renderPage();
+    return () => {
+      cancelled = true;
+    };
+  }, [activeMaterial, pdfVaultData, currentPage, activeTab]);
+
+  // Draw annotations for current page
+  const redrawInkLayer = useCallback(() => {
+    const canvas = inkCanvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+    const pageStrokes = annotations.filter((a) => a.pageNumber === currentPage);
+    const all = activeStrokeRef.current ? [...pageStrokes, activeStrokeRef.current] : pageStrokes;
+
+    for (const st of all) {
+      if (!st.points || st.points.length < 2) continue;
+      ctx.save();
+      ctx.strokeStyle = st.color;
+      if (st.tool === 'highlighter') {
+        ctx.lineCap = 'butt';
+        ctx.lineJoin = 'round';
+        ctx.lineWidth = 18;
+        ctx.beginPath();
+        ctx.moveTo(st.points[0].x, st.points[0].y);
+        for (let i = 1; i < st.points.length; i++) {
+          ctx.lineTo(st.points[i].x, st.points[i].y);
+        }
+        ctx.stroke();
+      } else {
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        for (let i = 1; i < st.points.length; i++) {
+          const p0 = st.points[i - 1];
+          const p1 = st.points[i];
+          const pressureFactor = p1.isPen ? 0.5 + (p1.pressure || 0.5) : 1;
+          ctx.lineWidth = (st.width || 2.5) * pressureFactor;
+          ctx.beginPath();
+          ctx.moveTo(p0.x, p0.y);
+          ctx.lineTo(p1.x, p1.y);
+          ctx.stroke();
+        }
+      }
+      ctx.restore();
+    }
+  }, [annotations, currentPage]);
+
+  useEffect(() => {
+    redrawInkLayer();
+  }, [redrawInkLayer, pdfVaultData]);
+
+  const getInkPoint = (e) => {
+    const canvas = inkCanvasRef.current;
+    if (!canvas) return { x: 0, y: 0, pressure: 0.5, isPen: false };
+    const rect = canvas.getBoundingClientRect();
+    const scaleX = canvas.width / (rect.width || 1);
+    const scaleY = canvas.height / (rect.height || 1);
+    return {
+      x: (e.clientX - rect.left) * scaleX,
+      y: (e.clientY - rect.top) * scaleY,
+      pressure: typeof e.pressure === 'number' && e.pressure > 0 ? e.pressure : 0.5,
+      isPen: e.pointerType === 'pen',
+    };
+  };
+
+  const persistUpdatedAnnotations = async (nextList) => {
+    setAnnotations(nextList);
+    if (selectedMaterialId) {
+      setSavingStatus('Saving...');
+      await savePdfAnnotations(selectedMaterialId, nextList);
+      setSavingStatus('Saved');
+      setTimeout(() => setSavingStatus(''), 1500);
+    }
+  };
+
+  const handleInkPointerDown = (e) => {
+    e.preventDefault();
+    const pt = getInkPoint(e);
+
+    if (tool === 'eraser') {
+      const next = annotations.filter((st) => {
+        if (st.pageNumber !== currentPage) return true;
+        return !st.points.some((p) => Math.hypot(p.x - pt.x, p.y - pt.y) < 18);
+      });
+      if (next.length !== annotations.length) {
+        persistUpdatedAnnotations(next);
+      }
+      return;
+    }
+
+    isDrawingRef.current = true;
+    const effectiveTool = e.pointerType === 'pen' ? 'pen' : tool;
+    activeStrokeRef.current = {
+      pageNumber: currentPage,
+      tool: effectiveTool,
+      color: effectiveTool === 'highlighter' ? highlightColor : penColor,
+      width: effectiveTool === 'highlighter' ? 18 : 2.5,
+      points: [pt],
+      lineAnchorY: pt.y,
+    };
+    e.currentTarget.setPointerCapture?.(e.pointerId);
+  };
+
+  const handleInkPointerMove = (e) => {
+    if (!isDrawingRef.current || !activeStrokeRef.current) return;
+    e.preventDefault();
+    const pt = getInkPoint(e);
+    // Smooth horizontal line snapping for mouse highlighter strokes
+    if (activeStrokeRef.current.tool === 'highlighter' && !pt.isPen) {
+      const dy = Math.abs(pt.y - activeStrokeRef.current.lineAnchorY);
+      if (dy < 14) {
+        pt.y = activeStrokeRef.current.lineAnchorY;
+      } else {
+        activeStrokeRef.current.lineAnchorY = pt.y;
+      }
+    }
+    activeStrokeRef.current.points.push(pt);
+    redrawInkLayer();
+  };
+
+  const handleInkPointerUp = (e) => {
+    if (!isDrawingRef.current || !activeStrokeRef.current) return;
+    isDrawingRef.current = false;
+    const finished = activeStrokeRef.current;
+    activeStrokeRef.current = null;
+    if (finished.points.length > 1) {
+      const next = [...annotations, finished];
+      persistUpdatedAnnotations(next);
+    }
+    e.currentTarget.releasePointerCapture?.(e.pointerId);
+  };
+
+  const parseSeconds = (ts) => {
+    const parts = ts.split(':').map(Number);
+    return parts.length === 2 ? parts[0] * 60 + parts[1] : 0;
+  };
+
+  return (
+    <>
+      {/* Right-Edge Tab Handle when drawer is closed */}
+      {!isOpen && (
+        <button
+          type="button"
+          onClick={onOpen}
+          title="Open Saved Notes & Lecture Cheatsheets"
+          className="fixed right-0 top-1/2 -translate-y-1/2 z-30 flex items-center space-x-1.5 px-2.5 py-3 rounded-l-2xl bg-white/90 dark:bg-slate-900/90 backdrop-blur-md border border-r-0 border-slate-200 dark:border-slate-700 shadow-lg text-xs font-bold text-slate-700 dark:text-slate-200 hover:bg-indigo-50 dark:hover:bg-indigo-950/60 transition-colors cursor-pointer"
+        >
+          <PanelRightOpen className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+          <span className="hidden sm:inline [writing-mode:vertical-rl] rotate-180 tracking-wide">
+            Study Drawer
+          </span>
+        </button>
+      )}
+
+      {/* Slide-In Right Drawer */}
+      {isOpen && (
+        <div className="fixed inset-y-0 right-0 z-50 w-full sm:w-[540px] md:w-[620px] bg-white dark:bg-slate-900 border-l border-slate-200 dark:border-slate-800 shadow-2xl flex flex-col animate-in slide-in-from-right duration-200">
+          {/* Header */}
+          <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+            <div className="flex items-center space-x-2">
+              <button
+                type="button"
+                onClick={() => onTabChange('notes')}
+                className={`flex items-center space-x-1.5 px-3 py-1.5 rounded-xl text-xs font-bold cursor-pointer ${
+                  activeTab === 'notes'
+                    ? 'bg-indigo-600 text-white'
+                    : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                }`}
+              >
+                <FileText className="w-3.5 h-3.5" />
+                <span>Saved Notes ({savedNotes.length})</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => onTabChange('cheatsheets')}
+                className={`flex items-center space-x-1.5 px-3 py-1.5 rounded-xl text-xs font-bold cursor-pointer ${
+                  activeTab === 'cheatsheets'
+                    ? 'bg-indigo-600 text-white'
+                    : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                }`}
+              >
+                <BookOpen className="w-3.5 h-3.5" />
+                <span>Lecture Notes / Cheatsheets</span>
+              </button>
+            </div>
+
+            <button
+              type="button"
+              onClick={onClose}
+              className="p-1.5 rounded-xl text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+
+          {/* Drawer Content */}
+          <div className="flex-1 overflow-y-auto p-5">
+            {activeTab === 'notes' ? (
+              <div className="space-y-4">
+                {savedNotes.length === 0 ? (
+                  <p className="text-xs text-slate-500 text-center py-10">
+                    No saved notes yet. Use the Floating Notepad and click Save.
+                  </p>
+                ) : (
+                  savedNotes.map((note) => {
+                    const origin = note.originContext || {};
+                    const isVideo = origin.sourceType !== 'pdf';
+                    return (
+                      <div
+                        key={note._id || note.id}
+                        className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-800 space-y-3"
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                            {note.title}
+                          </h3>
+                          {note.strokesJson?.length > 0 && (
+                            <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-indigo-100 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300">
+                              + {note.strokesJson.length} ink strokes
+                            </span>
+                          )}
+                        </div>
+
+                        {/* Clickable Source Context Deep-Link Badge */}
+                        {origin.title && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onJumpToSource?.({
+                                sourceType: isVideo ? 'video' : 'pdf',
+                                materialId: origin.materialId,
+                                timestampSeconds: origin.startTimestamp || 0,
+                                pageNumber: origin.startPage || 1,
+                              })
+                            }
+                            className="inline-flex items-center space-x-1.5 px-2.5 py-1 rounded-xl bg-white dark:bg-slate-900 border border-indigo-200 dark:border-indigo-800 text-[11px] font-semibold text-indigo-700 dark:text-indigo-300 hover:bg-indigo-50 dark:hover:bg-indigo-950/60 cursor-pointer"
+                          >
+                            {isVideo ? (
+                              <Video className="w-3.5 h-3.5" />
+                            ) : (
+                              <BookOpen className="w-3.5 h-3.5" />
+                            )}
+                            <span>
+                              {isVideo
+                                ? `Video: ${origin.title.slice(0, 28)} • Started at ${formatTime(
+                                    origin.startTimestamp || 0
+                                  )}`
+                                : `PDF: ${origin.title.slice(0, 28)} • Page ${origin.startPage || 1}`}
+                            </span>
+                          </button>
+                        )}
+
+                        <p className="text-xs text-slate-700 dark:text-slate-300 whitespace-pre-wrap leading-relaxed">
+                          {note.typedText}
+                        </p>
+
+                        {/* Clickable Timestamp Chips */}
+                        {note.timestamps?.length > 0 && (
+                          <div className="flex flex-wrap gap-1.5 pt-1">
+                            {note.timestamps.map((ts, i) => (
+                              <button
+                                key={i}
+                                type="button"
+                                onClick={() =>
+                                  onJumpToSource?.({
+                                    sourceType: 'video',
+                                    materialId: origin.materialId || 'vid-1',
+                                    timestampSeconds: parseSeconds(ts),
+                                  })
+                                }
+                                className="inline-flex items-center space-x-1 px-2 py-0.5 rounded-lg bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 font-mono text-[11px] font-bold border border-indigo-200 dark:border-indigo-800 cursor-pointer"
+                              >
+                                <Clock className="w-3 h-3" />
+                                <span>[{ts}]</span>
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            ) : (
+              /* Tab 2: Lecture Notes / Cheatsheets + Annotated PDF Reader */
+              <div className="space-y-4">
+                {!activeMaterial ? (
+                  <div className="space-y-3">
+                    <p className="text-xs text-slate-500 dark:text-slate-400">
+                      Select a saved lecture PDF or cheatsheet to view and annotate with Stylus Ink or Mouse Highlighter:
+                    </p>
+                    {materials.map((mat) => (
+                      <button
+                        key={mat._id || mat.id}
+                        type="button"
+                        onClick={() => {
+                          setSelectedMaterialId(mat._id || mat.id);
+                          setCurrentPage(1);
+                        }}
+                        className="w-full text-left p-4 rounded-2xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-800 hover:border-indigo-400 flex items-center justify-between cursor-pointer"
+                      >
+                        <div>
+                          <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                            {mat.title}
+                          </h3>
+                          <p className="text-xs text-slate-500 dark:text-slate-400">
+                            {mat.pageCount || 12} pages • {mat.subject}
+                          </p>
+                        </div>
+                        <span className="text-xs font-semibold text-indigo-600 dark:text-indigo-400">
+                          Annotate →
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="space-y-3">
+                    {/* Reader Header & Back */}
+                    <div className="flex items-center justify-between gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setSelectedMaterialId(null)}
+                        className="text-xs font-semibold text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
+                      >
+                        ← All Cheatsheets
+                      </button>
+                      <div className="flex items-center space-x-2 text-xs">
+                        {savingStatus && (
+                          <span className="text-emerald-600 dark:text-emerald-400 font-semibold flex items-center space-x-1">
+                            <Check className="w-3 h-3" />
+                            <span>{savingStatus}</span>
+                          </span>
+                        )}
+                        <button
+                          type="button"
+                          disabled={currentPage <= 1}
+                          onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
+                          className="p-1 rounded-lg border border-slate-200 dark:border-slate-700 disabled:opacity-40 cursor-pointer"
+                        >
+                          <ChevronLeft className="w-4 h-4" />
+                        </button>
+                        <span className="font-mono font-bold">
+                          Page {currentPage} / {totalPages}
+                        </span>
+                        <button
+                          type="button"
+                          disabled={currentPage >= totalPages}
+                          onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
+                          className="p-1 rounded-lg border border-slate-200 dark:border-slate-700 disabled:opacity-40 cursor-pointer"
+                        >
+                          <ChevronRight className="w-4 h-4" />
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Floating Annotation Toolbar */}
+                    <div className="p-2.5 rounded-2xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center space-x-1">
+                        <button
+                          type="button"
+                          onClick={() => setTool('highlighter')}
+                          className={`flex items-center space-x-1 px-2.5 py-1.5 rounded-xl text-xs font-bold cursor-pointer ${
+                            tool === 'highlighter'
+                              ? 'bg-amber-400 text-slate-950'
+                              : 'text-slate-700 dark:text-slate-300'
+                          }`}
+                        >
+                          <Highlighter className="w-3.5 h-3.5" />
+                          <span>Highlighter</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setTool('pen')}
+                          className={`flex items-center space-x-1 px-2.5 py-1.5 rounded-xl text-xs font-bold cursor-pointer ${
+                            tool === 'pen'
+                              ? 'bg-indigo-600 text-white'
+                              : 'text-slate-700 dark:text-slate-300'
+                          }`}
+                        >
+                          <PenTool className="w-3.5 h-3.5" />
+                          <span>Stylus Pen</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setTool('eraser')}
+                          className={`flex items-center space-x-1 px-2.5 py-1.5 rounded-xl text-xs font-bold cursor-pointer ${
+                            tool === 'eraser'
+                              ? 'bg-rose-600 text-white'
+                              : 'text-slate-700 dark:text-slate-300'
+                          }`}
+                        >
+                          <Eraser className="w-3.5 h-3.5" />
+                          <span>Eraser</span>
+                        </button>
+                      </div>
+
+                      <div className="flex items-center space-x-1.5">
+                        {tool === 'highlighter' &&
+                          HIGHLIGHT_COLORS.map((hc) => (
+                            <button
+                              key={hc.id}
+                              type="button"
+                              onClick={() => setHighlightColor(hc.rgba)}
+                              title={hc.label}
+                              style={{ backgroundColor: hc.swatch }}
+                              className={`w-4 h-4 rounded-full cursor-pointer ${
+                                highlightColor === hc.rgba ? 'ring-2 ring-slate-900 dark:ring-white' : ''
+                              }`}
+                            />
+                          ))}
+                        {tool === 'pen' &&
+                          PEN_COLORS.map((pc) => (
+                            <button
+                              key={pc.id}
+                              type="button"
+                              onClick={() => setPenColor(pc.color)}
+                              title={pc.label}
+                              style={{ backgroundColor: pc.color }}
+                              className={`w-4 h-4 rounded-full cursor-pointer ${
+                                penColor === pc.color ? 'ring-2 ring-indigo-500' : ''
+                              }`}
+                            />
+                          ))}
+                      </div>
+                    </div>
+
+                    {/* Dual-Canvas Annotated PDF Page */}
+                    <div className="relative rounded-2xl overflow-hidden border border-slate-200 dark:border-slate-700 bg-white shadow-sm">
+                      <canvas
+                        ref={pdfRenderCanvasRef}
+                        width={620}
+                        height={780}
+                        className="w-full h-auto block"
+                      />
+                      <canvas
+                        ref={inkCanvasRef}
+                        width={620}
+                        height={780}
+                        onPointerDown={handleInkPointerDown}
+                        onPointerMove={handleInkPointerMove}
+                        onPointerUp={handleInkPointerUp}
+                        onPointerCancel={handleInkPointerUp}
+                        style={{ touchAction: 'none' }}
+                        className="absolute inset-0 w-full h-full cursor-crosshair"
+                      />
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+    </>
+  );
+}

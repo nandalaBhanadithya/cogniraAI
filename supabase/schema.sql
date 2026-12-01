@@ -1,5 +1,5 @@
 -- supabase/schema.sql
--- Cogniar.AI LMS 3.0 Relational Schema (PostgreSQL / Supabase Free Tier)
+-- cogniraAI LMS 3.0 Relational Schema (PostgreSQL / Supabase Free Tier)
 
 CREATE EXTENSION IF NOT EXISTS "pgcrypto";
 
