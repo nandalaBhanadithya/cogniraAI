@@ -86,48 +86,7 @@ export const initialStudentProgress = {
   ]
 };
 
-export const initialTestScorecard = [
-  {
-    id: 'test-1',
-    quizTitle: 'Quiz #2: Gradient Flow & Calculus',
-    topic: 'Backpropagation & Chain Rule',
-    score: 48,
-    status: 'Needs Focus',
-    badgeVariant: 'amber',
-    diagnosticDetail: 'Missed 3/6 questions on Jacobian matrix sizing and multivariable chain rule application.',
-    recommendationId: 'rec-2'
-  },
-  {
-    id: 'test-2',
-    quizTitle: 'Quiz #3: Relational Execution & SQL',
-    topic: 'SQL Joins & Indexing',
-    score: 52,
-    status: 'Needs Focus',
-    badgeVariant: 'amber',
-    diagnosticDetail: 'Missed 3/5 indexing questions in Quiz #3. Conflated Left Join null-suppression with WHERE clause filtering.',
-    recommendationId: 'rec-1'
-  },
-  {
-    id: 'test-3',
-    quizTitle: 'Quiz #4: Vector Databases & HNSW',
-    topic: 'Vector Similarity & Clustering',
-    score: 84,
-    status: 'Proficient',
-    badgeVariant: 'indigo',
-    diagnosticDetail: 'Solid grasp of Euclidean vs Cosine distance; minor timing slip on quantization parameters.',
-    recommendationId: null
-  },
-  {
-    id: 'test-4',
-    quizTitle: 'Quiz #1: Neural Network Foundations',
-    topic: 'Activation Functions & Non-Linearities',
-    score: 95,
-    status: 'Mastered',
-    badgeVariant: 'emerald',
-    diagnosticDetail: 'Perfect score on ReLU, GELU, Swish and dying ReLU detection benchmarks.',
-    recommendationId: null
-  }
-];
+export const initialTestScorecard = [];
 
 export const initialAiRecommendations = [
   {
@@ -323,14 +282,4 @@ export const initialHistoricalRecords = [
   }
 ];
 
-export const sampleNotes = `# Module 4: Neural Network Optimization Notes
-
-## Key Takeaways:
-- [03:15] Gradient descent struggles in ill-conditioned quadratic ravines; eigenvalues of the Hessian determine oscillation frequency.
-- [06:40] Vectorized chain rule requires keeping track of tensor contraction indices. Outer products must match batch dimensions.
-- [08:42] Weight decay effectively applies an L2 penalty to the parameters, keeping weights within a stable hypersphere.
-
-## Action Items:
-- Re-run Quiz #2 after reviewing the recommended visual module.
-- Implement AdamW with decoupled weight decay in PyTorch lab.
-`;
+export const sampleNotes = `# Study Notes\n\nStart typing or toggle Stylus to capture notes linked to your current lesson.`;

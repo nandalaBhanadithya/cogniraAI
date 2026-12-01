@@ -34,12 +34,16 @@ import {
   saveFlashcards,
   updateFlashcardSrs,
   simulateSrsTimeJump,
+  drawUniqueTest,
+  getQuestionBankCount,
+  recordWeakQuestions,
   getCachedMaterials,
   getCachedQuizzesWithMaterials,
   getCachedQuizAttempts,
   getCachedFlashcards,
   DEFAULT_STUDENT_ID,
 } from '../services/dbClient';
+import { evaluateQuizTelemetry } from '../services/quizEngine';
 import StudySideDrawer from './StudySideDrawer';
 
 export default function StudentWorkspace({
@@ -95,6 +99,8 @@ export default function StudentWorkspace({
   // Fullscreen Cheat-Resistant Exam State
   const [isExamOpen, setIsExamOpen] = useState(false);
   const [examStage, setExamStage] = useState('questions'); // 'questions' | 'report'
+  const [activeExamQuestions, setActiveExamQuestions] = useState([]);
+  const [examBankRecycled, setExamBankRecycled] = useState(false);
   const [activeExamReport, setActiveExamReport] = useState(null);
   const [quizAnswers, setQuizAnswers] = useState({});
   const [violationCount, setViolationCount] = useState(0);
@@ -272,86 +278,55 @@ export default function StudentWorkspace({
       if (isSubmittingRef.current || !activeQuiz) return;
       isSubmittingRef.current = true;
 
-      const questions = activeQuiz.questions_json || activeQuiz.questions || [];
-      let correctCount = 0;
+      const questions =
+        activeExamQuestions.length > 0
+          ? activeExamQuestions
+          : activeQuiz.questions_json || activeQuiz.questions || [];
       const telemetry = {};
-      const missedDiagnoses = [];
-      const newFlashcards = [];
-      const behavioralCounts = {
-        solidMastery: 0,
-        conceptualConfusion: 0,
-        rushedGuess: 0,
-        luckyGuess: 0,
-      };
-
-      questions.forEach((q, idx) => {
-        const selectedIdx = quizAnswers[q.id];
-        const isCorrect = selectedIdx === q.correct_index;
-        if (isCorrect) correctCount += 1;
-
-        const timeSpentSec = questionTimersRef.current[q.id] || q.metadata?.expected_time_sec || 40;
-        const switches = optionSwitchesRef.current[q.id] || 0;
-
-        telemetry[q.id] = {
-          selected_index: selectedIdx ?? null,
-          correct_index: q.correct_index,
-          is_correct: isCorrect,
-          time_spent_sec: timeSpentSec,
-          option_switches: switches,
+      questions.forEach((q) => {
+        const qId = q._id || q.id;
+        telemetry[qId] = {
+          selected_index: quizAnswers[qId] ?? null,
+          time_spent_sec: questionTimersRef.current[qId] || q.expectedTimeSec || q.metadata?.expected_time_sec || 40,
+          option_switches: optionSwitchesRef.current[qId] || 0,
         };
-
-        if (isCorrect) {
-          if (timeSpentSec < 10 || switches >= 2) {
-            behavioralCounts.luckyGuess += 1;
-          } else {
-            behavioralCounts.solidMastery += 1;
-          }
-        } else {
-          if (timeSpentSec < 15) {
-            behavioralCounts.rushedGuess += 1;
-          } else {
-            behavioralCounts.conceptualConfusion += 1;
-          }
-
-          const diagMsg =
-            selectedIdx !== undefined && q.metadata?.distractor_diagnosis?.[String(selectedIdx)]
-              ? q.metadata.distractor_diagnosis[String(selectedIdx)]
-              : 'Concept skipped or needs review.';
-          missedDiagnoses.push({
-            questionNum: idx + 1,
-            conceptTag: q.metadata?.concept_tag || 'Core Concept',
-            subtopic: q.metadata?.subtopic || '',
-            diagnosis: diagMsg,
-            remediationHint: q.metadata?.remediation_hint || '',
-          });
-          newFlashcards.push({
-            studentId: DEFAULT_STUDENT_ID,
-            materialId: activeQuiz.materialId || activeQuiz.material_id,
-            sourceSection: q.metadata?.subtopic || q.metadata?.concept_tag || 'Core Concept',
-            pageRef: `Page ${Math.min(12, idx + 1)}`,
-            conceptTag: q.metadata?.concept_tag || 'Review Concept',
-            frontPrompt: q.question,
-            backExplanation: `${q.options?.[q.correct_index] || ''} — ${
-              q.metadata?.remediation_hint || diagMsg
-            }`,
-            masteryLevel: 1,
-          });
-        }
       });
 
-      const scorePct = questions.length > 0 ? Math.round((correctCount / questions.length) * 100) : 0;
+      const evaluation = evaluateQuizTelemetry({
+        questions,
+        answers: quizAnswers,
+        telemetry,
+      });
+
+      const newFlashcards = evaluation.missedDiagnoses.map((m) => {
+        const matchedQ = questions.find((q) => (q._id || q.id) === m.questionId);
+        const correctIdx = matchedQ?.correctIndex ?? matchedQ?.correct_index ?? 0;
+        return {
+          studentId: DEFAULT_STUDENT_ID,
+          materialId: activeQuiz.materialId || activeQuiz.material_id,
+          sourceSection: m.subtopic || m.conceptTag || 'Core Concept',
+          pageRef: m.pageRef || 'Pages 1–3',
+          conceptTag: m.conceptTag || 'Review Concept',
+          frontPrompt: matchedQ?.question || m.conceptTag,
+          backExplanation: `${matchedQ?.options?.[correctIdx] || ''} — ${
+            m.remediationHint || m.diagnosis
+          }`,
+          masteryLevel: 1,
+        };
+      });
+
       const analysisReport = {
         quizTitle: activeQuiz.courses_materials?.title || activeQuiz.title || 'Assessment',
-        correctCount,
-        totalQuestions: questions.length,
+        correctCount: evaluation.correctCount,
+        totalQuestions: evaluation.totalQuestions,
         integrityStatus: integrityFlag ? integrityFlag : 'Verified Clean',
-        behavioralCounts,
-        missedDiagnoses,
+        behavioralCounts: evaluation.behavioralCounts,
+        missedDiagnoses: evaluation.missedDiagnoses,
         summary: integrityFlag
-          ? `Auto-submitted (${integrityFlag}). Scored ${scorePct}%.`
-          : missedDiagnoses.length === 0
-          ? 'Solid Mastery across all assessment items!'
-          : `Scored ${scorePct}%. Added ${newFlashcards.length} spaced-repetition flashcard(s).`,
+          ? `Auto-submitted (${integrityFlag}). Scored ${evaluation.scorePct}%.`
+          : evaluation.missedDiagnoses.length === 0
+          ? 'Solid Mastery across all 6 questions!'
+          : `Scored ${evaluation.scorePct}%. Added ${newFlashcards.length} spaced-repetition flashcard(s).`,
       };
 
       const savedAtt = await saveQuizAttempt({
@@ -359,9 +334,13 @@ export default function StudentWorkspace({
         quizId: activeQuiz._id || activeQuiz.id,
         materialId: activeQuiz.materialId || activeQuiz.material_id,
         answersTelemetry: telemetry,
-        scorePct,
+        scorePct: evaluation.scorePct,
         aiDiagnosis: analysisReport,
       });
+
+      if (evaluation.weakQuestionIds.length > 0) {
+        await recordWeakQuestions(DEFAULT_STUDENT_ID, evaluation.weakQuestionIds);
+      }
 
       if (newFlashcards.length > 0) {
         const savedFc = await saveFlashcards(newFlashcards);
@@ -372,17 +351,33 @@ export default function StudentWorkspace({
 
       // Keep browser fullscreen active and transition directly to In-Fullscreen Report!
       setShowViolationModal(false);
-      setActiveExamReport({ ...savedAtt.data, scorePct, analysisReport });
+      setActiveExamReport({ ...savedAtt.data, scorePct: evaluation.scorePct, analysisReport });
       setExamStage('report');
       setPastAttempts((prev) => [savedAtt.data, ...prev]);
       isSubmittingRef.current = false;
     },
-    [activeQuiz, quizAnswers]
+    [activeQuiz, activeExamQuestions, quizAnswers]
   );
 
-  // --- Start Fullscreen Exam ---
-  const handleStartExam = (quizObj) => {
-    if (quizObj) setSelectedQuizId(quizObj._id || quizObj.id);
+  // --- Start Fullscreen Exam (Draws 6 Unique Stratified Questions) ---
+  const handleStartExam = async (quizObj) => {
+    const targetQuiz = quizObj || activeQuiz;
+    if (!targetQuiz) return;
+    setSelectedQuizId(targetQuiz._id || targetQuiz.id);
+
+    const matId = targetQuiz.materialId || targetQuiz.material_id;
+    const drawRes = await drawUniqueTest({
+      studentId: DEFAULT_STUDENT_ID,
+      materialId: matId,
+    });
+
+    const drawnQuestions =
+      drawRes?.selectedQuestions?.length > 0
+        ? drawRes.selectedQuestions
+        : (targetQuiz.questions_json || targetQuiz.questions || []).slice(0, 6);
+
+    setActiveExamQuestions(drawnQuestions);
+    setExamBankRecycled(Boolean(drawRes?.bankRecycled));
     setQuizAnswers({});
     setActiveExamReport(null);
     setExamStage('questions');
@@ -1026,33 +1021,37 @@ export default function StudentWorkspace({
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            {persistedQuizzes.map((qz) => (
-              <div
-                key={qz._id || qz.id}
-                className="p-5 rounded-2xl bg-slate-50 dark:bg-slate-800/40 border border-slate-200 dark:border-slate-800 flex flex-col justify-between gap-4"
-              >
-                <div className="space-y-1.5">
-                  <span className="inline-block text-[11px] font-semibold px-2.5 py-0.5 rounded-full bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800">
-                    Difficulty {qz.difficulty_target || '5–8/10'}
-                  </span>
-                  <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">
-                    {qz.courses_materials?.title || qz.title || 'Course Assessment'}
-                  </h3>
-                  <p className="text-xs text-slate-500 dark:text-slate-400">
-                    {(qz.questions_json || qz.questions || []).length} application questions
-                  </p>
-                </div>
-
-                <button
-                  type="button"
-                  onClick={() => handleStartExam(qz)}
-                  className="inline-flex items-center justify-center space-x-2 px-4 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs cursor-pointer"
+            {persistedQuizzes.map((qz) => {
+              const matId = qz.materialId || qz.material_id;
+              const bankCount = getQuestionBankCount(matId) || (qz.questions_json || qz.questions || []).length;
+              return (
+                <div
+                  key={qz._id || qz.id}
+                  className="p-5 rounded-2xl bg-slate-50 dark:bg-slate-800/40 border border-slate-200 dark:border-slate-800 flex flex-col justify-between gap-4"
                 >
-                  <Maximize2 className="w-3.5 h-3.5" />
-                  <span>Launch Fullscreen Exam</span>
-                </button>
-              </div>
-            ))}
+                  <div className="space-y-1.5">
+                    <span className="inline-block text-[11px] font-semibold px-2.5 py-0.5 rounded-full bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800">
+                      6 Unique Questions / Test • {bankCount} in Bank
+                    </span>
+                    <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                      {qz.courses_materials?.title || qz.title || 'Course Assessment'}
+                    </h3>
+                    <p className="text-xs text-slate-500 dark:text-slate-400">
+                      Topic-spread sampling across PDF sections
+                    </p>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => handleStartExam(qz)}
+                    className="inline-flex items-center justify-center space-x-2 px-4 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs cursor-pointer"
+                  >
+                    <Maximize2 className="w-3.5 h-3.5" />
+                    <span>Launch Fullscreen Exam</span>
+                  </button>
+                </div>
+              );
+            })}
           </div>
         </div>
       )}
@@ -1067,23 +1066,13 @@ export default function StudentWorkspace({
             </h2>
 
             {pastAttempts.length === 0 ? (
-              <div className="space-y-3">
-                {diagnosticScorecard.map((item) => (
-                  <div
-                    key={item.id}
-                    className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-800/40 border border-slate-200 dark:border-slate-800 flex items-center justify-between"
-                  >
-                    <div>
-                      <h3 className="text-xs sm:text-sm font-bold text-slate-900 dark:text-slate-100">
-                        {item.score < 60 ? getHumanReviewLabel(item.topic) : item.topic}
-                      </h3>
-                      <p className="text-xs text-slate-500 dark:text-slate-400">{item.quizTitle}</p>
-                    </div>
-                    <span className="text-sm font-bold text-indigo-600 dark:text-indigo-400">
-                      {item.score}%
-                    </span>
-                  </div>
-                ))}
+              <div className="p-6 rounded-2xl bg-slate-50 dark:bg-slate-800/40 border border-dashed border-slate-200 dark:border-slate-700 text-center space-y-2">
+                <p className="text-sm font-bold text-slate-800 dark:text-slate-200">
+                  No quiz attempts recorded yet
+                </p>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Launch a 6-question assessment in the Assessments tab to generate your behavioural analysis and improvement plan.
+                </p>
               </div>
             ) : (
               <div className="space-y-4">
@@ -1267,27 +1256,34 @@ export default function StudentWorkspace({
         >
           {examStage === 'questions' ? (
             <div className="max-w-3xl mx-auto px-4 sm:px-6 py-8 space-y-6">
-              <div className="flex items-center justify-between pb-4 border-b border-slate-200 dark:border-slate-800">
+              <div className="flex flex-wrap items-center justify-between gap-2 pb-4 border-b border-slate-200 dark:border-slate-800">
                 <div>
-                  <p className="text-xs font-semibold text-indigo-600 dark:text-indigo-400">
-                    Focus-Protected Assessment
-                  </p>
-                  <h2 className="text-lg sm:text-xl font-extrabold text-slate-900 dark:text-slate-100">
+                  <div className="flex items-center space-x-2">
+                    <p className="text-xs font-semibold text-indigo-600 dark:text-indigo-400">
+                      Focus-Protected 6-Question Assessment
+                    </p>
+                    {examBankRecycled && (
+                      <span className="text-[11px] font-bold px-2 py-0.5 rounded-full bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800">
+                        Full Bank Completed — Reviewing Priority Weak Concepts
+                      </span>
+                    )}
+                  </div>
+                  <h2 className="text-lg sm:text-xl font-extrabold text-slate-900 dark:text-slate-100 mt-0.5">
                     {activeQuiz.courses_materials?.title || activeQuiz.title || 'Course Assessment'}
                   </h2>
                 </div>
                 <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">
-                  {Object.keys(quizAnswers).length} /{' '}
-                  {(activeQuiz.questions_json || activeQuiz.questions || []).length} answered
+                  {Object.keys(quizAnswers).length} / {activeExamQuestions.length} answered
                 </span>
               </div>
 
               <div className="space-y-5">
-                {(activeQuiz.questions_json || activeQuiz.questions || []).map((q, qIdx) => {
-                  const selected = quizAnswers[q.id];
+                {activeExamQuestions.map((q, qIdx) => {
+                  const qId = q._id || q.id;
+                  const selected = quizAnswers[qId];
                   return (
                     <div
-                      key={q.id}
+                      key={qId}
                       className="p-6 rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-4"
                     >
                       <p className="text-sm font-bold text-slate-900 dark:text-slate-100 leading-relaxed">
@@ -1302,7 +1298,7 @@ export default function StudentWorkspace({
                             <button
                               key={optIdx}
                               type="button"
-                              onClick={() => handleSelectOption(q.id, optIdx)}
+                              onClick={() => handleSelectOption(qId, optIdx)}
                               className={`w-full text-left px-4 py-3 rounded-2xl border text-xs sm:text-sm transition-all cursor-pointer ${
                                 isPicked
                                   ? 'bg-indigo-50 dark:bg-indigo-950/60 border-indigo-500 text-indigo-950 dark:text-indigo-100 font-semibold'

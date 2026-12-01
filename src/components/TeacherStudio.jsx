@@ -17,22 +17,34 @@ import {
   ChevronUp,
   CheckCircle2,
   SlidersHorizontal,
+  Trash2,
+  ShieldAlert,
 } from 'lucide-react';
 import {
   executeAiAction,
   validateCourseworkFile,
   MAX_PDF_ACADEMIC_CHARS,
   validateAcademicText,
+  validateDocumentTopicOnce,
 } from '../services/aiClient';
 import { extractTextFromPdf } from '../services/pdfExtractor';
 import {
   saveCourseMaterial,
   saveQuiz,
+  saveQuestionBank,
+  getQuestionBankCount,
+  deleteDocumentCascade,
   listQuizzesWithMaterials,
   getCachedQuizzesWithMaterials,
 } from '../services/dbClient';
+import {
+  chunkPdfPages,
+  deduplicateQuestionBank,
+  MAX_PDF_BANK_CHARS,
+} from '../services/quizEngine';
 
 export default function TeacherStudio({
+  userRole = 'teacher',
   scheduledClasses,
   onScheduleClass,
   onTriggerNotification,
@@ -40,6 +52,7 @@ export default function TeacherStudio({
   onUploadLecture,
   onAiStateUpdate,
 }) {
+  const isTeacher = userRole === 'teacher';
   const [isDragging, setIsDragging] = useState(false);
   const [uploadStage, setUploadStage] = useState('idle'); // 'idle' | 'uploading' | 'processing' | 'done'
   const [currentFile, setCurrentFile] = useState(null);
@@ -47,7 +60,15 @@ export default function TeacherStudio({
   const [guardrailAlert, setGuardrailAlert] = useState(null);
   const [transcriptExcerpt, setTranscriptExcerpt] = useState('');
   const [pdfStats, setPdfStats] = useState(null);
+  const [bankProgress, setBankProgress] = useState(null); // { batch, totalBatches, count }
+  const [batchStatuses, setBatchStatuses] = useState([]); // [{ id, filename, status, detail }]
   const [persistedQuizzes, setPersistedQuizzes] = useState(() => getCachedQuizzesWithMaterials());
+
+  // Dual-Confirmation Delete Modal State
+  const [deleteTarget, setDeleteTarget] = useState(null); // { documentId, title }
+  const [deleteConfirmChecked, setDeleteConfirmChecked] = useState(false);
+  const [deleteConfirmText, setDeleteConfirmText] = useState('');
+  const [isDeleting, setIsDeleting] = useState(false);
 
   // Progressive disclosure: hide secondary session settings & timetable by default
   const [showSessionSettings, setShowSessionSettings] = useState(false);
@@ -69,33 +90,98 @@ export default function TeacherStudio({
     });
   }, []);
 
+  const processBatchFiles = async (fileList) => {
+    if (!isTeacher) {
+      setGuardrailAlert('Forbidden: Only authenticated teachers can upload documents.');
+      return;
+    }
+    const files = Array.from(fileList || []);
+    if (files.length === 0) return;
+
+    const validFiles = [];
+    for (const file of files) {
+      const validation = validateCourseworkFile(file);
+      if (!validation.valid) {
+        setGuardrailAlert(`${file.name}: ${validation.reason}`);
+        continue;
+      }
+      validFiles.push(file);
+    }
+    if (validFiles.length === 0) return;
+
+    setGuardrailAlert(null);
+    setBatchStatuses(
+      validFiles.map((f, idx) => ({
+        id: `batch_${idx}_${f.name}`,
+        filename: f.name,
+        status: 'Queued',
+        detail: 'Waiting...',
+      }))
+    );
+
+    for (let i = 0; i < validFiles.length; i++) {
+      const file = validFiles[i];
+      setBatchStatuses((prev) =>
+        prev.map((item, idx) =>
+          idx === i ? { ...item, status: 'Processing', detail: 'Extracting pages & chunking...' } : item
+        )
+      );
+      const outcome = await simulateUpload(file);
+      setBatchStatuses((prev) =>
+        prev.map((item, idx) =>
+          idx === i
+            ? {
+                ...item,
+                status: outcome?.ok ? 'Indexed & Ready' : 'Rejected',
+                detail: outcome?.detail || 'Completed',
+              }
+            : item
+        )
+      );
+    }
+  };
+
   const handleDrop = (e) => {
     e.preventDefault();
     setIsDragging(false);
     if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
-      const file = e.dataTransfer.files[0];
-      const validation = validateCourseworkFile(file);
-      if (!validation.valid) {
-        setGuardrailAlert(validation.reason);
-        return;
-      }
-      setGuardrailAlert(null);
-      simulateUpload(file);
+      processBatchFiles(e.dataTransfer.files);
     }
   };
 
   const handleFileSelect = (e) => {
     if (e.target.files && e.target.files.length > 0) {
-      const file = e.target.files[0];
-      const validation = validateCourseworkFile(file);
-      if (!validation.valid) {
-        setGuardrailAlert(validation.reason);
-        e.target.value = '';
-        return;
-      }
-      setGuardrailAlert(null);
-      simulateUpload(file);
+      processBatchFiles(e.target.files);
+      e.target.value = '';
     }
+  };
+
+  const handleConfirmPermanentDelete = async () => {
+    if (!deleteTarget || !isTeacher || !deleteConfirmChecked) return;
+    if (deleteConfirmText.trim() !== deleteTarget.title.trim()) return;
+
+    setIsDeleting(true);
+    const res = await deleteDocumentCascade({
+      documentId: deleteTarget.documentId,
+      userRole,
+    });
+    setIsDeleting(false);
+
+    if (res?.status === 'deleted') {
+      setPersistedQuizzes((prev) =>
+        prev.filter((q) => (q.materialId || q.material_id) !== deleteTarget.documentId)
+      );
+      setToastMessage(
+        `Deleted "${deleteTarget.title}" and ${res.chunks_removed} indexed chunk(s).`
+      );
+      setTimeout(() => setToastMessage(null), 4000);
+    } else {
+      setGuardrailAlert(res?.error || 'Failed to delete document.');
+    }
+
+    setDeleteTarget(null);
+    setDeleteConfirmChecked(false);
+    setDeleteConfirmText('');
   };
 
   const simulateUpload = async (fileOrName) => {
@@ -110,14 +196,27 @@ export default function TeacherStudio({
     let extractedText = transcriptExcerpt;
     let pageCount = 0;
     let pdfBase64 = null;
+    let chunks = [];
 
     if (isFileObj && isPdf) {
       try {
         const pdfResult = await extractTextFromPdf(fileOrName);
         extractedText = pdfResult.text;
         pageCount = pdfResult.pageCount;
-        setPdfStats({ pageCount: pdfResult.pageCount });
+        chunks = pdfResult.chunks || [];
+        setPdfStats({ pageCount: pdfResult.pageCount, totalRawChars: pdfResult.totalRawChars });
         setTranscriptExcerpt(pdfResult.text);
+
+        // Document-level educational topic check ONCE per file using title + first 3,000 chars
+        const topicCheck = validateDocumentTopicOnce({
+          title: fileName,
+          extractedText: pdfResult.text,
+        });
+        if (!topicCheck.valid) {
+          setGuardrailAlert(topicCheck.reason);
+          setUploadStage('idle');
+          return { ok: false, detail: topicCheck.reason };
+        }
 
         if (fileOrName.size <= 4 * 1024 * 1024) {
           pdfBase64 = await new Promise((resolve) => {
@@ -130,80 +229,154 @@ export default function TeacherStudio({
       } catch {
         setGuardrailAlert('Unable to parse PDF text. Please ensure the PDF is not password-protected.');
         setUploadStage('idle');
-        return;
+        return { ok: false, detail: 'PDF parse error' };
       }
     } else if (transcriptExcerpt) {
-      const textCheck = validateAcademicText(transcriptExcerpt, MAX_PDF_ACADEMIC_CHARS);
-      if (!textCheck.valid) {
-        setGuardrailAlert(textCheck.reason);
+      const topicCheck = validateDocumentTopicOnce({
+        title: fileName,
+        extractedText: transcriptExcerpt,
+      });
+      if (!topicCheck.valid) {
+        setGuardrailAlert(topicCheck.reason);
         setUploadStage('idle');
-        return;
+        return { ok: false, detail: topicCheck.reason };
       }
+    }
+
+    // Build 3-5 logical chunks if not already chunked from PDF pages
+    if (chunks.length === 0) {
+      const sourceText =
+        extractedText ||
+        `Course material ${fileName} covering core concepts, edge cases, and practice problems.`;
+      const pseudoPages = [];
+      const sliceSize = Math.max(400, Math.ceil(sourceText.length / 3));
+      for (let i = 0; i < sourceText.length; i += sliceSize) {
+        pseudoPages.push({
+          pageNumber: pseudoPages.length + 1,
+          text: sourceText.slice(i, i + sliceSize),
+        });
+      }
+      chunks = chunkPdfPages(pseudoPages, MAX_PDF_BANK_CHARS);
     }
 
     setUploadStage('processing');
 
-    const actionToRun =
-      isPdf || (extractedText && extractedText.length > 300)
-        ? 'process_pdf_material'
-        : 'teacher_process';
+    const titleClean = fileName.replace(/\.[^/.]+$/, '');
+    const allTopicIndex = [];
+    const rawGeneratedQuestions = [];
+    const existingConceptTitles = [];
 
-    const aiData = await executeAiAction(actionToRun, {
-      topic: fileName.replace(/\.[^/.]+$/, ''),
-      extracted_text:
-        extractedText ||
-        `Course material ${fileName} covering core concepts and practice problems.`,
-      transcript:
-        extractedText ||
-        `Lecture ${fileName} covering core concepts and practice problems.`,
-    });
+    // Process chunks in batches of 2 so Gemini covers every page range without overlapping concepts
+    const batchSize = 2;
+    const totalBatches = Math.max(1, Math.ceil(chunks.length / batchSize));
+    setBankProgress({ batch: 1, totalBatches, count: 0 });
 
-    if (aiData?.quota && onAiStateUpdate) {
-      onAiStateUpdate({
-        tier: aiData.tier,
-        tierLabel: aiData.tierLabel,
-        quota: aiData.quota,
+    for (let b = 0; b < chunks.length; b += batchSize) {
+      const batchChunks = chunks.slice(b, b + batchSize);
+      const batchNum = Math.floor(b / batchSize) + 1;
+
+      const batchResults = await Promise.all(
+        batchChunks.map((ch) =>
+          executeAiAction('generate_chunk_mcqs', {
+            topic: titleClean,
+            pageRef: ch.pageRef,
+            chunkIndex: ch.chunkIndex,
+            extracted_text: ch.text,
+            existingConceptTitles: [...existingConceptTitles],
+          })
+        )
+      );
+
+      for (let rIdx = 0; rIdx < batchResults.length; rIdx++) {
+        const aiData = batchResults[rIdx];
+        const ch = batchChunks[rIdx];
+
+        if (aiData?.quota && onAiStateUpdate) {
+          onAiStateUpdate({
+            tier: aiData.tier,
+            tierLabel: aiData.tierLabel,
+            quota: aiData.quota,
+          });
+        }
+        if (aiData?.blocked) {
+          setUploadStage('idle');
+          setBankProgress(null);
+          setGuardrailAlert(aiData.reason);
+          return;
+        }
+
+        if (Array.isArray(aiData?.topicIndex)) {
+          allTopicIndex.push(...aiData.topicIndex);
+        }
+        if (Array.isArray(aiData?.questions)) {
+          for (const q of aiData.questions) {
+            const cTag = q.metadata?.concept_tag || q.conceptTag;
+            if (cTag && !existingConceptTitles.includes(cTag)) {
+              existingConceptTitles.push(cTag);
+            }
+            rawGeneratedQuestions.push({
+              ...q,
+              pageRef: q.pageRef || ch.pageRef,
+            });
+          }
+        }
+      }
+
+      const dedupedSoFar = deduplicateQuestionBank(rawGeneratedQuestions);
+      setBankProgress({
+        batch: batchNum,
+        totalBatches,
+        count: dedupedSoFar.length,
       });
     }
 
-    if (aiData?.blocked) {
-      setUploadStage('idle');
-      setGuardrailAlert(aiData.reason);
-      return;
-    }
+    const topicIndex =
+      allTopicIndex.length > 0
+        ? allTopicIndex
+        : [
+            {
+              sectionTitle: `${titleClean} — Core Concepts`,
+              pageRef: 'Pages 1–3',
+              importance: 'High',
+              keyConcepts: ['Core Principles', 'Applied Reasoning'],
+              highlightSnippet:
+                'Key architectural principles and boundary conditions extracted from your PDF.',
+            },
+          ];
 
-    const topicIndex = aiData.topicIndex || [
-      {
-        sectionTitle: `${fileName.replace(/\.[^/.]+$/, '')} — Core Concepts`,
-        pageRef: 'Pages 1–3',
-        importance: 'High',
-        keyConcepts: ['Core Principles', 'Applied Reasoning'],
-        highlightSnippet: 'Key architectural principles and boundary conditions extracted from your PDF.',
-      },
-    ];
-    const chapters = aiData.chapters || [];
+    const dedupedBank = deduplicateQuestionBank(rawGeneratedQuestions);
 
-    const generatedQuestions = aiData.questions || [];
-    const fallbackQuizzes = aiData.quizzes || [];
+    const documentId =
+      typeof crypto !== 'undefined' && crypto.randomUUID
+        ? crypto.randomUUID()
+        : `doc-${Date.now()}`;
 
-    if (generatedQuestions.length > 0) {
+    if (dedupedBank.length > 0) {
       const matRes = await saveCourseMaterial({
-        title: fileName.replace(/\.[^/.]+$/, ''),
+        documentId,
+        title: titleClean,
         subject: 'Course Curriculum',
         sourceType: isPdf ? 'pdf' : 'video',
-        pageCount: pageCount || 10,
-        extractedText: (extractedText || fileName).slice(0, MAX_PDF_ACADEMIC_CHARS),
+        pageCount: pageCount || Math.max(1, chunks.length * 2),
+        extractedText: (extractedText || fileName).slice(0, MAX_PDF_BANK_CHARS),
         topicIndex,
         pdfBase64,
         fileName,
         mimeType: isFileObj ? fileOrName.type || 'application/pdf' : 'application/pdf',
+        uploadedBy: 'Dr. Aris Thorne',
+        chunks,
+        userRole,
       });
+
       if (matRes?.data) {
+        const materialId = matRes.data.id;
+        await saveQuestionBank(materialId, dedupedBank);
+
         const quizRes = await saveQuiz({
-          materialId: matRes.data.id,
-          title: fileName.replace(/\.[^/.]+$/, ''),
+          materialId,
+          title: titleClean,
           difficultyTarget: '5-8/10',
-          questions: generatedQuestions,
+          questions: dedupedBank.slice(0, 6),
         });
         if (quizRes?.data) {
           setPersistedQuizzes((prev) => [
@@ -221,18 +394,28 @@ export default function TeacherStudio({
       duration: pageCount ? `${pageCount} pages` : '42m',
       status: 'Ready',
       dateUploaded: 'Just now',
-      isPdf: isPdf || topicIndex.length > 0,
+      isPdf: true,
       topicIndex,
-      chapters,
-      questions: generatedQuestions,
-      quizzes: fallbackQuizzes,
+      chapters: [],
+      questions: dedupedBank,
+      quizzes: [],
     };
 
+    setBankProgress(null);
     setGeneratedAiResult(result);
     setUploadStage('done');
     onUploadLecture(result);
-    setToastMessage(`Published quiz & chapters for "${fileName}"`);
-    setTimeout(() => setToastMessage(null), 4000);
+    setToastMessage(
+      `${dedupedBank.length} Unique MCQs Stored • Supports ${Math.max(
+        1,
+        Math.floor(dedupedBank.length / 6)
+      )} Non-Repeating 6-Question Tests`
+    );
+    setTimeout(() => setToastMessage(null), 5000);
+    return {
+      ok: true,
+      detail: `${chunks.length} chunk(s) • ${dedupedBank.length} unique MCQs`,
+    };
   };
 
   const handleScheduleSubmit = (e) => {
@@ -307,7 +490,8 @@ export default function TeacherStudio({
         </button>
       </div>
 
-      {/* SECTION 1: Upload PDF / Notes */}
+      {/* SECTION 1: Upload PDF / Notes (Teacher-Only RBAC) */}
+      {isTeacher && (
       <div className="bg-white dark:bg-slate-900 rounded-3xl p-6 border border-slate-200 dark:border-slate-800 space-y-6">
         <div className="flex items-center space-x-3 pb-4 border-b border-slate-100 dark:border-slate-800">
           <UploadCloud className="w-5 h-5 text-indigo-600 dark:text-indigo-400" />
@@ -404,12 +588,13 @@ export default function TeacherStudio({
                 <FileVideo className="w-6 h-6" />
               </div>
               <p className="text-sm font-semibold text-slate-800 dark:text-slate-200">
-                Drag and drop a PDF or lecture recording here
+                Drag and drop one or more PDFs or lecture recordings here
               </p>
               <label className="cursor-pointer inline-flex items-center px-4 py-2 rounded-xl bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-600 text-slate-700 dark:text-slate-200 font-semibold text-xs hover:border-indigo-500">
-                <span>Browse Files</span>
+                <span>Browse Files (Multi-PDF Supported)</span>
                 <input
                   type="file"
+                  multiple
                   accept=".mp4,.mov,.pdf,.pptx,.txt,.md"
                   className="hidden"
                   onChange={handleFileSelect}
@@ -419,12 +604,14 @@ export default function TeacherStudio({
           )}
 
           {(uploadStage === 'uploading' || uploadStage === 'processing') && (
-            <div className="max-w-sm mx-auto space-y-3 py-4">
+            <div className="max-w-md mx-auto space-y-3 py-4">
               <Sparkles className="w-8 h-8 mx-auto text-indigo-600 dark:text-indigo-400 animate-pulse" />
               <p className="text-sm font-bold text-slate-900 dark:text-slate-100">
                 {uploadStage === 'uploading'
                   ? `Reading "${currentFile}"...`
-                  : 'Creating chapters and practice questions...'}
+                  : bankProgress
+                  ? `Synthesizing Question Bank: Batch ${bankProgress.batch}/${bankProgress.totalBatches} — ${bankProgress.count} unique MCQs generated...`
+                  : 'Synthesizing Question Bank & Concept Index...'}
               </p>
             </div>
           )}
@@ -518,7 +705,42 @@ export default function TeacherStudio({
             </div>
           )}
         </div>
+        {/* Per-File Batch Ingestion Status */}
+        {batchStatuses.length > 0 && (
+          <div className="space-y-2 pt-2">
+            <span className="text-xs font-bold text-slate-700 dark:text-slate-300 block">
+              Batch Ingestion Status
+            </span>
+            <div className="space-y-1.5">
+              {batchStatuses.map((b) => (
+                <div
+                  key={b.id}
+                  className="px-3.5 py-2 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700 flex items-center justify-between text-xs"
+                >
+                  <span className="font-semibold text-slate-800 dark:text-slate-200 truncate max-w-[260px]">
+                    {b.filename}
+                  </span>
+                  <div className="flex items-center space-x-2">
+                    <span className="text-slate-500 dark:text-slate-400">{b.detail}</span>
+                    <span
+                      className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                        b.status === 'Indexed & Ready'
+                          ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
+                          : b.status === 'Rejected'
+                          ? 'bg-rose-100 text-rose-800 dark:bg-rose-950/60 dark:text-rose-300'
+                          : 'bg-indigo-100 text-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-300'
+                      }`}
+                    >
+                      {b.status}
+                    </span>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
       </div>
+      )}
 
       {/* SECTION 2: Generated Quiz Preview & Materials */}
       <div className="bg-white dark:bg-slate-900 rounded-3xl p-6 border border-slate-200 dark:border-slate-800 space-y-4">
@@ -532,28 +754,112 @@ export default function TeacherStudio({
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-          {persistedQuizzes.map((qz) => (
-            <div
-              key={qz.id}
-              className="p-5 rounded-2xl bg-slate-50 dark:bg-slate-800/40 border border-slate-200 dark:border-slate-800 space-y-2"
-            >
-              <div className="flex items-start justify-between gap-2">
-                <div>
-                  <h4 className="text-sm font-bold text-slate-900 dark:text-slate-100">
-                    {qz.courses_materials?.title || 'Course Assessment'}
-                  </h4>
-                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                    {qz.questions_json?.length || 0} practice questions
-                  </p>
+          {persistedQuizzes.map((qz) => {
+            const matId = qz.materialId || qz.material_id;
+            const matTitle = qz.courses_materials?.title || qz.title || 'Course Assessment';
+            const bankCount = getQuestionBankCount(matId) || qz.questions_json?.length || 0;
+            const nonRepeatingTests = Math.max(1, Math.floor(bankCount / 6));
+            return (
+              <div
+                key={qz.id}
+                className="p-5 rounded-2xl bg-slate-50 dark:bg-slate-800/40 border border-slate-200 dark:border-slate-800 space-y-2"
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <h4 className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                      {matTitle}
+                    </h4>
+                    <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                      {bankCount} Unique MCQs Stored • Supports {nonRepeatingTests} Non-Repeating 6-Question Test{nonRepeatingTests > 1 ? 's' : ''}
+                    </p>
+                  </div>
+                  <div className="flex items-center space-x-1.5 shrink-0">
+                    <span className="text-[11px] font-semibold px-2.5 py-0.5 rounded-full bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800">
+                      Published
+                    </span>
+                    {isTeacher && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setDeleteTarget({ documentId: matId, title: matTitle });
+                          setDeleteConfirmChecked(false);
+                          setDeleteConfirmText('');
+                        }}
+                        title="Delete PDF & indexed chunks"
+                        className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/50 transition-colors cursor-pointer"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    )}
+                  </div>
                 </div>
-                <span className="text-[11px] font-semibold px-2.5 py-0.5 rounded-full bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800">
-                  Published
-                </span>
               </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       </div>
+
+      {/* Dual-Confirmation Delete Modal */}
+      {deleteTarget && isTeacher && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/65 backdrop-blur-xs">
+          <div className="bg-white dark:bg-slate-900 rounded-3xl max-w-md w-full p-6 border border-rose-200 dark:border-rose-800 shadow-2xl space-y-4">
+            <div className="flex items-center space-x-2.5 text-rose-600 dark:text-rose-400">
+              <ShieldAlert className="w-5 h-5 shrink-0" />
+              <h3 className="font-extrabold text-base">Delete Uploaded PDF</h3>
+            </div>
+
+            <p className="text-xs sm:text-sm text-slate-700 dark:text-slate-300 leading-relaxed">
+              This will permanently remove <strong>{deleteTarget.title}</strong>, its PDF file, and all indexed study chunks and question bank items.
+            </p>
+
+            {/* Step 2 Verification: Checkbox + Exact Name Match */}
+            <label className="flex items-start space-x-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer bg-slate-50 dark:bg-slate-800/60 p-3 rounded-xl border border-slate-200 dark:border-slate-700">
+              <input
+                type="checkbox"
+                checked={deleteConfirmChecked}
+                onChange={(e) => setDeleteConfirmChecked(e.target.checked)}
+                className="mt-0.5 rounded accent-rose-600"
+              />
+              <span>I understand this cannot be undone.</span>
+            </label>
+
+            <div>
+              <label className="block text-xs font-semibold text-slate-600 dark:text-slate-400 mb-1">
+                Type <span className="font-mono font-bold text-slate-900 dark:text-slate-100">{deleteTarget.title}</span> to confirm:
+              </label>
+              <input
+                type="text"
+                value={deleteConfirmText}
+                onChange={(e) => setDeleteConfirmText(e.target.value)}
+                placeholder={deleteTarget.title}
+                className="w-full px-3.5 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-rose-500"
+              />
+            </div>
+
+            <div className="flex justify-end space-x-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setDeleteTarget(null)}
+                className="px-4 py-2 rounded-xl text-xs font-semibold text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={
+                  isDeleting ||
+                  !deleteConfirmChecked ||
+                  deleteConfirmText.trim() !== deleteTarget.title.trim()
+                }
+                onClick={handleConfirmPermanentDelete}
+                className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold disabled:opacity-40 cursor-pointer"
+              >
+                {isDeleting ? 'Deleting...' : 'Confirm Permanent Delete'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Collapsible Secondary Drawer: Session Settings & Timetable */}
       {showSessionSettings && (

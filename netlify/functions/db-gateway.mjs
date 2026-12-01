@@ -64,6 +64,8 @@ export default async (req) => {
     const materialsCol = db.collection('materials');
     const pdfVaultCol = db.collection('pdf_vault');
     const quizzesCol = db.collection('quizzes');
+    const questionBankCol = db.collection('question_bank');
+    const studentProgressCol = db.collection('student_progress');
     const attemptsCol = db.collection('attempts');
     const flashcardsCol = db.collection('flashcards');
     const savedNotesCol = db.collection('saved_notes');
@@ -72,13 +74,19 @@ export default async (req) => {
       case 'init_hydrate': {
         const studentId = body.studentId || 'student-alex-liu-2026';
         // Intentionally omit pdf_vault binary blobs so initial hydration stays tiny & fast
-        const [materials, quizzes, attempts, flashcards, savedNotes] = await Promise.all([
+        const [materials, quizzes, attempts, flashcards, savedNotes, bankAgg] = await Promise.all([
           materialsCol.find({}).sort({ createdAt: -1 }).limit(30).toArray(),
           quizzesCol.find({}).sort({ createdAt: -1 }).limit(30).toArray(),
           attemptsCol.find({ studentId }).sort({ createdAt: -1 }).limit(50).toArray(),
           flashcardsCol.find({ studentId }).sort({ nextReviewAt: 1 }).limit(100).toArray(),
           savedNotesCol.find({ studentId }).sort({ createdAt: -1 }).limit(50).toArray(),
+          questionBankCol.aggregate([{ $group: { _id: '$materialId', count: { $sum: 1 } } }]).toArray(),
         ]);
+
+        const questionBankCounts = {};
+        for (const row of bankAgg || []) {
+          if (row?._id) questionBankCounts[row._id] = row.count;
+        }
 
         return Response.json({
           configured: true,
@@ -87,10 +95,133 @@ export default async (req) => {
           attempts,
           flashcards,
           savedNotes,
+          questionBankCounts,
         });
       }
 
+      case 'save_question_bank': {
+        const { materialId, questions } = body;
+        if (!materialId || !Array.isArray(questions) || questions.length === 0) {
+          return Response.json({ error: 'Invalid question bank payload' }, { status: 400 });
+        }
+
+        const existingHashes = new Set(
+          (await questionBankCol.find({ materialId }, { projection: { questionHash: 1 } }).toArray())
+            .map((d) => d.questionHash)
+            .filter(Boolean)
+        );
+
+        const toInsert = [];
+        for (const q of questions) {
+          if (!q.questionHash || existingHashes.has(q.questionHash)) continue;
+          existingHashes.add(q.questionHash);
+          toInsert.push({ ...q, materialId });
+        }
+
+        if (toInsert.length > 0) {
+          await questionBankCol.insertMany(toInsert);
+        }
+        const totalBankCount = await questionBankCol.countDocuments({ materialId });
+        return Response.json({
+          configured: true,
+          insertedCount: toInsert.length,
+          totalBankCount,
+        });
+      }
+
+      case 'draw_unique_test': {
+        const studentId = body.studentId || 'student-alex-liu-2026';
+        const { materialId } = body;
+        if (!materialId) {
+          return Response.json({ error: 'Missing materialId' }, { status: 400 });
+        }
+
+        const [bank, progressDoc] = await Promise.all([
+          questionBankCol.find({ materialId }).toArray(),
+          studentProgressCol.findOne({ _id: studentId }),
+        ]);
+
+        const seenSet = new Set(progressDoc?.seenQuestionIds || []);
+        const weakSet = new Set(progressDoc?.weakQuestionIds || []);
+        const unseen = bank.filter((q) => !seenSet.has(q._id));
+
+        const pickRoundRobin = (pool, maxCount, excludeIds) => {
+          const buckets = new Map();
+          for (const q of pool) {
+            if (excludeIds.has(q._id)) continue;
+            const key = q.conceptTag || q.pageRef || 'General';
+            if (!buckets.has(key)) buckets.set(key, []);
+            buckets.get(key).push(q);
+          }
+          const picked = [];
+          const keys = Array.from(buckets.keys());
+          let exhausted = false;
+          while (picked.length < maxCount && !exhausted) {
+            exhausted = true;
+            for (const k of keys) {
+              if (picked.length >= maxCount) break;
+              const arr = buckets.get(k);
+              if (arr && arr.length > 0) {
+                const item = arr.shift();
+                picked.push(item);
+                excludeIds.add(item._id);
+                exhausted = false;
+              }
+            }
+          }
+          return picked;
+        };
+
+        const usedIds = new Set();
+        const selectedQuestions = pickRoundRobin(unseen, 6, usedIds);
+        let bankRecycled = false;
+
+        if (selectedQuestions.length < 6 && bank.length > selectedQuestions.length) {
+          bankRecycled = true;
+          const weakPool = bank.filter((q) => !usedIds.has(q._id) && weakSet.has(q._id));
+          selectedQuestions.push(...pickRoundRobin(weakPool, 6 - selectedQuestions.length, usedIds));
+          if (selectedQuestions.length < 6) {
+            const restPool = bank.filter((q) => !usedIds.has(q._id));
+            selectedQuestions.push(...pickRoundRobin(restPool, 6 - selectedQuestions.length, usedIds));
+          }
+        }
+
+        const newlyServedIds = selectedQuestions.map((q) => q._id);
+        if (newlyServedIds.length > 0) {
+          await studentProgressCol.updateOne(
+            { _id: studentId },
+            { $addToSet: { seenQuestionIds: { $each: newlyServedIds } } },
+            { upsert: true }
+          );
+        }
+
+        return Response.json({
+          configured: true,
+          selectedQuestions,
+          newlyServedIds,
+          bankRecycled,
+          totalBankCount: bank.length,
+        });
+      }
+
+      case 'record_weak_questions': {
+        const studentId = body.studentId || 'student-alex-liu-2026';
+        const weakIds = Array.isArray(body.weakQuestionIds) ? body.weakQuestionIds : [];
+        if (weakIds.length > 0) {
+          await studentProgressCol.updateOne(
+            { _id: studentId },
+            { $addToSet: { weakQuestionIds: { $each: weakIds } } },
+            { upsert: true }
+          );
+        }
+        return Response.json({ configured: true, updated: true });
+      }
+
       case 'save_material': {
+        const role = String(req.headers.get('x-user-role') || body.userRole || '').toLowerCase();
+        if (role && role !== 'teacher') {
+          return Response.json({ error: 'Forbidden: Teacher role required.' }, { status: 403 });
+        }
         const doc = body.material;
         if (!doc || !doc._id) {
           return Response.json({ error: 'Invalid material document' }, { status: 400 });
@@ -139,6 +270,38 @@ export default async (req) => {
           { upsert: true }
         );
         return Response.json({ configured: true, saved: true });
+      }
+
+      case 'delete_document': {
+        const role = String(req.headers.get('x-user-role') || body.userRole || '').toLowerCase();
+        if (role !== 'teacher') {
+          return Response.json({ error: 'Forbidden: Teacher role required.' }, { status: 403 });
+        }
+        const documentId = body.documentId || body.document_id;
+        if (!documentId) {
+          return Response.json({ error: 'Missing documentId' }, { status: 400 });
+        }
+        const chunksCol = db.collection('document_chunks');
+        const existingMat = await materialsCol.findOne({ _id: documentId });
+        const existingChunks = await chunksCol.countDocuments({ document_id: documentId });
+        if (!existingMat && existingChunks === 0) {
+          return Response.json({ error: 'Document not found' }, { status: 404 });
+        }
+
+        const [chunkDelRes] = await Promise.all([
+          chunksCol.deleteMany({ document_id: documentId }),
+          materialsCol.deleteMany({ _id: documentId }),
+          pdfVaultCol.deleteMany({ materialId: documentId }),
+          quizzesCol.deleteMany({ materialId: documentId }),
+          questionBankCol.deleteMany({ materialId: documentId }),
+        ]);
+
+        return Response.json({
+          configured: true,
+          status: 'deleted',
+          document_id: documentId,
+          chunks_removed: chunkDelRes?.deletedCount ?? existingChunks,
+        });
       }
 
       case 'save_quiz': {

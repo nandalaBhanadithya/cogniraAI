@@ -12,7 +12,13 @@ dist
 dist-ssr
 *.local
 .env
+.env.local
+.env.production
 .netlify
+__pycache__/
+*.sqlite
+*.db
+uploads/
 
 # Editor directories and files
 .vscode/*

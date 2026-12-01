@@ -1,10 +1,12 @@
 // src/services/pdfExtractor.js
-export const MAX_PDF_EXTRACTED_CHARS = 12000;
+import { chunkPdfPages, recursiveChunkPages, DEFAULT_CHUNK_SIZE, DEFAULT_CHUNK_OVERLAP } from './quizEngine';
+
+export const MAX_PDF_EXTRACTED_CHARS = 36000;
 
 /**
- * Extracts clean UTF-8 text from a File/Blob PDF entirely in the browser.
- * Dynamically imports pdfjs-dist so student/admin views never pay the parser bundle cost.
- * Caps output at MAX_PDF_EXTRACTED_CHARS (12,000 chars) to protect API token budgets.
+ * Extracts clean UTF-8 text page-by-page from a File/Blob PDF in the browser.
+ * Supports large 100+ page PDFs (>50,000 chars) without rejecting on total length.
+ * Splits text using recursiveChunkPages (chunkSize=9500, chunkOverlap=400) so every chunk < 12,000 chars.
  */
 export async function extractTextFromPdf(file) {
   const pdfjsLib = await import('pdfjs-dist');
@@ -18,8 +20,9 @@ export async function extractTextFromPdf(file) {
   const pdf = await loadingTask.promise;
 
   const pageCount = pdf.numPages || 0;
-  let combinedText = '';
+  const pages = [];
   let totalRawChars = 0;
+  let previewText = '';
 
   for (let pageNum = 1; pageNum <= pageCount; pageNum++) {
     const page = await pdf.getPage(pageNum);
@@ -30,22 +33,31 @@ export async function extractTextFromPdf(file) {
     const cleanPageText = pageStrings.join(' ').replace(/\s+/g, ' ').trim();
 
     if (cleanPageText) {
+      pages.push({ pageNumber: pageNum, text: cleanPageText });
       const formatted = `[Page ${pageNum}] ${cleanPageText}\n\n`;
       totalRawChars += formatted.length;
-      if (combinedText.length < MAX_PDF_EXTRACTED_CHARS) {
-        combinedText += formatted;
+      if (previewText.length < 6000) {
+        previewText += formatted;
       }
     }
   }
 
-  const truncated = combinedText.length > MAX_PDF_EXTRACTED_CHARS;
-  const finalText = combinedText.slice(0, MAX_PDF_EXTRACTED_CHARS).trim();
+  // Recursive chunking with 9,500-char max and 400-char overlap (never rejects large PDFs)
+  const chunks =
+    totalRawChars > 18000
+      ? recursiveChunkPages(pages, {
+          chunkSize: DEFAULT_CHUNK_SIZE,
+          chunkOverlap: DEFAULT_CHUNK_OVERLAP,
+        })
+      : chunkPdfPages(pages, MAX_PDF_EXTRACTED_CHARS);
 
   return {
-    text: finalText,
+    text: previewText.trim(),
+    pages,
+    chunks,
     pageCount,
     totalRawChars,
-    extractedChars: finalText.length,
-    truncated,
+    extractedChars: totalRawChars,
+    truncated: false,
   };
 }

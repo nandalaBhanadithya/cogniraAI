@@ -259,6 +259,7 @@ export default function App() {
         {currentRole === 'teacher' && (
           <Suspense fallback={<div className="p-6 text-slate-500 dark:text-slate-400">Loading workspace...</div>}>
             <TeacherStudio
+              userRole={currentRole}
               scheduledClasses={scheduledClasses}
               onScheduleClass={handleScheduleClass}
               onTriggerNotification={handleTriggerClassNotification}

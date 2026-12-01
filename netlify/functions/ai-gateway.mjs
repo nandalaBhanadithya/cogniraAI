@@ -6,7 +6,7 @@ const MAX_TEACHER_PAYLOAD_BYTES = 32 * 1024; // 32 KB for 12,000-char PDF quiz &
 const MAX_TEXT_CHARS = 3000; // ~750 tokens
 const MAX_PDF_TEXT_CHARS = 12000; // ~3,000 tokens
 const MAX_OUTPUT_TOKENS = 600;
-const MAX_PDF_QUIZ_OUTPUT_TOKENS = 1400;
+const MAX_PDF_QUIZ_OUTPUT_TOKENS = 1600;
 const TEMPERATURE = 0.3;
 
 const ALLOWED_ACTIONS = new Set([
@@ -16,10 +16,11 @@ const ALLOWED_ACTIONS = new Set([
   'admin_search',
   'generate_pdf_quiz',
   'process_pdf_material',
+  'generate_chunk_mcqs',
 ]);
 
 const SYSTEM_INSTRUCTION =
-  'You are cogniraAI, a strictly scoped educational assistant for an online Learning Management System. You ONLY process academic lecture transcripts, course quizzes, study notes, and educational seminar records. REFUSE any request unrelated to education, including personal photo analysis, image generation prompts, creative fiction, coding unrelated to coursework, personal data extraction, or general web chat. If a prompt violates this scope, immediately return JSON: {"blocked": true, "reason": "Request outside cogniraAI academic scope."}.';
+  'You are cogniraAI, a strictly scoped educational assistant for an online Learning Management System. You process academic lecture transcripts, course quizzes, study notes, seminar records, and all STEM/Computer Science/Software Engineering learning materials (including Git, version control, JavaScript, TypeScript, Python, SQL, algorithms, and programming coursework). REFUSE only requests clearly unrelated to learning or coursework, such as personal photo analysis, image generation prompts, creative fiction, personal data extraction, or general casual web chat. If a prompt violates this scope, immediately return JSON: {"blocked": true, "reason": "Request outside cogniraAI academic scope."}.';
 
 // In-memory sliding-window rate limiter per IP
 // Note: Resets on cold starts; provides burst protection per warm container
@@ -175,6 +176,7 @@ function getSchemaForAction(action) {
 
     case 'generate_pdf_quiz':
     case 'process_pdf_material':
+    case 'generate_chunk_mcqs':
       return {
         type: Type.OBJECT,
         properties: {
@@ -283,8 +285,21 @@ Each question MUST have 4 plausible options, correct_index (0-3), and rich metad
 Material Title: ${topic || 'Course PDF'}
 Extracted Academic Text:
 ${extractedText}`;
-    default:
-      return '';
+    case 'generate_chunk_mcqs': {
+      const pageRef = sanitizeAcademicText(payload.pageRef || 'Pages 1–3', 100);
+      const existingConcepts = Array.isArray(payload.existingConceptTitles)
+        ? payload.existingConceptTitles.slice(0, 40).join(', ')
+        : '';
+      return `From the academic PDF chunk (${pageRef}) below, generate:
+1) 1-2 Structured Document Concept Index entries (topicIndex) with sectionTitle, pageRef ("${pageRef}"), importance ("High"|"Core"), 2-3 keyConcepts, and a concise highlightSnippet.
+2) 6 to 8 unique, high-complexity Multiple Choice Questions rated 5 to 8 out of 10 in cognitive complexity (application, edge-case analysis, multi-step reasoning; ZERO trivial rote definitions).
+IMPORTANT: Do NOT generate duplicate or overlapping questions for these already-covered concepts: [${existingConcepts || 'None yet'}].
+Each question MUST have 4 plausible options, correct_index (0-3), and rich metadata (concept_tag, subtopic, difficulty_score, bloom_level, expected_time_sec, distractor_diagnosis, remediation_hint).
+
+Material Title: ${topic || 'Course PDF'}
+Chunk (${pageRef}):
+${extractedText}`;
+    }
   }
 }
 
@@ -363,6 +378,7 @@ export default async (req, context) => {
   const isTeacherOrPdfAction =
     action === 'generate_pdf_quiz' ||
     action === 'process_pdf_material' ||
+    action === 'generate_chunk_mcqs' ||
     action === 'teacher_process';
   const effectiveLimit = isTeacherOrPdfAction
     ? MAX_TEACHER_PAYLOAD_BYTES
@@ -389,6 +405,18 @@ export default async (req, context) => {
     );
   }
 
+  const expiresAtRaw = process.env.GEMINI_KEY_EXPIRES_AT;
+  const expiresAtMs = expiresAtRaw ? Date.parse(expiresAtRaw) : NaN;
+  if (!expiresAtRaw || Number.isNaN(expiresAtMs) || Date.now() > expiresAtMs) {
+    return Response.json(
+      {
+        fallbackRecommended: true,
+        error: 'Gemini API access window (6 hours) has expired. Key disabled to prevent billing.',
+      },
+      { status: 503 }
+    );
+  }
+
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) {
     return Response.json(
@@ -402,7 +430,10 @@ export default async (req, context) => {
 
   try {
     const ai = new GoogleGenAI({ apiKey });
-    const isPdfModel = action === 'generate_pdf_quiz' || action === 'process_pdf_material';
+    const isPdfModel =
+      action === 'generate_pdf_quiz' ||
+      action === 'process_pdf_material' ||
+      action === 'generate_chunk_mcqs';
     const modelName = isPdfModel ? 'gemini-3.5-flash-lite' : 'gemini-2.5-flash';
     const maxTokens = isPdfModel ? MAX_PDF_QUIZ_OUTPUT_TOKENS : MAX_OUTPUT_TOKENS;
 

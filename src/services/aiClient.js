@@ -2,7 +2,7 @@
 import {
   initialAiRecommendations,
   initialHistoricalRecords,
-} from '../data/mockLmsData';
+} from '../data/mockLmsData.js';
 
 export const MAX_ACADEMIC_CHARS = 3000;
 export const MAX_PDF_ACADEMIC_CHARS = 12000;
@@ -87,6 +87,27 @@ export function validateAcademicText(text, maxChars = MAX_ACADEMIC_CHARS) {
         valid: false,
         guardrailTriggered: true,
         reason: GUARDRAIL_BANNER_MESSAGE,
+      };
+    }
+  }
+  return { valid: true };
+}
+
+/**
+ * Document-level educational check: validates only title + first 3,000 chars.
+ * Never rejects large PDFs based on total character length.
+ */
+export function validateDocumentTopicOnce({ title = '', extractedText = '' }) {
+  const sample = `${title}\n${String(extractedText).slice(0, MAX_ACADEMIC_CHARS)}`.trim();
+  if (!sample) {
+    return { valid: false, reason: 'Document appears empty or unreadable.' };
+  }
+  for (const pattern of OFF_TOPIC_OR_INJECTION_PATTERNS) {
+    if (pattern.test(sample)) {
+      return {
+        valid: false,
+        guardrailTriggered: true,
+        reason: 'cogniraAI Guardrail: Non-educational or off-topic document rejected.',
       };
     }
   }
@@ -263,6 +284,68 @@ function getStaticFallbackResponse(action, payload) {
         blocked: false,
         matchedKeywords: ['RAG', 'AI Workshop', 'Vector DB', 'Evaluation'],
         executiveSummary: `Found ${matched.length || initialHistoricalRecords.length} high-attendance historical workshops matching "${payload.query || 'AI'}" ready for one-click curriculum cloning.`,
+        tier: 'fallback',
+        tierLabel: 'Demo Fallback Mode',
+      };
+    }
+
+    case 'generate_chunk_mcqs': {
+      const topicTitle = payload.topic || 'Course Reading';
+      const pageRef = payload.pageRef || 'Pages 1–3';
+      const chunkIdx = Number(payload.chunkIndex || 0);
+      const rawText = (payload.extracted_text || '').replace(/\s+/g, ' ').trim();
+      const snippet = rawText.slice(0, 140);
+
+      // Build 6 distinct, topic-diverse 5-8/10 complexity MCQs unique to this chunk & pageRef
+      const chunkFocuses = [
+        ['Execution Path & Ordering', 'Boundary Invariant', 'Async Consistency', 'Memory-Compute Tradeoff', 'Distribution Skew', 'Scaling Bottleneck'],
+        ['Concurrency & Isolation', 'Deadlock Avoidance', 'Write-Ahead Logging', 'Lock Granularity', 'Snapshot Isolation', 'Recovery Idempotency'],
+        ['Normal Forms & Dependencies', 'Join Cardinality', 'Lossless Decomposition', 'Functional Dependency', 'Denormalization Tradeoff', 'Constraint Enforcement'],
+        ['Cost-Based Optimization', 'Hash vs Merge Join', 'Predicate Pushdown', 'Histogram Selectivity', 'Materialized Views', 'Partition Pruning'],
+        ['Distributed Sharding', 'Consistent Hashing', 'Quorum Consensus', 'Backpressure Control', 'Circuit Breaking', 'Tail Latency Mitigation'],
+      ];
+      const concepts = chunkFocuses[chunkIdx % chunkFocuses.length];
+
+      const questions = concepts.map((concept, idx) => ({
+        id: `c${chunkIdx}_q${idx + 1}`,
+        pageRef,
+        question: `[${pageRef}] In "${topicTitle}" (${concept}), which architectural choice prevents correctness or latency degradation under high-skew production workloads?`,
+        options: [
+          `Bypassing ${concept.toLowerCase()} validation in the hot path to minimize CPU cycles`,
+          `Applying ${concept.toLowerCase()} constraints with selective ordering and bounded state transitions`,
+          `Replacing ${concept.toLowerCase()} with unbounded global locks across all partitions`,
+          `Caching unverified intermediate results without versioned invalidation`,
+        ],
+        correct_index: 1,
+        metadata: {
+          concept_tag: `${concept} (${pageRef})`,
+          subtopic: concept,
+          difficulty_score: 5 + ((chunkIdx + idx) % 4), // 5 to 8
+          bloom_level: idx % 2 === 0 ? 'Analyze' : 'Evaluate',
+          expected_time_sec: 40 + (idx % 3) * 5,
+          distractor_diagnosis: {
+            '0': `Sacrifices ${concept.toLowerCase()} correctness under adversarial inputs`,
+            '2': `Introduces global contention and tail-latency spikes in ${concept.toLowerCase()}`,
+            '3': `Causes stale-state anomalies when ${concept.toLowerCase()} state mutates`,
+          },
+          remediation_hint: `Review ${concept} in ${pageRef} of "${topicTitle}" (${snippet ? snippet + '...' : 'core section'}).`,
+        },
+      }));
+
+      return {
+        blocked: false,
+        topicIndex: [
+          {
+            sectionTitle: `${concepts[0]} & ${concepts[1]}`,
+            pageRef,
+            importance: chunkIdx === 0 ? 'High' : 'Core',
+            keyConcepts: concepts.slice(0, 3),
+            highlightSnippet: snippet
+              ? `${snippet}...`
+              : `Key principles covering ${concepts.slice(0, 3).join(', ')}.`,
+          },
+        ],
+        questions,
         tier: 'fallback',
         tierLabel: 'Demo Fallback Mode',
       };
@@ -467,6 +550,7 @@ export async function executeAiAction(action, payload = {}) {
   const maxAllowedChars =
     action === 'generate_pdf_quiz' ||
     action === 'process_pdf_material' ||
+    action === 'generate_chunk_mcqs' ||
     action === 'teacher_process'
       ? MAX_PDF_ACADEMIC_CHARS
       : MAX_ACADEMIC_CHARS;
@@ -522,6 +606,10 @@ export async function executeAiAction(action, payload = {}) {
       const sanitizedPayload = {
         action,
         topic: (payload.topic || '').slice(0, 300),
+        pageRef: (payload.pageRef || '').slice(0, 80),
+        existingConceptTitles: Array.isArray(payload.existingConceptTitles)
+          ? payload.existingConceptTitles.slice(0, 40)
+          : undefined,
         notes: (payload.notes || '').slice(0, MAX_ACADEMIC_CHARS),
         transcript: (payload.transcript || '').slice(0, MAX_ACADEMIC_CHARS),
         query: (payload.query || '').slice(0, MAX_ACADEMIC_CHARS),
