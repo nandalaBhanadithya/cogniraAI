@@ -26,6 +26,7 @@ import {
   BellRing,
   FastForward,
   ExternalLink,
+  ListVideo,
 } from 'lucide-react';
 import { executeAiAction } from '../services/aiClient';
 import {
@@ -45,6 +46,7 @@ import {
 } from '../services/dbClient';
 import { evaluateQuizTelemetry } from '../services/quizEngine';
 import StudySideDrawer from './StudySideDrawer';
+import StudentPlaylistView from './StudentPlaylistView';
 
 export default function StudentWorkspace({
   activeVideo,
@@ -554,6 +556,7 @@ export default function StudentWorkspace({
         <div className="flex flex-wrap items-center gap-1.5">
           {[
             { id: 'overview', label: 'Overview', icon: LayoutDashboard },
+            { id: 'playlists', label: 'Playlists', icon: ListVideo },
             { id: 'study', label: 'Study & Videos', icon: Video },
             { id: 'assessments', label: 'Assessments', icon: ClipboardCheck },
             { id: 'revision', label: 'Revision & Reports', icon: BookOpen },
@@ -741,6 +744,9 @@ export default function StudentWorkspace({
           </div>
         </div>
       )}
+
+      {/* TAB 1.5: ASSIGNED PLAYLISTS */}
+      {studentTab === 'playlists' && <StudentPlaylistView />}
 
       {/* TAB 2: STUDY & VIDEOS (Video Theater Mode + PDF Highlighted Concept Index Reader) */}
       {studentTab === 'study' && (

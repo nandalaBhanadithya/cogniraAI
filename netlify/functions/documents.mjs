@@ -31,7 +31,7 @@ export default async (req) => {
       status: 204,
       headers: {
         'Access-Control-Allow-Origin': '*',
-        'Access-Control-Allow-Methods': 'POST, DELETE, OPTIONS',
+        'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
         'Access-Control-Allow-Headers': 'Content-Type, x-user-role',
       },
     });
@@ -40,6 +40,36 @@ export default async (req) => {
   const url = new URL(req.url);
   const pathParts = url.pathname.split('/').filter(Boolean);
   const lastSegment = pathParts[pathParts.length - 1] || '';
+
+  // GET /api/documents/{document_id}/chunks (Teacher only)
+  if (req.method === 'GET' && lastSegment === 'chunks') {
+    const role = getRequesterRole(req, null);
+    if (role !== 'teacher') {
+      return Response.json(
+        { error: 'Forbidden: Only authenticated teachers can inspect document chunks.' },
+        { status: 403 }
+      );
+    }
+    const documentId = pathParts[pathParts.length - 2] || url.searchParams.get('document_id');
+    if (!documentId) {
+      return Response.json({ error: 'Missing document_id' }, { status: 400 });
+    }
+    let db;
+    try {
+      db = await getDb();
+    } catch {
+      return Response.json({ configured: false, fallback: true }, { status: 200 });
+    }
+    if (!db) {
+      return Response.json({ configured: false, fallback: true }, { status: 200 });
+    }
+    const chunks = await db
+      .collection('document_chunks')
+      .find({ document_id: documentId })
+      .sort({ chunk_index: 1 })
+      .toArray();
+    return Response.json({ document_id: documentId, chunks });
+  }
 
   let body = null;
   if (req.method === 'POST') {

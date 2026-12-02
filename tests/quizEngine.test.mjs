@@ -11,6 +11,12 @@ import {
 import { validateDocumentTopicOnce } from '../src/services/aiClient.js';
 import documentsHandler from '../netlify/functions/documents.mjs';
 import aiGatewayHandler from '../netlify/functions/ai-gateway.mjs';
+import playlistsHandler from '../netlify/functions/playlists.mjs';
+import {
+  generateGroundedLessonMcqsFallback,
+  gradeLessonQuiz,
+  getEmbedVideoUrl,
+} from '../src/services/playlistClient.js';
 
 // Sample 8-page Computer Science PDF covering 4 distinct topics
 const SAMPLE_CS_PAGES = [
@@ -278,4 +284,88 @@ test('8. Gemini AI gateway returns 503 when GEMINI_KEY_EXPIRES_AT is missing or 
     if (prevExp !== undefined) process.env.GEMINI_KEY_EXPIRES_AT = prevExp;
     else delete process.env.GEMINI_KEY_EXPIRES_AT;
   }
+});
+
+test('9. Grounded lesson MCQs reflect only the metadata and PDF chunks linked to that lesson node', () => {
+  const item1 = {
+    id: 'item_1_1',
+    code: '1.1',
+    title: 'Intro to Python Lists',
+    video_metadata: { title: 'Intro to Python Lists', tags: ['Dynamic Arrays', 'Slicing'] },
+  };
+  const chunks1 = [{ pageRef: 'Pages 1–2', preview: 'List slicing and O(1) append operations.' }];
+  const mcqs1 = generateGroundedLessonMcqsFallback({ item: item1, attachedChunks: chunks1 });
+  assert.ok(mcqs1.length >= 4);
+  assert.ok(mcqs1[0].question.includes('Intro to Python Lists'));
+  assert.ok(mcqs1[0].question.includes('Pages 1–2'));
+
+  const item2 = {
+    id: 'item_1_2',
+    code: '1.2',
+    title: 'Python Generators',
+    video_metadata: { title: 'Python Generators', tags: ['Yield', 'Lazy Evaluation'] },
+  };
+  const chunks2 = [{ pageRef: 'Pages 5–6', preview: 'Generator expressions stream items lazily.' }];
+  const mcqs2 = generateGroundedLessonMcqsFallback({ item: item2, attachedChunks: chunks2 });
+  assert.ok(mcqs2[0].question.includes('Python Generators'));
+  assert.ok(mcqs2[0].question.includes('Pages 5–6'));
+  assert.ok(!mcqs2[0].question.includes('Pages 1–2'));
+});
+
+test('10. Active Completion requires strictly > 60% quiz score (<= 60% stays incomplete)', () => {
+  const mcqs = [
+    { id: 'q1', correctIndex: 1, conceptTag: 'A', explanation: 'Exp A' },
+    { id: 'q2', correctIndex: 1, conceptTag: 'B', explanation: 'Exp B' },
+    { id: 'q3', correctIndex: 1, conceptTag: 'C', explanation: 'Exp C' },
+    { id: 'q4', correctIndex: 1, conceptTag: 'D', explanation: 'Exp D' },
+    { id: 'q5', correctIndex: 1, conceptTag: 'E', explanation: 'Exp E' },
+  ];
+
+  // 3/5 = 60% -> NOT Active Completion
+  const res60 = gradeLessonQuiz({
+    mcqs,
+    answers: { q1: 1, q2: 1, q3: 1, q4: 0, q5: 0 },
+  });
+  assert.equal(res60.score_percentage, 60);
+  assert.equal(res60.active_learning_completed, false);
+  assert.equal(res60.weak_concepts.length, 2);
+
+  // 4/5 = 80% -> Active Completion Unlocked
+  const res80 = gradeLessonQuiz({
+    mcqs,
+    answers: { q1: 1, q2: 1, q3: 1, q4: 1, q5: 0 },
+  });
+  assert.equal(res80.score_percentage, 80);
+  assert.equal(res80.active_learning_completed, true);
+});
+
+test('11. Teacher-only RBAC rejects student POST /api/playlists with 403 Forbidden', async () => {
+  const req = new Request('http://localhost/api/playlists', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-user-role': 'student' },
+    body: JSON.stringify({ title: 'Unauthorized Playlist' }),
+  });
+  const res = await playlistsHandler(req);
+  assert.equal(res.status, 403);
+});
+
+test('12. getEmbedVideoUrl normalizes Google Drive share links to /preview iframe and handles empty URLs', () => {
+  const f1 = getEmbedVideoUrl('https://drive.google.com/file/d/1AbCDefGhIjK_99/view?usp=sharing');
+  assert.equal(f1.type, 'iframe');
+  assert.equal(f1.embedUrl, 'https://drive.google.com/file/d/1AbCDefGhIjK_99/preview');
+
+  const f2 = getEmbedVideoUrl('https://drive.google.com/open?id=1AbCDefGhIjK_99');
+  assert.equal(f2.type, 'iframe');
+  assert.equal(f2.embedUrl, 'https://drive.google.com/file/d/1AbCDefGhIjK_99/preview');
+
+  const f3 = getEmbedVideoUrl('https://drive.google.com/uc?export=download&id=1AbCDefGhIjK_99');
+  assert.equal(f3.type, 'iframe');
+  assert.equal(f3.embedUrl, 'https://drive.google.com/file/d/1AbCDefGhIjK_99/preview');
+
+  const mp4 = getEmbedVideoUrl('https://cdn.example.com/lecture.mp4');
+  assert.equal(mp4.type, 'video');
+  assert.equal(mp4.embedUrl, 'https://cdn.example.com/lecture.mp4');
+
+  const empty = getEmbedVideoUrl('');
+  assert.equal(empty.type, 'none');
 });

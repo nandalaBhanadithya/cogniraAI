@@ -42,6 +42,7 @@ import {
   deduplicateQuestionBank,
   MAX_PDF_BANK_CHARS,
 } from '../services/quizEngine';
+import TeacherPlaylistBuilder from './TeacherPlaylistBuilder';
 
 export default function TeacherStudio({
   userRole = 'teacher',
@@ -742,7 +743,10 @@ export default function TeacherStudio({
       </div>
       )}
 
-      {/* SECTION 2: Generated Quiz Preview & Materials */}
+      {/* SECTION 2: Learning Playlists & Module Builder */}
+      {isTeacher && <TeacherPlaylistBuilder userRole={userRole} />}
+
+      {/* SECTION 3: Generated Quiz Preview & Materials */}
       <div className="bg-white dark:bg-slate-900 rounded-3xl p-6 border border-slate-200 dark:border-slate-800 space-y-4">
         <div className="flex items-center justify-between pb-3 border-b border-slate-100 dark:border-slate-800">
           <h3 className="text-sm sm:text-base font-bold text-slate-900 dark:text-slate-100">
