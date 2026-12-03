@@ -6,6 +6,7 @@ import FloatingNotepad from './components/FloatingNotepad';
 import AuthGateway from './components/AuthGateway';
 import ProtectedRoute from './components/ProtectedRoute';
 import PlaylistTheater from './components/PlaylistTheater';
+import { PaperCrushProvider } from './components/PaperCrushProvider';
 import {
   getCurrentSession,
   getStoredToken,
@@ -434,17 +435,20 @@ export default function App() {
 
   if (isTheaterRoute) {
     return (
-      <ProtectedRoute allowedRoles={['student']} token={token} onRedirect={navigate}>
-        <PlaylistTheater
-          playlistId={theaterPlaylistId || selectedCourseId}
-          studentId={session.sub}
-          onBackToDashboard={() => navigate('/student')}
-        />
-      </ProtectedRoute>
+      <PaperCrushProvider>
+        <ProtectedRoute allowedRoles={['student']} token={token} onRedirect={navigate}>
+          <PlaylistTheater
+            playlistId={theaterPlaylistId || selectedCourseId}
+            studentId={session.sub}
+            onBackToDashboard={() => navigate('/student')}
+          />
+        </ProtectedRoute>
+      </PaperCrushProvider>
     );
   }
 
   return (
+    <PaperCrushProvider>
     <div className="min-h-screen bg-slate-50 dark:bg-[#090d16] text-slate-900 dark:text-slate-100 flex flex-col font-sans selection:bg-indigo-600 selection:text-white transition-colors">
       
       {/* Global Unified Top Bar with Locked User Role & Sign Out */}
@@ -593,5 +597,6 @@ export default function App() {
       )}
 
     </div>
+    </PaperCrushProvider>
   );
 }

@@ -34,6 +34,8 @@ import {
   transcribeVideoToVtt,
   srtToVtt,
 } from '../services/transcriptionService';
+import { parseVttToCues } from '../utils/vttParser';
+import CrushDeleteButton from './CrushDeleteButton';
 
 const EMPTY_CHUNKS = [];
 
@@ -157,23 +159,29 @@ export default function LectureEditorModal({
     if (!file) return;
     const raw = typeof file.text === 'function' ? await file.text() : '';
     const isSrt = file.name.toLowerCase().endsWith('.srt');
-    const parsed = isSrt
-      ? srtToVtt(raw)
-      : {
-          subtitlesVtt: raw.startsWith('WEBVTT') ? raw : `WEBVTT\n\n${raw}`,
-          transcriptText: raw
-            .split('\n')
-            .filter((l) => l.trim() && !/^WEBVTT/i.test(l) && !/-->/.test(l))
-            .join(' ')
-            .trim(),
-        };
-    setSubtitlesVtt(parsed.subtitlesVtt);
-    setTranscriptText(parsed.transcriptText);
+    let nextVtt = '';
+    let nextText = '';
+    let nextSegments = [];
+    if (isSrt) {
+      const parsed = srtToVtt(raw);
+      nextVtt = parsed.subtitlesVtt;
+      nextText = parsed.transcriptText;
+      nextSegments = parsed.transcriptSegments || [];
+    } else {
+      nextVtt = raw.startsWith('WEBVTT') ? raw : `WEBVTT\n\n${raw}`;
+      const cues = parseVttToCues(nextVtt);
+      nextSegments = cues.map((c) => ({ start: c.startSeconds, end: c.endSeconds, text: c.text }));
+      nextText = cues.map((c) => c.text).join(' ').trim();
+    }
+    setSubtitlesVtt(nextVtt);
+    setTranscriptText(nextText);
+    setTranscriptSegments(nextSegments);
     setTranscriptionStatus('ready');
     await updateLectureItem({
       itemId: effectiveLectureId,
-      subtitlesVtt: parsed.subtitlesVtt,
-      transcriptText: parsed.transcriptText,
+      subtitlesVtt: nextVtt,
+      transcriptText: nextText,
+      transcriptSegments: nextSegments,
       transcriptionStatus: 'ready',
       userRole,
     });
@@ -498,13 +506,13 @@ export default function LectureEditorModal({
                         >
                           Cancel
                         </button>
-                        <button
-                          type="button"
-                          onClick={handleConfirmDeleteLecture}
+                        <CrushDeleteButton
+                          previewTitle={title}
+                          onDelete={handleConfirmDeleteLecture}
                           className="px-3 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold cursor-pointer"
                         >
                           Confirm Permanent Delete
-                        </button>
+                        </CrushDeleteButton>
                       </div>
                     </div>
                   )}
@@ -595,13 +603,13 @@ export default function LectureEditorModal({
                               <Eye className="w-3 h-3" />
                             </button>
                           )}
-                          <button
-                            type="button"
-                            onClick={() => handleDetachPdf(pdf.id)}
+                          <CrushDeleteButton
+                            previewTitle={pdf.title}
+                            onDelete={() => handleDetachPdf(pdf.id)}
                             className="px-2 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-500 hover:text-rose-500 text-[11px] font-semibold cursor-pointer"
                           >
                             Detach
-                          </button>
+                          </CrushDeleteButton>
                         </div>
                       </div>
                     ))}

@@ -15,7 +15,13 @@ import {
   PanelRightOpen,
   Sparkles,
 } from 'lucide-react';
-import { getPdfByMaterial, savePdfAnnotations, DEFAULT_STUDENT_ID } from '../services/dbClient';
+import {
+  getPdfByMaterial,
+  getPdfBinaryFromVault,
+  savePdfAnnotations,
+  DEFAULT_STUDENT_ID,
+} from '../services/dbClient';
+import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import { markPdfPageRead } from '../services/theaterSync';
 import { recordActivityEvent } from '../services/streakEngine';
 
@@ -60,6 +66,9 @@ export default function StudySideDrawer({
   const inkCanvasRef = useRef(null);
   const activeStrokeRef = useRef(null);
   const isDrawingRef = useRef(false);
+  const pdfDocRef = useRef(null);
+  const renderTaskRef = useRef(null);
+  const [pdfBlobUrl, setPdfBlobUrl] = useState('');
 
   // Sync external deep-link requests (e.g. from Flashcards "View Source PDF (Page X)")
   useEffect(() => {
@@ -78,11 +87,13 @@ export default function StudySideDrawer({
     let cancelled = false;
     setPdfVaultData(null);
 
-    getPdfByMaterial(selectedMaterialId).then((vault) => {
-      if (cancelled) return;
-      setPdfVaultData(vault);
-      setAnnotations(Array.isArray(vault?.annotationsJson) ? vault.annotationsJson : []);
-    });
+    getPdfBinaryFromVault(selectedMaterialId)
+      .then((vault) => vault || getPdfByMaterial(selectedMaterialId))
+      .then((vault) => {
+        if (cancelled) return;
+        setPdfVaultData(vault);
+        setAnnotations(Array.isArray(vault?.annotationsJson) ? vault.annotationsJson : []);
+      });
 
     return () => {
       cancelled = true;
@@ -103,28 +114,23 @@ export default function StudySideDrawer({
     recordActivityEvent(studentId);
   }, [isOpen, selectedMaterialId, activeTab, currentPage, totalPages, activeMaterial?.pageCount, studentId, isPreviewMode]);
 
-  // Render PDF page to background canvas (via pdfjs-dist if binary exists, else clean Document Sheet)
+  // Load PDFDocument & Blob URL ONCE per pdfId (never revoke on currentPage changes)
   useEffect(() => {
-    if (!activeMaterial || activeTab !== 'cheatsheets') return;
-    if (docxHtmlContent && !pdfVaultData?.pdfBuffer && !pdfVaultData?.pdfBase64) {
-      setTotalPages(activeMaterial.pageCount || 1);
-      return;
+    pdfDocRef.current = null;
+    if (!selectedMaterialId || activeTab !== 'cheatsheets' || !pdfVaultData) {
+      setPdfBlobUrl('');
+      return undefined;
     }
+
     let cancelled = false;
+    let localBlobUrl = '';
 
-    async function renderPage() {
-      const canvas = pdfRenderCanvasRef.current;
-      if (!canvas) return;
-      const ctx = canvas.getContext('2d');
-      if (!ctx) return;
-
+    async function loadPdfDocument() {
       let pdfBytes = null;
-      if (pdfVaultData?.pdfBuffer) {
-        pdfBytes =
-          pdfVaultData.pdfBuffer instanceof Uint8Array
-            ? pdfVaultData.pdfBuffer
-            : new Uint8Array(pdfVaultData.pdfBuffer);
-      } else if (pdfVaultData?.pdfBase64) {
+      const buf = pdfVaultData.arrayBuffer || pdfVaultData.pdfBuffer;
+      if (buf) {
+        pdfBytes = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+      } else if (pdfVaultData.pdfBase64) {
         const base64Part = pdfVaultData.pdfBase64.includes(',')
           ? pdfVaultData.pdfBase64.split(',')[1]
           : pdfVaultData.pdfBase64;
@@ -136,26 +142,71 @@ export default function StudySideDrawer({
         pdfBytes = bytes;
       }
 
-      if (pdfBytes) {
-        try {
-          const pdfjsLib = await import('pdfjs-dist');
-          pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
-            'pdfjs-dist/build/pdf.worker.min.mjs',
-            import.meta.url
-          ).toString();
+      if (!pdfBytes) return;
 
-          const pdf = await pdfjsLib.getDocument({ data: pdfBytes }).promise;
-          if (cancelled) return;
-          setTotalPages(pdf.numPages || 1);
+      if (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+        localBlobUrl = URL.createObjectURL(new Blob([pdfBytes], { type: 'application/pdf' }));
+        if (!cancelled) setPdfBlobUrl(localBlobUrl);
+      }
+
+      try {
+        const pdfjsLib = await import('pdfjs-dist');
+        pdfjsLib.GlobalWorkerOptions.workerSrc =
+          pdfWorkerUrl ||
+          new URL('pdfjs-dist/build/pdf.worker.min.mjs', import.meta.url).toString();
+        const pdf = await pdfjsLib.getDocument({ data: pdfBytes }).promise;
+        if (cancelled) return;
+        pdfDocRef.current = pdf;
+        setTotalPages(Math.max(1, pdf.numPages || activeMaterial?.pageCount || 1));
+      } catch {
+        if (!cancelled && activeMaterial?.pageCount) {
+          setTotalPages(activeMaterial.pageCount);
+        }
+      }
+    }
+
+    loadPdfDocument();
+    return () => {
+      cancelled = true;
+      if (localBlobUrl && typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+        URL.revokeObjectURL(localBlobUrl);
+      }
+    };
+  }, [selectedMaterialId, activeTab, pdfVaultData]);
+
+  // Render active page to canvas, cancelling any in-flight renderTask before rendering
+  useEffect(() => {
+    if (!activeMaterial || activeTab !== 'cheatsheets') return;
+    if (docxHtmlContent && !pdfVaultData?.arrayBuffer && !pdfVaultData?.pdfBuffer && !pdfVaultData?.pdfBase64) {
+      setTotalPages(activeMaterial.pageCount || 1);
+      return;
+    }
+    let cancelled = false;
+
+    async function renderPage() {
+      const canvas = pdfRenderCanvasRef.current;
+      if (!canvas) return;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+
+      if (pdfDocRef.current) {
+        try {
+          if (renderTaskRef.current?.cancel) {
+            renderTaskRef.current.cancel();
+          }
+          const pdf = pdfDocRef.current;
           const safePage = Math.max(1, Math.min(pdf.numPages || 1, currentPage));
           const page = await pdf.getPage(safePage);
+          if (cancelled) return;
           const viewport = page.getViewport({ scale: 1.35 });
           canvas.width = viewport.width;
           canvas.height = viewport.height;
-          await page.render({ canvasContext: ctx, viewport }).promise;
+          const task = page.render({ canvasContext: ctx, viewport });
+          renderTaskRef.current = task;
+          await task.promise;
           return;
-        } catch {
-          // Fall back to clean document sheet below
+        } catch (err) {
+          if (err?.name === 'RenderingCancelledException') return;
         }
       }
 
@@ -233,8 +284,11 @@ export default function StudySideDrawer({
     renderPage();
     return () => {
       cancelled = true;
+      if (renderTaskRef.current?.cancel) {
+        renderTaskRef.current.cancel();
+      }
     };
-  }, [activeMaterial, pdfVaultData, currentPage, activeTab]);
+  }, [activeMaterial, pdfVaultData, pdfBlobUrl, currentPage, activeTab, docxHtmlContent]);
 
   // Draw annotations for current page
   const redrawInkLayer = useCallback(() => {

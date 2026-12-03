@@ -13,7 +13,7 @@ import {
 } from 'lucide-react';
 import FloatingNotepad from '../FloatingNotepad';
 import { getPdfPageProgress, markPdfPageRead } from '../../services/theaterSync';
-import { DEFAULT_STUDENT_ID } from '../../services/dbClient';
+import { getPdfBinaryFromVault, DEFAULT_STUDENT_ID } from '../../services/dbClient';
 import { sanitizeStudyText } from '../../utils/sanitizeStudyText';
 
 function parseStartPage(pageRef = '') {
@@ -24,7 +24,7 @@ function parseStartPage(pageRef = '') {
 export default function PDFReferenceReader({
   pdfId = 'pdf-ref',
   title = 'Course Reference PDF',
-  pdfUrl = '',
+  pdfUrl: propPdfUrl = '',
   totalPages = 4,
   conceptIndex = [],
   initialPage = 1,
@@ -32,7 +32,13 @@ export default function PDFReferenceReader({
   courseId = 'general',
   onBack,
 }) {
-  const safeTotal = Math.max(1, Number(totalPages || conceptIndex.length || 1));
+  const [vaultTotalPages, setVaultTotalPages] = useState(0);
+  const [vaultBlobUrl, setVaultBlobUrl] = useState('');
+  const pdfUrl = propPdfUrl || vaultBlobUrl;
+  const safeTotal = Math.max(
+    1,
+    Number(vaultTotalPages || totalPages || conceptIndex.length || 1)
+  );
   const [activePage, setActivePage] = useState(
     Math.min(safeTotal, Math.max(1, Number(initialPage || 1)))
   );
@@ -42,9 +48,49 @@ export default function PDFReferenceReader({
 
   const cleanTitle = sanitizeStudyText(title) || title || 'Reference Material';
 
+  // Load intact PDF binary from IndexedDB vault ONCE per pdfId (never revoke on activePage changes)
+  useEffect(() => {
+    if (propPdfUrl || !pdfId) {
+      setVaultBlobUrl('');
+      return undefined;
+    }
+    let active = true;
+    let createdUrl = '';
+
+    getPdfBinaryFromVault(pdfId)
+      .then((vault) => {
+        if (!active || !vault) return;
+        if (vault.totalPages) setVaultTotalPages(Number(vault.totalPages));
+        const buf = vault.arrayBuffer || vault.pdfBuffer;
+        let bytes = null;
+        if (buf) {
+          bytes = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+        } else if (vault.pdfBase64) {
+          const b64 = vault.pdfBase64.includes(',')
+            ? vault.pdfBase64.split(',')[1]
+            : vault.pdfBase64;
+          const bin = atob(b64);
+          bytes = new Uint8Array(bin.length);
+          for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        }
+        if (bytes && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+          createdUrl = URL.createObjectURL(new Blob([bytes], { type: 'application/pdf' }));
+          setVaultBlobUrl(createdUrl);
+        }
+      })
+      .catch(() => {});
+
+    return () => {
+      active = false;
+      if (createdUrl && typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+        URL.revokeObjectURL(createdUrl);
+      }
+    };
+  }, [pdfId, propPdfUrl]);
+
   useEffect(() => {
     let active = true;
-    getPdfPageProgress(pdfId, safeTotal, userId)
+    markPdfPageRead(pdfId, activePage, safeTotal, userId)
       .then((prog) => {
         if (!active) return;
         const pages = Array.isArray(prog?.readPages) ? prog.readPages : [];

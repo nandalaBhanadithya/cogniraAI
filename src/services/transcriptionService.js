@@ -1,4 +1,5 @@
 // src/services/transcriptionService.js
+import { parseVttToCues, synthesizeTimedCuesFromText } from '../utils/vttParser';
 
 /**
  * Format seconds into WebVTT timestamp HH:MM:SS.mmm
@@ -52,40 +53,64 @@ export function segmentsToVtt(segments = []) {
 }
 
 /**
- * Converts SubRip (.srt) subtitle text into WebVTT format and plain transcriptText.
+ * Converts SubRip (.srt) subtitle text into WebVTT format, transcriptSegments, and plain transcriptText.
  */
 export function srtToVtt(srtRaw = '') {
   const normalized = String(srtRaw || '').replace(/\r\n/g, '\n').trim();
   if (!normalized) {
-    return { subtitlesVtt: 'WEBVTT\n\n', transcriptText: '' };
+    return { subtitlesVtt: 'WEBVTT\n\n', transcriptText: '', transcriptSegments: [] };
   }
 
-  // Convert comma millisecond separator to dot: 00:01:23,450 -> 00:01:23.450
+  // Convert comma millisecond separator to dot across HH:MM:SS,mmm, H:MM:SS,mmm, MM:SS,mmm, M:SS,mmm
   const body = normalized
-    .replace(/(\d{2}:\d{2}:\d{2}),(\d{3})/g, '$1.$2')
-    .replace(/^\d+\s*\n(?=\d{2}:\d{2}:\d{2}\.\d{3}\s+-->)/gm, '');
+    .replace(/(\d{1,2}:\d{2}(?::\d{2})?),(\d{3})/g, '$1.$2')
+    .replace(/^\d+\s*\n(?=\d{1,2}:\d{2}(?::\d{2})?\.\d{3}\s+-->)/gm, '');
 
   const subtitlesVtt = body.startsWith('WEBVTT') ? body : `WEBVTT\n\n${body}\n`;
-
-  const lines = body
-    .split('\n')
-    .map((l) => l.trim())
-    .filter(
-      (l) =>
-        l &&
-        !/^WEBVTT/i.test(l) &&
-        !/^\d{2}:\d{2}:\d{2}\.\d{3}\s+-->/.test(l) &&
-        !/^\d+$/.test(l)
-    );
+  const cues = parseVttToCues(subtitlesVtt);
+  const transcriptSegments = cues.map((c) => ({
+    start: c.startSeconds,
+    end: c.endSeconds,
+    text: c.text,
+  }));
+  const transcriptText = cues.map((c) => c.text).join(' ').trim();
 
   return {
     subtitlesVtt,
-    transcriptText: lines.join(' ').replace(/\s+/g, ' ').trim(),
+    transcriptText,
+    transcriptSegments,
   };
 }
 
 /**
- * Transcribes a lecture video via Groq whisper-large-v3-turbo / Gemini gateway with deterministic local fallback.
+ * Ensures any legacy un-timed transcriptText gains proportional timed segments & WebVTT.
+ */
+export function ensureTimedTranscript({
+  subtitlesVtt = '',
+  transcriptSegments = [],
+  transcriptText = '',
+  durationSeconds = 600,
+} = {}) {
+  const existingCues = parseVttToCues(subtitlesVtt, transcriptSegments);
+  if (existingCues.length > 0) {
+    return {
+      subtitlesVtt: subtitlesVtt || segmentsToVtt(existingCues).subtitlesVtt,
+      transcriptSegments:
+        transcriptSegments.length > 0
+          ? transcriptSegments
+          : existingCues.map((c) => ({ start: c.startSeconds, end: c.endSeconds, text: c.text })),
+      transcriptText: transcriptText || existingCues.map((c) => c.text).join(' ').trim(),
+    };
+  }
+  const synthesized = synthesizeTimedCuesFromText(transcriptText, durationSeconds);
+  const built = segmentsToVtt(
+    synthesized.map((c) => ({ start: c.startSeconds, end: c.endSeconds, text: c.text }))
+  );
+  return built;
+}
+
+/**
+ * Transcribes a lecture video via Groq whisper-large-v3-turbo / Gemini gateway with structured timestamps.
  */
 export async function transcribeVideoToVtt({
   videoUrl = '',
@@ -100,6 +125,19 @@ export async function transcribeVideoToVtt({
         action: 'transcribe_video',
         model: 'whisper-large-v3-turbo',
         response_format: 'verbose_json',
+        timestamp_granularities: ['segment'],
+        responseSchema: {
+          type: 'ARRAY',
+          items: {
+            type: 'OBJECT',
+            properties: {
+              start: { type: 'NUMBER' },
+              end: { type: 'NUMBER' },
+              text: { type: 'STRING' },
+            },
+            required: ['start', 'end', 'text'],
+          },
+        },
         videoUrl,
         lectureTitle,
       }),

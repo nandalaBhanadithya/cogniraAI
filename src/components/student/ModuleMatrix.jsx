@@ -24,13 +24,13 @@ export default function ModuleMatrix({
   const displayedModules = activeTab === 'reference' ? referenceMaterials : lectures;
 
   return (
-    <div className="lg:col-span-12 bg-slate-900 border border-slate-800 rounded-3xl p-6 space-y-4">
+    <div className="lg:col-span-12 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-6 space-y-4 shadow-sm">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
-          <h3 className="text-sm sm:text-base font-bold text-slate-100">
+          <h3 className="text-sm sm:text-base font-bold text-slate-900 dark:text-slate-100">
             Course Progress
           </h3>
-          <p className="text-xs text-slate-400 mt-0.5">
+          <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
             Complete lessons and score &gt;60% on quizzes to master each topic.
           </p>
         </div>
@@ -39,7 +39,7 @@ export default function ModuleMatrix({
         <div
           role="tablist"
           aria-label="Module matrix category"
-          className="inline-flex items-center p-1 rounded-2xl bg-slate-950 border border-slate-800 self-start sm:self-auto"
+          className="inline-flex items-center p-1 rounded-2xl bg-slate-100 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 self-start sm:self-auto"
         >
           <button
             type="button"
@@ -48,8 +48,8 @@ export default function ModuleMatrix({
             onClick={() => setActiveTab('lectures')}
             className={`inline-flex items-center space-x-1.5 px-3.5 py-2 rounded-xl text-xs font-bold transition-colors cursor-pointer ${
               activeTab === 'lectures'
-                ? 'bg-indigo-500 text-white shadow-xs'
-                : 'text-slate-400 hover:text-slate-100 hover:bg-slate-800/60'
+                ? 'bg-indigo-600 dark:bg-indigo-500 text-white shadow-xs'
+                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-200/70 dark:hover:bg-slate-800/60'
             }`}
           >
             <Video className="w-3.5 h-3.5" />
@@ -63,8 +63,8 @@ export default function ModuleMatrix({
             onClick={() => setActiveTab('reference')}
             className={`inline-flex items-center space-x-1.5 px-3.5 py-2 rounded-xl text-xs font-bold transition-colors cursor-pointer ${
               activeTab === 'reference'
-                ? 'bg-indigo-500 text-white shadow-xs'
-                : 'text-slate-400 hover:text-slate-100 hover:bg-slate-800/60'
+                ? 'bg-indigo-600 dark:bg-indigo-500 text-white shadow-xs'
+                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-200/70 dark:hover:bg-slate-800/60'
             }`}
           >
             <BookOpen className="w-3.5 h-3.5" />
@@ -78,7 +78,7 @@ export default function ModuleMatrix({
           {[1, 2, 3].map((row) => (
             <div
               key={row}
-              className="h-12 rounded-2xl bg-slate-800/60 animate-pulse border border-slate-800"
+              className="h-12 rounded-2xl bg-slate-100 dark:bg-slate-800/60 animate-pulse border border-slate-200 dark:border-slate-800"
             />
           ))}
         </div>
@@ -86,17 +86,17 @@ export default function ModuleMatrix({
         <div className="overflow-x-auto">
           <table className="w-full text-left border-collapse">
             <thead>
-              <tr className="border-b border-slate-800 text-[11px] uppercase tracking-wider text-slate-400">
+              <tr className="border-b border-slate-200 dark:border-slate-800 text-[11px] uppercase tracking-wider text-slate-500 dark:text-slate-400">
                 <th className="py-3 pr-4 font-semibold">TOPIC</th>
                 <th className="py-3 px-4 font-semibold">PROGRESS</th>
                 <th className="py-3 px-4 font-semibold">MASTERY</th>
                 <th className="py-3 pl-4 font-semibold text-right">ACTIONS</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-slate-800/80 text-xs sm:text-sm">
+            <tbody className="divide-y divide-slate-200/80 dark:divide-slate-800/80 text-xs sm:text-sm">
               {displayedModules.length === 0 ? (
                 <tr>
-                  <td colSpan={4} className="py-8 text-center text-xs text-slate-400">
+                  <td colSpan={4} className="py-8 text-center text-xs text-slate-500 dark:text-slate-400">
                     {activeTab === 'reference'
                       ? 'No PDF reference materials uploaded yet.'
                       : 'No video lectures assigned yet.'}
@@ -116,18 +116,18 @@ export default function ModuleMatrix({
                   return (
                     <tr
                       key={mod?.id ?? idx}
-                      className="hover:bg-slate-800/30 transition-colors"
+                      className="hover:bg-slate-50 dark:hover:bg-slate-800/30 transition-colors"
                     >
                       <td className="py-3.5 pr-4">
                         <div className="flex items-center space-x-2.5">
-                          <span className="font-mono text-[11px] font-bold px-2 py-0.5 rounded bg-indigo-500/15 text-indigo-400 border border-indigo-500/30">
+                          <span className="font-mono text-[11px] font-bold px-2 py-0.5 rounded bg-indigo-50 dark:bg-indigo-500/15 text-indigo-700 dark:text-indigo-400 border border-indigo-200 dark:border-indigo-500/30">
                             {mod?.code || (isRef ? `PDF ${idx + 1}` : `M${idx + 1}`)}
                           </span>
                           <div>
-                            <p className="font-bold text-slate-100">
+                            <p className="font-bold text-slate-900 dark:text-slate-100">
                               {mod?.title || 'Untitled Module'}
                             </p>
-                            <p className="text-[11px] text-slate-400">
+                            <p className="text-[11px] text-slate-500 dark:text-slate-400">
                               {mod?.subtitle || 'Course Curriculum'}
                             </p>
                           </div>
@@ -137,7 +137,7 @@ export default function ModuleMatrix({
                       <td className="py-3.5 px-4">
                         <div className="space-y-1 max-w-[180px]">
                           <div className="flex items-center space-x-2.5">
-                            <div className="flex-1 h-2 bg-slate-800 rounded-full overflow-hidden">
+                            <div className="flex-1 h-2 bg-slate-200 dark:bg-slate-800 rounded-full overflow-hidden">
                               <div
                                 className={`h-full rounded-full ${
                                   passiveVal >= 100 ? 'bg-emerald-500' : 'bg-indigo-500'
@@ -145,17 +145,17 @@ export default function ModuleMatrix({
                                 style={{ width: `${passiveVal}%` }}
                               />
                             </div>
-                            <span className="font-mono text-xs font-bold text-slate-200">
+                            <span className="font-mono text-xs font-bold text-slate-800 dark:text-slate-200">
                               {passiveVal}%
                             </span>
                           </div>
                           {isRef && mod?.totalPages ? (
-                            <div className="flex items-center justify-between text-[10px] text-slate-400">
+                            <div className="flex items-center justify-between text-[10px] text-slate-500 dark:text-slate-400">
                               <span>
                                 {mod.readPagesCount ?? 0} / {mod.totalPages} Pages Read
                               </span>
                               {passiveVal >= 100 && (
-                                <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-400 font-bold">
+                                <span className="px-1.5 py-0.5 rounded bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-400 font-bold">
                                   Completed
                                 </span>
                               )}
@@ -166,12 +166,12 @@ export default function ModuleMatrix({
 
                       <td className="py-3.5 px-4">
                         {isMastered ? (
-                          <span className="inline-flex items-center space-x-1.5 px-2.5 py-1 rounded-full text-xs font-bold bg-emerald-500/10 text-emerald-400 border border-emerald-500/30">
+                          <span className="inline-flex items-center space-x-1.5 px-2.5 py-1 rounded-full text-xs font-bold bg-emerald-50 dark:bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border border-emerald-200 dark:border-emerald-500/30">
                             <CheckCircle2 className="w-3.5 h-3.5" />
                             <span>{activeVal}% Mastered</span>
                           </span>
                         ) : (
-                          <span className="inline-flex items-center space-x-1.5 px-2.5 py-1 rounded-full text-xs font-bold bg-amber-500/10 text-amber-400 border border-amber-500/30">
+                          <span className="inline-flex items-center space-x-1.5 px-2.5 py-1 rounded-full text-xs font-bold bg-amber-50 dark:bg-amber-500/10 text-amber-700 dark:text-amber-400 border border-amber-200 dark:border-amber-500/30">
                             <AlertTriangle className="w-3.5 h-3.5" />
                             <span>
                               {activeVal !== null ? `${activeVal}% (<60%)` : 'Pending (>60%)'}
@@ -185,9 +185,9 @@ export default function ModuleMatrix({
                           <button
                             type="button"
                             onClick={() => onOpenNotes?.(mod)}
-                            className="inline-flex items-center space-x-1 px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-semibold cursor-pointer"
+                            className="inline-flex items-center space-x-1 px-2.5 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200/80 dark:bg-slate-800 dark:hover:bg-slate-700 border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200 text-xs font-semibold cursor-pointer"
                           >
-                            <FileText className="w-3.5 h-3.5 text-indigo-400" />
+                            <FileText className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />
                             <span>Notes ({mod?.notesCount ?? 0})</span>
                           </button>
                           <button

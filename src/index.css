@@ -28,3 +28,51 @@
 ::-webkit-scrollbar-thumb:hover {
   background: #94a3b8;
 }
+
+/* Universal Paper Crush -> Delete Button Keyframes (520ms GPU-accelerated) */
+@keyframes paperCrushToBin {
+  0% {
+    transform: translate3d(0, 0, 0) scale(1) rotate(0deg);
+    opacity: 1;
+  }
+  40% {
+    transform: translate3d(calc(var(--dx, 0px) * 0.15), calc(var(--dy, 0px) * 0.15 - 10px), 0)
+      scale(0.32) rotate(-18deg);
+    opacity: 0.95;
+  }
+  100% {
+    transform: translate3d(var(--dx, 0px), var(--dy, 0px), 0) scale(0) rotate(340deg);
+    opacity: 0;
+  }
+}
+
+@keyframes paperBallReveal {
+  0%, 20% {
+    opacity: 0;
+    transform: scale(0.4) rotate(-25deg);
+  }
+  45% {
+    opacity: 1;
+    transform: scale(1.08) rotate(0deg);
+  }
+  100% {
+    opacity: 0.9;
+    transform: scale(0.75) rotate(120deg);
+  }
+}
+
+.animate-paper-crush {
+  animation: paperCrushToBin 520ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  will-change: transform, opacity;
+}
+
+.animate-paper-ball {
+  animation: paperBallReveal 520ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-paper-crush,
+  .animate-paper-ball {
+    animation-duration: 1ms !important;
+  }
+}

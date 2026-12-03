@@ -23,6 +23,7 @@ import { getCachedMaterials, renameUploadedPdf } from '../services/dbClient';
 import { stripQuizMetadata } from '../services/quizEngine';
 import FloatingNotepad from './FloatingNotepad';
 import FullViewQuizArena from './student/FullViewQuizArena';
+import { parseVttToCues } from '../utils/vttParser';
 
 const EMPTY_CHUNKS = [];
 
@@ -49,7 +50,9 @@ export default function LecturePreviewModal({
 
   const [liveLecture, setLiveLecture] = useState(() => resolveLiveLecture());
   const [materials, setMaterials] = useState(() => getCachedMaterials());
-  const [previewTab, setPreviewTab] = useState(initialTab); // 'video' | 'pdf' | 'quiz'
+  const [previewTab, setPreviewTab] = useState(initialTab);
+  const [previewTime, setPreviewTime] = useState(0);
+  const previewVideoRef = React.useRef(null); // 'video' | 'pdf' | 'quiz'
 
   // Interactive PDF Controls inside Preview Mode
   const [renamingPdfId, setRenamingPdfId] = useState(null);
@@ -186,6 +189,16 @@ export default function LecturePreviewModal({
             <ClipboardCheck className="w-3.5 h-3.5" />
             <span>6-MCQ Test Preview ({sampledMcqs.length})</span>
           </button>
+          <button
+            type="button"
+            onClick={() => setPreviewTab('transcript')}
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold cursor-pointer ${
+              previewTab === 'transcript' ? 'bg-indigo-600 text-white' : 'text-slate-400'
+            }`}
+          >
+            <FileText className="w-3.5 h-3.5" />
+            <span>Transcript</span>
+          </button>
         </div>
       </div>
 
@@ -211,10 +224,12 @@ export default function LecturePreviewModal({
                 </div>
               ) : embed.type === 'video' ? (
                 <video
+                  ref={previewVideoRef}
                   controls
                   controlsList="nodownload"
                   disablePictureInPicture
                   src={embed.embedUrl}
+                  onTimeUpdate={(e) => setPreviewTime(Math.floor(e.currentTarget.currentTime || 0))}
                   className="w-full aspect-video"
                 />
               ) : (
@@ -244,6 +259,57 @@ export default function LecturePreviewModal({
             </div>
           </div>
         )}
+
+        {previewTab === 'transcript' && (() => {
+          const previewCues = parseVttToCues(
+            liveLecture.subtitlesVtt || '',
+            liveLecture.transcriptSegments || [],
+            liveLecture.transcriptText || ''
+          );
+          return (
+            <div className="bg-slate-900 border border-slate-800 rounded-3xl p-6 space-y-3">
+              <h3 className="text-sm font-bold text-slate-100">
+                Lecture Transcript ({previewCues.length} timed segments)
+              </h3>
+              {previewCues.length === 0 ? (
+                <p className="text-xs text-slate-400 italic">
+                  No transcript or subtitles attached to this lecture yet.
+                </p>
+              ) : (
+                <div className="space-y-2 max-h-[65vh] overflow-y-auto pr-1">
+                  {previewCues.map((cue) => {
+                    const isActive =
+                      previewTime >= cue.startSeconds && previewTime < cue.endSeconds;
+                    return (
+                      <button
+                        key={cue.id}
+                        type="button"
+                        onClick={() => {
+                          setPreviewTime(cue.startSeconds);
+                          setPreviewTab('video');
+                          if (previewVideoRef.current) {
+                            previewVideoRef.current.currentTime = cue.startSeconds;
+                            Promise.resolve(previewVideoRef.current.play?.()).catch(() => {});
+                          }
+                        }}
+                        className={`w-full text-left p-3 rounded-xl border flex items-start gap-2.5 text-xs cursor-pointer transition-colors ${
+                          isActive
+                            ? 'bg-indigo-500/20 border-indigo-500/50 text-white'
+                            : 'bg-slate-950/70 border-slate-800 hover:border-slate-700 text-slate-200'
+                        }`}
+                      >
+                        <span className="font-mono text-[11px] font-bold px-2 py-0.5 rounded-md bg-indigo-500/20 text-indigo-300 border border-indigo-500/30 shrink-0">
+                          [{cue.displayTime}]
+                        </span>
+                        <span className="leading-relaxed">{cue.text}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          );
+        })()}
 
         {previewTab === 'pdf' && (
           <div className="space-y-5">

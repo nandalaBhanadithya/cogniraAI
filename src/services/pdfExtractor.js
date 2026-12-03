@@ -3,8 +3,35 @@ import { chunkPdfPages, recursiveChunkPages } from './quizEngine';
 import { stripBoilerplateText } from './aiClient';
 
 export const MAX_PDF_EXTRACTED_CHARS = 36000;
-export const CHUNK_TARGET_CHARS = 2700;
-export const CHUNK_OVERLAP_CHARS = 250;
+export const CHUNK_TARGET_CHARS = 1900;
+export const CHUNK_OVERLAP_CHARS = 150;
+
+/**
+ * Deterministic windowed slicer for cleaned pages (1,500–2,200 chars or 2–3 pages per chunk, 150-char overlap).
+ */
+export function chunkCleanedPages(
+  pages = [],
+  {
+    targetChars = CHUNK_TARGET_CHARS,
+    overlapChars = CHUNK_OVERLAP_CHARS,
+    maxPagesPerChunk = 3,
+    maxChunks = 120,
+  } = {}
+) {
+  const cleanedPages = (Array.isArray(pages) ? pages : [])
+    .map((p, idx) => ({
+      pageNumber: p.pageNumber || idx + 1,
+      text: stripBoilerplateText(String(p.text || '').replace(/\s+/g, ' ').trim()),
+    }))
+    .filter((p) => p.text.length > 0);
+
+  return recursiveChunkPages(cleanedPages, {
+    chunkSize: targetChars,
+    chunkOverlap: overlapChars,
+    maxPagesPerChunk,
+    maxChunks,
+  });
+}
 
 /**
  * Extracts clean UTF-8 text page-by-page from a File/Blob PDF in the browser.
@@ -46,10 +73,11 @@ export async function extractTextFromPdf(file) {
     }
   }
 
-  // Always chunk into 2,500-2,800 char chunks so every chunk passes per-chunk validation
-  const chunks = recursiveChunkPages(pages, {
-    chunkSize: CHUNK_TARGET_CHARS,
-    chunkOverlap: CHUNK_OVERLAP_CHARS,
+  // Multi-chapter / windowed chunking across ALL pages (never collapses multi-page book into 1 chunk)
+  const chunks = chunkCleanedPages(pages, {
+    targetChars: CHUNK_TARGET_CHARS,
+    overlapChars: CHUNK_OVERLAP_CHARS,
+    maxPagesPerChunk: 3,
   });
 
   return {

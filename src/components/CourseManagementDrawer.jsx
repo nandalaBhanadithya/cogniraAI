@@ -22,6 +22,7 @@ import {
 } from '../services/assignmentService';
 import { getStudentCourseCompletionMetrics } from '../services/playlistClient';
 import { getPdfPageProgress } from '../services/theaterSync';
+import CrushDeleteButton from './CrushDeleteButton';
 
 export default function CourseManagementDrawer({
   isOpen = false,
@@ -260,14 +261,14 @@ export default function CourseManagementDrawer({
                             <UserPlus className="w-3 h-3" />
                             <span>Approve</span>
                           </button>
-                          <button
-                            type="button"
-                            onClick={() => handleRejectReq(req.id)}
+                          <CrushDeleteButton
+                            previewTitle={req.studentName}
+                            onDelete={() => handleRejectReq(req.id)}
                             className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-300 text-[11px] font-bold cursor-pointer"
                           >
                             <UserMinus className="w-3 h-3" />
                             <span>Reject</span>
-                          </button>
+                          </CrushDeleteButton>
                         </div>
                       </div>
                     ))}

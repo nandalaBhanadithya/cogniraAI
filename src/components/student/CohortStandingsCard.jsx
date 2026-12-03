@@ -125,7 +125,7 @@ export default function CohortStandingsCard({
             </span>
           </div>
           <span className={`text-sm font-extrabold ${visual.textClass}`}>
-            {safeStreak} Days
+            {safeStreak} {safeStreak === 1 ? 'Day' : 'Days'}
           </span>
         </div>
 
@@ -135,7 +135,7 @@ export default function CohortStandingsCard({
               Longest Streak
             </p>
             <p className="text-sm font-extrabold text-slate-900 dark:text-slate-100 mt-0.5">
-              {safeLongest} Days
+              {safeLongest} {safeLongest === 1 ? 'Day' : 'Days'}
             </p>
           </div>
           <div className="p-3 rounded-2xl bg-slate-50 dark:bg-slate-950/70 border border-slate-200 dark:border-slate-800">

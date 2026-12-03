@@ -29,6 +29,7 @@ import {
   approveEnrollmentRequest,
   rejectEnrollmentRequest,
 } from '../services/assignmentService';
+import CrushDeleteButton from './CrushDeleteButton';
 
 function generateTempPassword() {
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789!@#$';
@@ -168,29 +169,29 @@ export default function AdminOps() {
   };
 
   return (
-    <div className="max-w-7xl mx-auto px-4 sm:px-6 py-6 space-y-6 text-slate-100">
+    <div className="max-w-7xl mx-auto px-4 sm:px-6 py-6 space-y-6 text-slate-900 dark:text-slate-100">
       {toast && (
         <div
           role="status"
-          className="fixed top-16 right-6 z-50 bg-slate-900 border border-indigo-500/40 text-slate-100 px-4 py-2.5 rounded-2xl shadow-xl text-xs font-semibold flex items-center gap-2"
+          className="fixed top-16 right-6 z-50 bg-white dark:bg-slate-900 border border-indigo-200 dark:border-indigo-500/40 text-slate-900 dark:text-slate-100 px-4 py-2.5 rounded-2xl shadow-xl text-xs font-semibold flex items-center gap-2"
         >
-          <CheckCircle2 className="w-4 h-4 text-emerald-400" />
+          <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
           <span>{toast}</span>
         </div>
       )}
 
       {/* Header */}
-      <div className="bg-slate-900 border border-slate-800 rounded-3xl p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4 shadow-sm">
         <div className="space-y-1">
-          <div className="inline-flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-indigo-400">
+          <div className="inline-flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-indigo-600 dark:text-indigo-400">
             <ShieldCheck className="w-4 h-4" />
             <span>Admin User Governance Console</span>
           </div>
-          <h1 className="text-xl font-extrabold text-slate-100">
+          <h1 className="text-xl font-extrabold text-slate-900 dark:text-slate-100">
             Access Control, Approvals &amp; Provisioning
           </h1>
-          <p className="text-xs text-slate-400 flex items-center gap-1.5">
-            <Lock className="w-3.5 h-3.5 text-emerald-400" />
+          <p className="text-xs text-slate-600 dark:text-slate-400 flex items-center gap-1.5">
+            <Lock className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
             <span>
               Integrity Lock: Student growth %, passive completion, and quiz mastery telemetry are read-only and cannot be modified by Admins.
             </span>
@@ -205,7 +206,7 @@ export default function AdminOps() {
             setTempPassword(generateTempPassword());
             setShowCreateModal(true);
           }}
-          className="shrink-0 inline-flex items-center gap-2 px-4 py-2.5 rounded-2xl bg-indigo-500 hover:bg-indigo-600 text-white text-xs font-bold transition-colors cursor-pointer"
+          className="shrink-0 inline-flex items-center gap-2 px-4 py-2.5 rounded-2xl bg-indigo-600 hover:bg-indigo-500 dark:bg-indigo-500 dark:hover:bg-indigo-600 text-white text-xs font-bold transition-colors cursor-pointer"
         >
           <UserPlus className="w-4 h-4" />
           <span>Create User</span>
@@ -213,18 +214,18 @@ export default function AdminOps() {
       </div>
 
       {/* Pending Access Requests Queue */}
-      <section className="bg-slate-900 border border-slate-800 rounded-3xl p-6 space-y-4">
+      <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-6 space-y-4 shadow-sm">
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2">
-            <Clock className="w-4 h-4 text-amber-400" />
-            <h2 className="text-sm sm:text-base font-bold text-slate-100">
+            <Clock className="w-4 h-4 text-amber-500 dark:text-amber-400" />
+            <h2 className="text-sm sm:text-base font-bold text-slate-900 dark:text-slate-100">
               Pending Access Requests ({pendingUsers.length})
             </h2>
           </div>
         </div>
 
         {pendingUsers.length === 0 ? (
-          <div className="p-5 rounded-2xl bg-slate-950/60 border border-slate-800 text-xs text-slate-400">
+          <div className="p-5 rounded-2xl bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 text-xs text-slate-600 dark:text-slate-400">
             No pending access requests at this time.
           </div>
         ) : (
@@ -232,16 +233,17 @@ export default function AdminOps() {
             {pendingUsers.map((u) => (
               <div
                 key={u.id}
-                className="p-4 rounded-2xl bg-slate-950/70 border border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-4"
+                data-crush-source
+                className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-950/70 border border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-4"
               >
                 <div className="space-y-1">
                   <div className="flex items-center gap-2">
-                    <span className="text-sm font-bold text-slate-100">{u.name}</span>
-                    <span className="px-2 py-0.5 rounded-full text-[10px] font-bold uppercase bg-indigo-500/15 text-indigo-300 border border-indigo-500/30">
+                    <span className="text-sm font-bold text-slate-900 dark:text-slate-100">{u.name}</span>
+                    <span className="px-2 py-0.5 rounded-full text-[10px] font-bold uppercase bg-indigo-50 dark:bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-500/30">
                       {u.role}
                     </span>
                   </div>
-                  <p className="text-xs text-slate-400">
+                  <p className="text-xs text-slate-600 dark:text-slate-400">
                     {u.email} • Requested {new Date(u.createdAt).toLocaleString()}
                   </p>
                 </div>
@@ -250,19 +252,19 @@ export default function AdminOps() {
                   <button
                     type="button"
                     onClick={() => handleApprove(u.id, u.name)}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 text-emerald-300 text-xs font-bold cursor-pointer"
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-50 hover:bg-emerald-100 dark:bg-emerald-500/15 dark:hover:bg-emerald-500/25 border border-emerald-200 dark:border-emerald-500/30 text-emerald-700 dark:text-emerald-300 text-xs font-bold cursor-pointer"
                   >
                     <CheckCircle2 className="w-3.5 h-3.5" />
                     <span>Approve</span>
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => handleReject(u.id, u.name)}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-rose-300 text-xs font-bold cursor-pointer"
+                  <CrushDeleteButton
+                    previewTitle={u.name}
+                    onDelete={() => handleReject(u.id, u.name)}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-rose-50 hover:bg-rose-100 dark:bg-rose-500/15 dark:hover:bg-rose-500/25 border border-rose-200 dark:border-rose-500/30 text-rose-700 dark:text-rose-300 text-xs font-bold cursor-pointer"
                   >
                     <XCircle className="w-3.5 h-3.5" />
                     <span>Reject</span>
-                  </button>
+                  </CrushDeleteButton>
                 </div>
               </div>
             ))}
@@ -272,21 +274,22 @@ export default function AdminOps() {
 
       {/* Course Enrollment Requests Queue */}
       {enrollmentRequests.length > 0 && (
-        <section className="bg-slate-900 border border-slate-800 rounded-3xl p-6 space-y-4">
-          <h2 className="text-sm sm:text-base font-bold text-slate-100">
+        <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-6 space-y-4 shadow-sm">
+          <h2 className="text-sm sm:text-base font-bold text-slate-900 dark:text-slate-100">
             Course Enrollment Requests ({enrollmentRequests.length})
           </h2>
           <div className="space-y-3">
             {enrollmentRequests.map((req) => (
               <div
                 key={req.id}
-                className="p-4 rounded-2xl bg-slate-950/70 border border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs"
+                data-crush-source
+                className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-950/70 border border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs"
               >
                 <div>
-                  <p className="font-bold text-slate-100">
-                    {req.studentName} <span className="text-slate-400 font-normal">({req.studentEmail})</span>
+                  <p className="font-bold text-slate-900 dark:text-slate-100">
+                    {req.studentName} <span className="text-slate-500 dark:text-slate-400 font-normal">({req.studentEmail})</span>
                   </p>
-                  <p className="text-indigo-400 font-semibold mt-0.5">
+                  <p className="text-indigo-600 dark:text-indigo-400 font-semibold mt-0.5">
                     Requested Course: {req.courseTitle}
                   </p>
                 </div>
@@ -298,20 +301,20 @@ export default function AdminOps() {
                       setEnrollmentRequests((prev) => prev.filter((r) => r.id !== req.id));
                       showToast(`Approved & assigned ${req.courseTitle} to ${req.studentName}.`);
                     }}
-                    className="px-3.5 py-2 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 text-emerald-300 font-bold cursor-pointer"
+                    className="px-3.5 py-2 rounded-xl bg-emerald-50 hover:bg-emerald-100 dark:bg-emerald-500/15 dark:hover:bg-emerald-500/25 border border-emerald-200 dark:border-emerald-500/30 text-emerald-700 dark:text-emerald-300 font-bold cursor-pointer"
                   >
                     Approve &amp; Assign
                   </button>
-                  <button
-                    type="button"
-                    onClick={async () => {
+                  <CrushDeleteButton
+                    previewTitle={req.studentName}
+                    onDelete={async () => {
                       await rejectEnrollmentRequest({ requestId: req.id });
                       setEnrollmentRequests((prev) => prev.filter((r) => r.id !== req.id));
                     }}
-                    className="px-3.5 py-2 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-rose-300 font-bold cursor-pointer"
+                    className="px-3.5 py-2 rounded-xl bg-rose-50 hover:bg-rose-100 dark:bg-rose-500/15 dark:hover:bg-rose-500/25 border border-rose-200 dark:border-rose-500/30 text-rose-700 dark:text-rose-300 font-bold cursor-pointer"
                   >
                     Reject
-                  </button>
+                  </CrushDeleteButton>
                 </div>
               </div>
             ))}
@@ -320,20 +323,20 @@ export default function AdminOps() {
       )}
 
       {/* User Directory & Account Suspension */}
-      <section className="bg-slate-900 border border-slate-800 rounded-3xl p-6 space-y-4">
+      <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-6 space-y-4 shadow-sm">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <h2 className="text-sm sm:text-base font-bold text-slate-100">
+          <h2 className="text-sm sm:text-base font-bold text-slate-900 dark:text-slate-100">
             User Directory ({filteredDirectory.length})
           </h2>
           <div className="relative w-full sm:w-72">
-            <Search className="w-4 h-4 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
+            <Search className="w-4 h-4 text-slate-400 dark:text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
             <input
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               placeholder="Search name, email, role, status..."
               aria-label="Search user directory"
-              className="w-full pl-9 pr-3 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-indigo-500"
+              className="w-full pl-9 pr-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:border-indigo-500"
             />
           </div>
         </div>
@@ -341,42 +344,42 @@ export default function AdminOps() {
         <div className="overflow-x-auto">
           <table className="w-full text-left border-collapse">
             <thead>
-              <tr className="border-b border-slate-800 text-[11px] uppercase tracking-wider text-slate-400">
+              <tr className="border-b border-slate-200 dark:border-slate-800 text-[11px] uppercase tracking-wider text-slate-500 dark:text-slate-400">
                 <th className="py-3 pr-4 font-semibold">User</th>
                 <th className="py-3 px-4 font-semibold">Role</th>
                 <th className="py-3 px-4 font-semibold">Status</th>
                 <th className="py-3 pl-4 font-semibold text-right">Governance Action</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-slate-800/80 text-xs">
+            <tbody className="divide-y divide-slate-200/80 dark:divide-slate-800/80 text-xs">
               {filteredDirectory.map((u) => (
-                <tr key={u.id} className="hover:bg-slate-800/30 transition-colors">
+                <tr key={u.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/30 transition-colors">
                   <td className="py-3.5 pr-4">
-                    <p className="font-bold text-slate-100">{u.name}</p>
-                    <p className="text-[11px] text-slate-400">{u.email}</p>
+                    <p className="font-bold text-slate-900 dark:text-slate-100">{u.name}</p>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">{u.email}</p>
                     {u.status === 'suspended' && u.suspensionReason && (
-                      <p className="text-[11px] text-rose-400 mt-0.5">
+                      <p className="text-[11px] text-rose-600 dark:text-rose-400 mt-0.5">
                         Reason: {u.suspensionReason}
                       </p>
                     )}
                   </td>
                   <td className="py-3.5 px-4">
-                    <span className="px-2.5 py-1 rounded-full text-[10px] font-bold uppercase bg-indigo-500/15 text-indigo-300 border border-indigo-500/30">
+                    <span className="px-2.5 py-1 rounded-full text-[10px] font-bold uppercase bg-indigo-50 dark:bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-500/30">
                       {u.role}
                     </span>
                   </td>
                   <td className="py-3.5 px-4">
                     {u.status === 'active' ? (
-                      <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-bold bg-emerald-500/10 text-emerald-400 border border-emerald-500/30">
+                      <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-bold bg-emerald-50 dark:bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border border-emerald-200 dark:border-emerald-500/30">
                         Active
                         {u.mustChangePassword && ' (Temp PW)'}
                       </span>
                     ) : u.status === 'pending' ? (
-                      <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-bold bg-amber-500/10 text-amber-400 border border-amber-500/30">
+                      <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-bold bg-amber-50 dark:bg-amber-500/10 text-amber-700 dark:text-amber-400 border border-amber-200 dark:border-amber-500/30">
                         Pending
                       </span>
                     ) : (
-                      <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-bold bg-rose-500/10 text-rose-400 border border-rose-500/30">
+                      <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-bold bg-rose-50 dark:bg-rose-500/10 text-rose-700 dark:text-rose-400 border border-rose-200 dark:border-rose-500/30">
                         Suspended
                       </span>
                     )}
@@ -386,7 +389,7 @@ export default function AdminOps() {
                       <button
                         type="button"
                         onClick={() => handleReactivate(u)}
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 text-emerald-300 text-xs font-bold cursor-pointer"
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-50 hover:bg-emerald-100 dark:bg-emerald-500/15 dark:hover:bg-emerald-500/25 border border-emerald-200 dark:border-emerald-500/30 text-emerald-700 dark:text-emerald-300 text-xs font-bold cursor-pointer"
                       >
                         <RotateCcw className="w-3.5 h-3.5" />
                         <span>Reactivate</span>
@@ -399,13 +402,13 @@ export default function AdminOps() {
                           setSuspendReason('');
                           setSuspendError('');
                         }}
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-rose-300 text-xs font-bold cursor-pointer"
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-rose-50 hover:bg-rose-100 dark:bg-rose-500/15 dark:hover:bg-rose-500/25 border border-rose-200 dark:border-rose-500/30 text-rose-700 dark:text-rose-300 text-xs font-bold cursor-pointer"
                       >
                         <Ban className="w-3.5 h-3.5" />
                         <span>Suspend</span>
                       </button>
                     ) : (
-                      <span className="text-[11px] text-slate-500">—</span>
+                      <span className="text-[11px] text-slate-400 dark:text-slate-500">—</span>
                     )}
                   </td>
                 </tr>
@@ -418,9 +421,9 @@ export default function AdminOps() {
       {/* Create User with Temporary Password Modal */}
       {showCreateModal && (
         <div className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="w-full max-w-md bg-slate-900 border border-slate-800 rounded-3xl p-6 space-y-4 shadow-2xl">
+          <div className="w-full max-w-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-6 space-y-4 shadow-2xl">
             <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2 text-indigo-400 font-bold text-sm">
+              <div className="flex items-center gap-2 text-indigo-600 dark:text-indigo-400 font-bold text-sm">
                 <KeyRound className="w-4 h-4" />
                 <span>Create User with Temporary Password</span>
               </div>
@@ -428,7 +431,7 @@ export default function AdminOps() {
                 type="button"
                 onClick={() => setShowCreateModal(false)}
                 aria-label="Close create user modal"
-                className="p-1 text-slate-400 hover:text-slate-100 cursor-pointer"
+                className="p-1 text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -436,17 +439,17 @@ export default function AdminOps() {
 
             {createdCredentials ? (
               <div className="space-y-4">
-                <div className="p-4 rounded-2xl bg-emerald-500/10 border border-emerald-500/30 space-y-2 text-xs">
-                  <p className="font-bold text-emerald-400">
+                <div className="p-4 rounded-2xl bg-emerald-50 dark:bg-emerald-500/10 border border-emerald-200 dark:border-emerald-500/30 space-y-2 text-xs">
+                  <p className="font-bold text-emerald-700 dark:text-emerald-400">
                     User Provisioned (Password Reset Required on Login)
                   </p>
-                  <p className="text-slate-200">
+                  <p className="text-slate-800 dark:text-slate-200">
                     <strong>Email:</strong> {createdCredentials.email}
                   </p>
-                  <p className="text-slate-200">
+                  <p className="text-slate-800 dark:text-slate-200">
                     <strong>Role:</strong> {createdCredentials.role}
                   </p>
-                  <p className="text-slate-200 font-mono">
+                  <p className="text-slate-800 dark:text-slate-200 font-mono">
                     <strong>Temporary Password:</strong> {createdCredentials.tempPassword}
                   </p>
                 </div>
@@ -455,7 +458,7 @@ export default function AdminOps() {
                   <button
                     type="button"
                     onClick={handleCopyCredentials}
-                    className="flex-1 inline-flex items-center justify-center gap-1.5 py-2.5 rounded-xl bg-indigo-500 hover:bg-indigo-600 text-white text-xs font-bold cursor-pointer"
+                    className="flex-1 inline-flex items-center justify-center gap-1.5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 dark:bg-indigo-500 dark:hover:bg-indigo-600 text-white text-xs font-bold cursor-pointer"
                   >
                     {copiedCreds ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
                     <span>{copiedCreds ? 'Copied!' : 'Copy Credentials'}</span>
@@ -463,7 +466,7 @@ export default function AdminOps() {
                   <button
                     type="button"
                     onClick={() => setShowCreateModal(false)}
-                    className="px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold cursor-pointer"
+                    className="px-4 py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 text-xs font-bold cursor-pointer"
                   >
                     Done
                   </button>
@@ -472,37 +475,37 @@ export default function AdminOps() {
             ) : (
               <form onSubmit={handleCreateUser} className="space-y-3">
                 {formError && (
-                  <p className="text-xs text-rose-400 font-semibold">{formError}</p>
+                  <p className="text-xs text-rose-600 dark:text-rose-400 font-semibold">{formError}</p>
                 )}
                 <div>
-                  <label className="block text-xs font-semibold text-slate-300 mb-1">Full Name</label>
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">Full Name</label>
                   <input
                     type="text"
                     required
                     value={newName}
                     onChange={(e) => setNewName(e.target.value)}
                     placeholder="Maya Patel"
-                    className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs text-slate-100"
+                    className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs text-slate-900 dark:text-slate-100"
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-semibold text-slate-300 mb-1">Email</label>
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">Email</label>
                   <input
                     type="email"
                     required
                     value={newEmail}
                     onChange={(e) => setNewEmail(e.target.value)}
                     placeholder="maya@cognira.ai"
-                    className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs text-slate-100"
+                    className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs text-slate-900 dark:text-slate-100"
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-semibold text-slate-300 mb-1">Role</label>
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">Role</label>
                   <select
                     aria-label="Provisioned User Role"
                     value={newRole}
                     onChange={(e) => setNewRole(e.target.value)}
-                    className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs text-slate-100"
+                    className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs text-slate-900 dark:text-slate-100"
                   >
                     <option value="student">Student</option>
                     <option value="teacher">Teacher</option>
@@ -510,13 +513,13 @@ export default function AdminOps() {
                 </div>
                 <div>
                   <div className="flex items-center justify-between mb-1">
-                    <label className="text-xs font-semibold text-slate-300">
+                    <label className="text-xs font-semibold text-slate-700 dark:text-slate-300">
                       Temporary Password
                     </label>
                     <button
                       type="button"
                       onClick={() => setTempPassword(generateTempPassword())}
-                      className="text-[11px] text-indigo-400 hover:text-indigo-300 font-semibold cursor-pointer"
+                      className="text-[11px] text-indigo-600 dark:text-indigo-400 hover:text-indigo-500 dark:hover:text-indigo-300 font-semibold cursor-pointer"
                     >
                       Generate New
                     </button>
@@ -526,12 +529,12 @@ export default function AdminOps() {
                     required
                     value={tempPassword}
                     onChange={(e) => setTempPassword(e.target.value)}
-                    className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs font-mono text-slate-100"
+                    className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs font-mono text-slate-900 dark:text-slate-100"
                   />
                 </div>
                 <button
                   type="submit"
-                  className="w-full py-2.5 rounded-xl bg-indigo-500 hover:bg-indigo-600 text-white text-xs font-bold cursor-pointer"
+                  className="w-full py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 dark:bg-indigo-500 dark:hover:bg-indigo-600 text-white text-xs font-bold cursor-pointer"
                 >
                   Provision Account
                 </button>
@@ -546,16 +549,16 @@ export default function AdminOps() {
         <div className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-xs flex items-center justify-center p-4">
           <form
             onSubmit={handleConfirmSuspend}
-            className="w-full max-w-md bg-slate-900 border border-slate-800 rounded-3xl p-6 space-y-4 shadow-2xl"
+            className="w-full max-w-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-6 space-y-4 shadow-2xl"
           >
-            <h3 className="text-sm font-bold text-rose-400">
+            <h3 className="text-sm font-bold text-rose-600 dark:text-rose-400">
               Suspend Account: {suspendTarget.name}
             </h3>
             {suspendError && (
-              <p className="text-xs text-rose-300 font-semibold">{suspendError}</p>
+              <p className="text-xs text-rose-600 dark:text-rose-300 font-semibold">{suspendError}</p>
             )}
             <div>
-              <label className="block text-xs font-semibold text-slate-300 mb-1">
+              <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
                 Required Suspension Reason
               </label>
               <textarea
@@ -564,14 +567,14 @@ export default function AdminOps() {
                 value={suspendReason}
                 onChange={(e) => setSuspendReason(e.target.value)}
                 placeholder="Enter policy or access reason..."
-                className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs text-slate-100"
+                className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs text-slate-900 dark:text-slate-100"
               />
             </div>
             <div className="flex items-center justify-end gap-2">
               <button
                 type="button"
                 onClick={() => setSuspendTarget(null)}
-                className="px-4 py-2 rounded-xl bg-slate-800 text-slate-200 text-xs font-bold cursor-pointer"
+                className="px-4 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 text-slate-800 dark:text-slate-200 text-xs font-bold cursor-pointer"
               >
                 Cancel
               </button>

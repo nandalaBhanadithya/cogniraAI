@@ -24,6 +24,7 @@ import {
 import FloatingNotepad from './FloatingNotepad';
 import PDFReferenceReader from './student/PDFReferenceReader';
 import FullViewQuizArena from './student/FullViewQuizArena';
+import CrushDeleteButton from './CrushDeleteButton';
 import { parseVttToCues } from '../utils/vttParser';
 import {
   listAssignedPlaylistsForStudent,
@@ -43,6 +44,7 @@ import {
   markPdfPageRead,
 } from '../services/theaterSync';
 import { DEFAULT_STUDENT_ID, getCachedMaterials } from '../services/dbClient';
+import { sampleQuizQuestions } from '../services/quizSampler';
 import { stripQuizMetadata } from '../services/quizEngine';
 
 function formatSecs(sec = 0) {
@@ -243,14 +245,25 @@ export default function PlaylistTheater({
   const handleOpenQuiz = (item) => {
     if (!item) return;
     const iid = item.id || item._id;
-    const sampled = sampleSixUniqueLectureMcqs({
-      itemId: iid,
-      studentId: studentId || DEFAULT_STUDENT_ID,
-      pool: item.cached_mcqs || [],
+    const sampled = sampleQuizQuestions({
+      userId: studentId || DEFAULT_STUDENT_ID,
+      courseId: activeCourseId,
+      moduleId: item.moduleId || null,
+      lectureId: iid,
+      poolOverride: item.cached_mcqs?.length ? item.cached_mcqs : null,
+      count: 6,
     });
+    const finalSampled =
+      sampled.length > 0
+        ? sampled
+        : sampleSixUniqueLectureMcqs({
+            itemId: iid,
+            studentId: studentId || DEFAULT_STUDENT_ID,
+            pool: item.cached_mcqs || [],
+          });
     setActiveItemId(iid);
     setQuizItem(item);
-    setSampledQuizMcqs(sampled);
+    setSampledQuizMcqs(finalSampled);
     setViewMode('quiz');
   };
 
@@ -259,9 +272,11 @@ export default function PlaylistTheater({
     () =>
       parseVttToCues(
         activeItem?.subtitlesVtt || '',
-        activeItem?.transcriptSegments || []
+        activeItem?.transcriptSegments || [],
+        activeItem?.transcriptText || '',
+        durationSecs
       ),
-    [activeItem?.subtitlesVtt, activeItem?.transcriptSegments]
+    [activeItem?.subtitlesVtt, activeItem?.transcriptSegments, activeItem?.transcriptText]
   );
 
   const [vttBlobUrl, setVttBlobUrl] = useState('');
@@ -683,10 +698,17 @@ export default function PlaylistTheater({
                             <button
                               type="button"
                               onClick={() => handleSeekToCue(cue)}
-                              className="text-left flex-1 flex items-start gap-2 cursor-pointer"
+                              className="text-left flex-1 flex items-start gap-2.5 cursor-pointer"
                             >
-                              <span className="font-mono text-[11px] font-bold text-indigo-400 shrink-0 mt-0.5">
-                                {cue.displayTime}
+                              <span
+                                data-testid={`transcript-timestamp-${cue.id}`}
+                                className={`font-mono text-[11px] font-bold px-2 py-0.5 rounded-md shrink-0 mt-0.5 border ${
+                                  isActive
+                                    ? 'bg-indigo-600 text-white border-indigo-400'
+                                    : 'bg-indigo-500/20 text-indigo-300 border-indigo-500/30'
+                                }`}
+                              >
+                                [{cue.displayTime}]
                               </span>
                               <span className="leading-relaxed">{renderHighlighted()}</span>
                             </button>
@@ -738,6 +760,7 @@ export default function PlaylistTheater({
                   {videoNotes.map((n) => (
                     <div
                       key={n.id}
+                      data-crush-source
                       className="p-3 rounded-2xl border bg-slate-950/70 border-slate-800 hover:border-slate-700 transition-colors flex items-start justify-between gap-2"
                     >
                       <div className="min-w-0 space-y-0.5">
@@ -750,17 +773,17 @@ export default function PlaylistTheater({
                           })}
                         </p>
                       </div>
-                      <button
-                        type="button"
+                      <CrushDeleteButton
+                        previewTitle={n.title}
                         aria-label={`Delete note ${n.title}`}
-                        onClick={(e) => {
+                        onDelete={(e) => {
                           e.stopPropagation();
                           handleDeleteNote(n.id);
                         }}
                         className="p-1.5 rounded-lg text-slate-400 hover:text-rose-400 hover:bg-slate-800 cursor-pointer shrink-0"
                       >
                         <Trash2 className="w-3.5 h-3.5" />
-                      </button>
+                      </CrushDeleteButton>
                     </div>
                   ))}
                 </div>

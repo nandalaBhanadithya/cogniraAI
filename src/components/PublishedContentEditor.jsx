@@ -16,6 +16,7 @@ import {
   updatePublishedQuizAndMaterial,
 } from '../services/dbClient';
 import { updatePlaylistDetails } from '../services/playlistClient';
+import CrushDeleteButton from './CrushDeleteButton';
 
 const MCQS_PER_PAGE = 5;
 
@@ -366,20 +367,21 @@ export default function PublishedContentEditor({
                   {pageMcqs.map((q, idx) => (
                     <div
                       key={q.id}
+                      data-crush-source
                       className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-3"
                     >
                       <div className="flex items-start justify-between gap-2">
                         <span className="text-[11px] font-bold text-indigo-500">
                           MCQ #{(safePage - 1) * MCQS_PER_PAGE + idx + 1}
                         </span>
-                        <button
-                          type="button"
-                          onClick={() => handleDeleteMcq(q.id)}
+                        <CrushDeleteButton
+                          previewTitle={q.question}
+                          onDelete={() => handleDeleteMcq(q.id)}
                           aria-label={`Delete MCQ ${idx + 1}`}
                           className="p-1 rounded-lg text-slate-400 hover:text-rose-500 hover:bg-rose-500/10 cursor-pointer"
                         >
                           <Trash2 className="w-3.5 h-3.5" />
-                        </button>
+                        </CrushDeleteButton>
                       </div>
 
                       <input

@@ -50,13 +50,25 @@ describe('Unified Quiz Telemetry Pipeline & Sanitized MCQ Generation', () => {
       expect(screen.getByTestId('theater-fullview-quiz')).toBeInTheDocument();
     });
 
-    // Answer 5 correctly (option B / index 1) and miss 1 (option A / index 0) -> 83% (>60% Mastered)
+    const updatedLec = playlistClient
+      .listTeacherPlaylists()
+      .items.find((it) => (it.id || it._id) === lecId);
+    const correctTexts = new Set(
+      (updatedLec?.cached_mcqs || []).map(
+        (m) => m.options?.[m.correctIndex ?? m.correct_index ?? 1]
+      )
+    );
+
+    // Answer 5 correctly and miss 1 -> 83% (>60% Mastered)
     const optionButtons = screen.getAllByRole('button', { name: /^[A-D]\./ });
-    // Each question has 4 options: pick B (index 1) for Q1-Q5, A (index 0) for Q6
-    for (let q = 0; q < 5; q++) {
-      fireEvent.click(optionButtons[q * 4 + 1]);
+    for (let q = 0; q < 6; q++) {
+      const group = optionButtons.slice(q * 4, q * 4 + 4);
+      const isMatch = (btn) =>
+        Array.from(correctTexts).some((txt) => btn.textContent.includes(txt));
+      const targetBtn =
+        q < 5 ? group.find(isMatch) || group[0] : group.find((b) => !isMatch(b)) || group[0];
+      fireEvent.click(targetBtn);
     }
-    fireEvent.click(optionButtons[5 * 4 + 0]);
 
     fireEvent.click(screen.getByRole('button', { name: /Submit Topic Quiz/i }));
 

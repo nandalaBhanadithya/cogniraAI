@@ -728,6 +728,7 @@ export async function saveCourseMaterial({
   htmlContent = null,
   fileName = null,
   mimeType = 'application/pdf',
+  fileSize = 0,
   uploadedBy = 'teacher',
   chunks = [],
   userRole = 'teacher',
@@ -752,6 +753,7 @@ export async function saveCourseMaterial({
     subject: subject || 'Course Curriculum',
     sourceType,
     pageCount,
+    fileSize: Number(fileSize || 0),
     chunkCount: chunks.length || 1,
     mimeType,
     courseId: resolvedCourseId,
@@ -765,7 +767,11 @@ export async function saveCourseMaterial({
   };
 
   const db = readFallbackDb();
-  db.materials = [record, ...(db.materials || [])];
+  db.materials = [record, ...((db.materials || []).filter((m) => (m._id || m.id) !== id))];
+  db.libraryPdfs = [record, ...((db.libraryPdfs || []).filter((p) => (p._id || p.id) !== id))];
+  if (resolvedCourseId) {
+    db.coursePdfs = [record, ...((db.coursePdfs || []).filter((p) => (p._id || p.id) !== id))];
+  }
   if (Array.isArray(chunks) && chunks.length > 0) {
     const existingChunks = (db.documentChunks || []).filter((c) => c.document_id !== id);
     const newChunks = chunks.map((ch, idx) => ({
@@ -784,23 +790,22 @@ export async function saveCourseMaterial({
 
   let pdfVaultDoc = null;
   if (pdfBuffer || pdfBase64 || htmlContent) {
-    pdfVaultDoc = {
-      _id: generateId('vault'),
-      materialId: id,
+    pdfVaultDoc = await savePdfBinaryToVault(id, pdfBuffer, {
+      title,
       fileName: record.filename,
       mimeType,
       totalPages: pageCount,
-      ...(pdfBuffer ? { pdfBuffer } : {}),
-      ...(pdfBase64 ? { pdfBase64 } : {}),
-      ...(htmlContent ? { htmlContent } : {}),
+      courseId: resolvedCourseId,
+      moduleId,
+      lectureId,
+      pdfBase64,
+      htmlContent,
       annotationsJson: [],
-      createdAt: new Date().toISOString(),
-    };
-    await idbPutPdfVault(id, pdfVaultDoc);
+    });
     // Only mirror small entries (< 1.5MB) to localStorage to avoid QuotaExceededError
     if (!pdfBase64 || pdfBase64.length < 1_500_000) {
       const vault = readPdfVaultFallback();
-      vault[id] = { ...pdfVaultDoc, pdfBuffer: undefined };
+      vault[id] = { ...pdfVaultDoc, pdfBuffer: undefined, arrayBuffer: undefined };
       writePdfVaultFallback(vault);
     }
   }
@@ -840,6 +845,24 @@ export async function saveCourseMaterial({
   return { data: record, source: remote ? 'mongodb' : 'localStorage' };
 }
 
+export function getCachedLibraryPdfs() {
+  const db = readFallbackDb();
+  const list = Array.isArray(db.libraryPdfs) && db.libraryPdfs.length > 0
+    ? db.libraryPdfs
+    : db.materials || [];
+  return list;
+}
+
+export function getCachedCoursePdfs(courseId) {
+  const db = readFallbackDb();
+  const base = Array.isArray(db.coursePdfs) && db.coursePdfs.length > 0
+    ? db.coursePdfs
+    : db.materials || [];
+  return courseId
+    ? base.filter((m) => (m.courseId || m.playlistId) === courseId)
+    : base;
+}
+
 export async function deleteDocumentCascade({ documentId, userRole = 'teacher' }) {
   if (userRole !== 'teacher') {
     return { error: 'Forbidden: Teacher role required.', status: 403 };
@@ -854,6 +877,8 @@ export async function deleteDocumentCascade({ documentId, userRole = 'teacher' }
 
   // Remove locally immediately
   db.materials = (db.materials || []).filter((m) => (m._id || m.id) !== documentId);
+  db.libraryPdfs = (db.libraryPdfs || []).filter((m) => (m._id || m.id) !== documentId);
+  db.coursePdfs = (db.coursePdfs || []).filter((m) => (m._id || m.id) !== documentId);
   db.documentChunks = (db.documentChunks || []).filter((c) => c.document_id !== documentId);
   db.quizzes = (db.quizzes || []).filter((q) => (q.materialId || q.material_id) !== documentId);
   db.questionBank = (db.questionBank || []).filter((q) => q.materialId !== documentId);
@@ -928,6 +953,45 @@ export async function deleteDocumentCascade({ documentId, userRole = 'teacher' }
     document_id: documentId,
     chunks_removed: remoteResult?.chunks_removed ?? matchingChunks.length,
   };
+}
+
+/**
+ * Canonical IndexedDB PDF binary writer keyed strictly by pdfId.
+ */
+export async function savePdfBinaryToVault(pdfId, arrayBuffer, meta = {}) {
+  if (!pdfId) return null;
+  const record = {
+    _id: meta._id || generateId('vault'),
+    pdfId,
+    materialId: pdfId,
+    title: meta.title || meta.fileName || 'Course PDF',
+    fileName: meta.fileName || `${meta.title || 'Course'}.pdf`,
+    mimeType: meta.mimeType || 'application/pdf',
+    totalPages: Math.max(1, Number(meta.totalPages || 1)),
+    courseId: meta.courseId || null,
+    moduleId: meta.moduleId || null,
+    lectureId: meta.lectureId || null,
+    ...(arrayBuffer ? { arrayBuffer, pdfBuffer: arrayBuffer } : {}),
+    ...(meta.pdfBase64 ? { pdfBase64: meta.pdfBase64 } : {}),
+    ...(meta.htmlContent ? { htmlContent: meta.htmlContent } : {}),
+    annotationsJson: Array.isArray(meta.annotationsJson) ? meta.annotationsJson : [],
+    createdAt: meta.createdAt || new Date().toISOString(),
+  };
+  await idbPutPdfVault(pdfId, record);
+  return record;
+}
+
+/**
+ * Canonical IndexedDB PDF binary reader keyed strictly by pdfId.
+ */
+export async function getPdfBinaryFromVault(pdfId) {
+  if (!pdfId) return null;
+  const idbDoc = await idbGetPdfVault(pdfId);
+  if (idbDoc && (idbDoc.arrayBuffer || idbDoc.pdfBuffer || idbDoc.pdfBase64 || idbDoc.htmlContent)) {
+    return idbDoc;
+  }
+  const vault = readPdfVaultFallback();
+  return vault[pdfId] || idbDoc || null;
 }
 
 export async function getPdfByMaterial(materialId) {

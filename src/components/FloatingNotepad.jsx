@@ -30,6 +30,7 @@ import {
 } from '../services/aiClient';
 import { DEFAULT_STUDENT_ID } from '../services/dbClient';
 import { getLectureNote, saveLectureNote } from '../services/theaterSync';
+import CrushDeleteButton from './CrushDeleteButton';
 
 const BUBBLE_SIZE = 44;
 const SAFE_MARGIN = 20;
@@ -972,14 +973,14 @@ export default function FloatingNotepad({
                 <option value={6}>6px</option>
               </select>
               {strokes.length > 0 && (
-                <button
-                  type="button"
-                  onClick={() => setStrokes([])}
+                <CrushDeleteButton
+                  previewTitle="Ink Strokes"
+                  onDelete={() => setStrokes([])}
                   title="Clear ink strokes"
                   className="p-1 text-rose-500 hover:bg-rose-500/15 rounded cursor-pointer"
                 >
                   <Trash2 className="w-3 h-3" />
-                </button>
+                </CrushDeleteButton>
               )}
             </div>
           )}

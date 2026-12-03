@@ -32,6 +32,7 @@ import {
   validateDocumentTopicOnce,
 } from '../services/aiClient';
 import { extractTextFromPdf, extractDocxToHtml } from '../services/pdfExtractor';
+import { generateKnowledgeFromChunks } from '../services/mcqGenerator';
 import {
   saveCourseMaterial,
   saveQuiz,
@@ -68,6 +69,8 @@ import CourseManagementDrawer from './CourseManagementDrawer';
 import PublishedContentEditor from './PublishedContentEditor';
 import LectureEditorModal from './LectureEditorModal';
 import LecturePreviewModal from './LecturePreviewModal';
+import CrushDeleteButton from './CrushDeleteButton';
+import { usePaperCrushDelete } from './PaperCrushProvider';
 
 export default function TeacherStudio({
   userRole = 'teacher',
@@ -75,6 +78,7 @@ export default function TeacherStudio({
   onAiStateUpdate,
 }) {
   const isTeacher = userRole === 'teacher';
+  const { commitPreparedCrush } = usePaperCrushDelete();
   const [activeTab, setActiveTab] = useState('courses'); // 'courses' | 'quizzes'
   const [uploadModalOpen, setUploadModalOpen] = useState(false);
   const [createCourseModalOpen, setCreateCourseModalOpen] = useState(false);
@@ -271,6 +275,9 @@ export default function TeacherStudio({
     setIsDeleting(false);
 
     if (res?.status === 'deleted') {
+      if (deleteTarget.preparedCrush) {
+        commitPreparedCrush(deleteTarget.preparedCrush);
+      }
       setPersistedQuizzes((prev) =>
         prev.filter((q) => (q.materialId || q.material_id) !== deleteTarget.documentId)
       );
@@ -408,91 +415,6 @@ export default function TeacherStudio({
     setUploadStage('processing');
 
     const titleClean = fileName.replace(/\.[^/.]+$/, '');
-    const allTopicIndex = [];
-    const rawGeneratedQuestions = [];
-    const existingConceptTitles = [];
-
-    // Process chunks in batches of 2 so Gemini covers every page range without overlapping concepts
-    const batchSize = 2;
-    const totalBatches = Math.max(1, Math.ceil(chunks.length / batchSize));
-    setBankProgress({ batch: 1, totalBatches, count: 0 });
-
-    for (let b = 0; b < chunks.length; b += batchSize) {
-      const batchChunks = chunks.slice(b, b + batchSize);
-      const batchNum = Math.floor(b / batchSize) + 1;
-      onChunkProgress?.(Math.min(chunks.length, b + batchChunks.length), chunks.length);
-
-      const batchResults = await Promise.all(
-        batchChunks.map((ch) =>
-          executeAiAction('generate_chunk_mcqs', {
-            topic: titleClean,
-            pageRef: ch.pageRef,
-            chunkIndex: ch.chunkIndex,
-            extracted_text: ch.text,
-            existingConceptTitles: [...existingConceptTitles],
-          })
-        )
-      );
-
-      for (let rIdx = 0; rIdx < batchResults.length; rIdx++) {
-        const aiData = batchResults[rIdx];
-        const ch = batchChunks[rIdx];
-
-        if (aiData?.quota && onAiStateUpdate) {
-          onAiStateUpdate({
-            tier: aiData.tier,
-            tierLabel: aiData.tierLabel,
-            quota: aiData.quota,
-          });
-        }
-        if (aiData?.blocked) {
-          setUploadStage('idle');
-          setBankProgress(null);
-          setGuardrailAlert(aiData.reason);
-          return;
-        }
-
-        if (Array.isArray(aiData?.topicIndex)) {
-          allTopicIndex.push(...aiData.topicIndex);
-        }
-        if (Array.isArray(aiData?.questions)) {
-          for (const q of aiData.questions) {
-            const cTag = q.metadata?.concept_tag || q.conceptTag;
-            if (cTag && !existingConceptTitles.includes(cTag)) {
-              existingConceptTitles.push(cTag);
-            }
-            rawGeneratedQuestions.push({
-              ...q,
-              pageRef: q.pageRef || ch.pageRef,
-            });
-          }
-        }
-      }
-
-      const dedupedSoFar = deduplicateQuestionBank(rawGeneratedQuestions);
-      setBankProgress({
-        batch: batchNum,
-        totalBatches,
-        count: dedupedSoFar.length,
-      });
-    }
-
-    const topicIndex =
-      allTopicIndex.length > 0
-        ? allTopicIndex
-        : [
-            {
-              sectionTitle: `${titleClean} — Core Concepts`,
-              pageRef: 'Pages 1–3',
-              importance: 'High',
-              keyConcepts: ['Core Principles', 'Applied Reasoning'],
-              highlightSnippet:
-                'Key architectural principles and boundary conditions extracted from your PDF.',
-            },
-          ];
-
-    const dedupedBank = deduplicateQuestionBank(rawGeneratedQuestions);
-
     const documentId =
       typeof crypto !== 'undefined' && crypto.randomUUID
         ? crypto.randomUUID()
@@ -504,75 +426,110 @@ export default function TeacherStudio({
       playlistStore?.playlists?.[0]?._id ||
       null;
 
-    let generatedFlashcardCount = 0;
-    if (dedupedBank.length > 0) {
-      const matRes = await saveCourseMaterial({
-        documentId,
-        title: titleClean,
-        subject:
-          (playlistStore?.playlists || []).find((p) => (p.id || p._id) === targetCourseId)?.title ||
-          'Course Curriculum',
-        sourceType: isPdf ? 'pdf' : isDocx ? 'docx' : 'video',
-        pageCount: pageCount || Math.max(1, chunks.length * 2),
-        extractedText: (extractedText || fileName).slice(0, MAX_PDF_BANK_CHARS),
+    // Stage 1: Save Exact Intact PDF FIRST so students have immediate access
+    const matRes = await saveCourseMaterial({
+      documentId,
+      title: titleClean,
+      subject:
+        (playlistStore?.playlists || []).find((p) => (p.id || p._id) === targetCourseId)?.title ||
+        'Course Curriculum',
+      sourceType: isPdf ? 'pdf' : isDocx ? 'docx' : 'video',
+      pageCount: pageCount || Math.max(1, chunks.length * 2),
+      extractedText: (extractedText || fileName).slice(0, MAX_PDF_BANK_CHARS),
+      topicIndex: [],
+      pdfBase64,
+      pdfBuffer,
+      htmlContent,
+      fileName,
+      mimeType: isFileObj
+        ? fileOrName.type ||
+          (isDocx
+            ? 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+            : 'application/pdf')
+        : 'application/pdf',
+      fileSize: isFileObj ? fileOrName.size || 0 : 0,
+      uploadedBy: 'Dr. Aris Thorne',
+      chunks,
+      userRole,
+      courseId: targetCourseId,
+      playlistId: targetCourseId,
+      moduleId: uploadModuleId || null,
+      lectureId: uploadLectureId || null,
+    });
+    if (matRes?.data) {
+      setMaterials(getCachedMaterials());
+      if (uploadLectureId) {
+        await attachExistingPdfToLecture({
+          itemId: uploadLectureId,
+          material: matRes.data,
+          userRole,
+        });
+      }
+    }
+
+    // Stage 3: Generate High-Yield Flashcards & MCQs Across Every Chunk (batches of 3 via Promise.allSettled)
+    setBankProgress({ batch: 1, totalBatches: Math.max(1, Math.ceil(chunks.length / 3)), count: 0 });
+    const knowledge = await generateKnowledgeFromChunks({
+      chunks,
+      title: titleClean,
+      courseId: targetCourseId,
+      moduleId: uploadModuleId || null,
+      lectureId: uploadLectureId || null,
+      pdfId: documentId,
+      onProgress: ({ completedChunks, totalChunks, mcqCount }) => {
+        onChunkProgress?.(completedChunks, totalChunks);
+        setBankProgress({
+          batch: Math.max(1, Math.ceil(completedChunks / 3)),
+          totalBatches: Math.max(1, Math.ceil(totalChunks / 3)),
+          count: mcqCount,
+        });
+      },
+    });
+
+    const topicIndex =
+      knowledge.topicIndex.length > 0
+        ? knowledge.topicIndex
+        : chunks.map((ch, idx) => ({
+            sectionTitle: ch.topicHeading || `${titleClean} — Section ${idx + 1}`,
+            pageRef: ch.pageRef || `Page ${ch.startPage || idx + 1}`,
+            importance: idx === 0 ? 'High' : 'Core',
+            keyConcepts: [ch.topicHeading || titleClean],
+            highlightSnippet: String(ch.text || '').slice(0, 180),
+          }));
+
+    const dedupedBank = knowledge.mcqs;
+    const generatedFlashcards = knowledge.flashcards;
+    let generatedFlashcardCount = generatedFlashcards.length;
+
+    if (matRes?.data) {
+      const materialId = matRes.data.id;
+      await saveCourseMaterial({
+        ...matRes.data,
+        documentId: materialId,
         topicIndex,
-        pdfBase64,
         pdfBuffer,
+        pdfBase64,
         htmlContent,
-        fileName,
-        mimeType: isFileObj
-          ? fileOrName.type ||
-            (isDocx
-              ? 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
-              : 'application/pdf')
-          : 'application/pdf',
-        uploadedBy: 'Dr. Aris Thorne',
         chunks,
         userRole,
-        courseId: targetCourseId,
-        playlistId: targetCourseId,
-        moduleId: uploadModuleId || null,
-        lectureId: uploadLectureId || null,
       });
-
-      if (matRes?.data) {
-        const materialId = matRes.data.id;
-        await saveQuestionBank(materialId, dedupedBank);
-
-        if (uploadLectureId) {
-          await attachExistingPdfToLecture({
-            itemId: uploadLectureId,
-            material: matRes.data,
-            userRole,
-          });
-        }
-
-        // Stage 3: Group important points into non-empty Topic-Wise Flashcards
-        const topicCards = buildTopicWiseFlashcardsFromQuestions({
-          questions: dedupedBank,
-          materialId,
-          courseId: targetCourseId,
-          fallbackTitle: titleClean,
-        });
-        if (topicCards.length > 0) {
-          generatedFlashcardCount = topicCards.length;
-          await saveFlashcards(topicCards);
-        }
-
-        const quizRes = await saveQuiz({
-          materialId,
-          title: titleClean,
-          difficultyTarget: '5-8/10',
-          questions: dedupedBank.slice(0, 6),
-        });
-        if (quizRes?.data) {
-          setPersistedQuizzes((prev) => [
-            { ...quizRes.data, courses_materials: matRes.data },
-            ...prev,
-          ]);
-        }
-        refreshWorkspaceData();
+      await saveQuestionBank(materialId, dedupedBank);
+      if (generatedFlashcards.length > 0) {
+        await saveFlashcards(generatedFlashcards);
       }
+      const quizRes = await saveQuiz({
+        materialId,
+        title: titleClean,
+        difficultyTarget: '5-8/10',
+        questions: dedupedBank,
+      });
+      if (quizRes?.data) {
+        setPersistedQuizzes((prev) => [
+          { ...quizRes.data, courses_materials: { ...matRes.data, topicIndex } },
+          ...prev,
+        ]);
+      }
+      refreshWorkspaceData();
     }
 
     const result = {
@@ -603,7 +560,7 @@ export default function TeacherStudio({
     setTimeout(() => setToastMessage(null), 5000);
     return {
       ok: true,
-      detail: `${chunks.length} Chunks • ${dedupedBank.length} MCQs & ${generatedFlashcardCount} Flashcards`,
+      detail: `${chunks.length} Chapters • ${dedupedBank.length} MCQs & ${generatedFlashcardCount} Flashcards`,
     };
   };
 
@@ -1218,10 +1175,15 @@ export default function TeacherStudio({
                       </button>
 
                       {isTeacher && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setDeleteTarget({ documentId: matId, title: matTitle });
+                        <CrushDeleteButton
+                          prepareOnly
+                          previewTitle={matTitle}
+                          onPrepare={(prepared) => {
+                            setDeleteTarget({
+                              documentId: matId,
+                              title: matTitle,
+                              preparedCrush: prepared,
+                            });
                             setDeleteConfirmChecked(false);
                             setDeleteConfirmText('');
                           }}
@@ -1229,7 +1191,7 @@ export default function TeacherStudio({
                           className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/50 transition-colors cursor-pointer ml-auto"
                         >
                           <Trash2 className="w-4 h-4" />
-                        </button>
+                        </CrushDeleteButton>
                       )}
                     </div>
 
@@ -1288,6 +1250,7 @@ export default function TeacherStudio({
                 return (
                   <div
                     key={mid}
+                    data-crush-source
                     data-testid={`uploaded-pdf-card-${mid}`}
                     className="p-5 rounded-2xl bg-slate-50 dark:bg-slate-800/40 border border-slate-200 dark:border-slate-800 space-y-3"
                   >
@@ -1427,10 +1390,15 @@ export default function TeacherStudio({
                       </button>
 
                       {isTeacher && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setDeleteTarget({ documentId: mid, title: mat.title });
+                        <CrushDeleteButton
+                          prepareOnly
+                          previewTitle={mat.title}
+                          onPrepare={(prepared) => {
+                            setDeleteTarget({
+                              documentId: mid,
+                              title: mat.title,
+                              preparedCrush: prepared,
+                            });
                             setDeleteConfirmChecked(false);
                             setDeleteConfirmText('');
                           }}
@@ -1438,7 +1406,7 @@ export default function TeacherStudio({
                           className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/50 transition-colors cursor-pointer ml-auto"
                         >
                           <Trash2 className="w-4 h-4" />
-                        </button>
+                        </CrushDeleteButton>
                       )}
                     </div>
                   </div>
@@ -1699,67 +1667,77 @@ export default function TeacherStudio({
                 </button>
               </div>
 
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                <div className="p-4 rounded-2xl bg-white dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700 space-y-2">
-                  <span className="text-xs font-bold text-slate-800 dark:text-slate-200 flex items-center space-x-1.5">
-                    <Layers className="w-3.5 h-3.5 text-indigo-500" />
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4 items-stretch">
+                <div className="p-4 rounded-2xl bg-white dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700 flex flex-col max-h-[360px] overflow-hidden">
+                  <span className="text-xs font-bold text-slate-800 dark:text-slate-200 flex items-center space-x-1.5 mb-2 shrink-0">
+                    <Layers className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
                     <span>
                       {generatedAiResult.topicIndex?.length > 0
                         ? 'Document Concept Index'
                         : 'Video Chapters'}
                     </span>
                   </span>
-                  {generatedAiResult.topicIndex?.length > 0
-                    ? generatedAiResult.topicIndex.map((sec, idx) => (
-                        <div
-                          key={idx}
-                          className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-900/60 space-y-1 text-xs"
-                        >
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="font-semibold text-slate-800 dark:text-slate-200">
-                              {sec.sectionTitle}
+                  <div className="space-y-2 flex-1 overflow-y-auto min-h-0">
+                    {generatedAiResult.topicIndex?.length > 0
+                      ? generatedAiResult.topicIndex.slice(0, 5).map((sec, idx) => (
+                          <div
+                            key={idx}
+                            data-testid="concept-index-item"
+                            className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-900/60 space-y-1 text-xs overflow-hidden"
+                          >
+                            <div className="flex items-center justify-between gap-2 min-w-0">
+                              <span className="font-semibold text-slate-800 dark:text-slate-200 truncate">
+                                {sec.sectionTitle}
+                              </span>
+                              <span className="font-mono text-[11px] text-indigo-600 dark:text-indigo-400 shrink-0 truncate max-w-[96px]">
+                                {sec.pageRef}
+                              </span>
+                            </div>
+                            <p className="text-[11px] text-slate-500 dark:text-slate-400 line-clamp-2">
+                              {sec.highlightSnippet}
+                            </p>
+                          </div>
+                        ))
+                      : generatedAiResult.chapters?.map((ch, idx) => (
+                          <div
+                            key={idx}
+                            className="flex items-center justify-between gap-2 text-xs p-2 rounded-xl bg-slate-50 dark:bg-slate-900/60 overflow-hidden"
+                          >
+                            <span className="font-medium text-slate-800 dark:text-slate-200 truncate">
+                              {ch.title}
                             </span>
-                            <span className="font-mono text-[11px] text-indigo-600 dark:text-indigo-400 shrink-0">
-                              {sec.pageRef}
+                            <span className="font-mono text-indigo-600 dark:text-indigo-400 shrink-0">
+                              {ch.time}
                             </span>
                           </div>
-                          <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                            {sec.highlightSnippet}
-                          </p>
-                        </div>
-                      ))
-                    : generatedAiResult.chapters.map((ch, idx) => (
-                        <div
-                          key={idx}
-                          className="flex items-center justify-between text-xs p-2 rounded-xl bg-slate-50 dark:bg-slate-900/60"
-                        >
-                          <span className="font-medium text-slate-800 dark:text-slate-200">
-                            {ch.title}
-                          </span>
-                          <span className="font-mono text-indigo-600 dark:text-indigo-400">
-                            {ch.time}
-                          </span>
-                        </div>
-                      ))}
+                        ))}
+                  </div>
+                  {generatedAiResult.topicIndex?.length > 5 && (
+                    <div className="pt-2 mt-2 border-t border-slate-200 dark:border-slate-700/70 shrink-0">
+                      <span className="inline-flex items-center px-2.5 py-1 rounded-lg bg-indigo-50 dark:bg-indigo-500/10 text-[11px] font-semibold text-indigo-600 dark:text-indigo-300">
+                        Showing 5 of {generatedAiResult.topicIndex.length} indexed chapters
+                      </span>
+                    </div>
+                  )}
                 </div>
 
-                <div className="p-4 rounded-2xl bg-white dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700 space-y-2">
-                  <span className="text-xs font-bold text-slate-800 dark:text-slate-200 flex items-center space-x-1.5">
-                    <Sparkles className="w-3.5 h-3.5 text-indigo-500" />
+                <div className="p-4 rounded-2xl bg-white dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700 flex flex-col max-h-[360px] overflow-hidden">
+                  <span className="text-xs font-bold text-slate-800 dark:text-slate-200 flex items-center space-x-1.5 mb-2 shrink-0">
+                    <Sparkles className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
                     <span>Generated Quiz Preview</span>
                   </span>
-                  <div className="space-y-2 max-h-48 overflow-y-auto">
+                  <div className="space-y-2 flex-1 overflow-y-auto min-h-0">
                     {generatedAiResult.questions?.length > 0
                       ? generatedAiResult.questions.map((q, idx) => (
                           <div key={q.id || idx} className="text-xs p-2.5 rounded-xl bg-slate-50 dark:bg-slate-900/60">
-                            <p className="font-semibold text-slate-900 dark:text-slate-100">
+                            <p className="font-semibold text-slate-900 dark:text-slate-100 line-clamp-2">
                               Q{idx + 1}. {q.question}
                             </p>
                           </div>
                         ))
                       : generatedAiResult.quizzes?.map((qz, idx) => (
                           <div key={idx} className="text-xs p-2.5 rounded-xl bg-slate-50 dark:bg-slate-900/60">
-                            <p className="font-semibold text-slate-900 dark:text-slate-100">
+                            <p className="font-semibold text-slate-900 dark:text-slate-100 line-clamp-2">
                               Q{idx + 1}. {qz.question}
                             </p>
                           </div>

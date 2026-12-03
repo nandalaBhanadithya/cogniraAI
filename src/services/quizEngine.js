@@ -11,7 +11,12 @@ export const DEFAULT_CHUNK_OVERLAP = 400;
  */
 export function recursiveChunkPages(
   pages = [],
-  { chunkSize = DEFAULT_CHUNK_SIZE, chunkOverlap = DEFAULT_CHUNK_OVERLAP } = {}
+  {
+    chunkSize = 1900,
+    chunkOverlap = 150,
+    maxPagesPerChunk = 3,
+    maxChunks = 120,
+  } = {}
 ) {
   const cleanPages = [];
   for (let i = 0; i < pages.length; i++) {
@@ -22,15 +27,26 @@ export function recursiveChunkPages(
   }
   if (cleanPages.length === 0) return [];
 
+  // Dynamically scale page window for huge books (e.g. 490 pages -> ~6-7 pages/chunk) so full book is covered safely
+  const effectiveMaxPages =
+    cleanPages.length > maxChunks * maxPagesPerChunk
+      ? Math.ceil(cleanPages.length / maxChunks)
+      : maxPagesPerChunk;
+
   const chunks = [];
   let buffer = '';
   let startPage = cleanPages[0].pageNumber;
   let endPage = cleanPages[0].pageNumber;
+  let pagesInCurrentChunk = 0;
 
   const flushBuffer = (nextStartPage) => {
     const trimmed = buffer.trim();
     if (!trimmed) return;
     const pageRef = startPage === endPage ? `Page ${startPage}` : `Pages ${startPage}–${endPage}`;
+    const headingMatch = trimmed
+      .replace(/\[Page\s+\d+\]\s*/gi, '')
+      .match(/^(?:Chapter\s+\d+[:\s-]*[^\n.]{3,60}|Section\s+\d+(?:\.\d+)*[:\s-]*[^\n.]{3,60}|\d+\.\d+\s+[A-Z][^\n.]{3,60})/i);
+    const topicHeading = headingMatch ? headingMatch[0].trim() : `Section (${pageRef})`;
     chunks.push({
       chunkIndex: chunks.length,
       chunk_index: chunks.length,
@@ -39,6 +55,7 @@ export function recursiveChunkPages(
       pageRef,
       startPage,
       endPage,
+      topicHeading,
       text: trimmed,
     });
     const overlapTail =
@@ -47,6 +64,7 @@ export function recursiveChunkPages(
         : '';
     buffer = overlapTail;
     startPage = nextStartPage;
+    pagesInCurrentChunk = 0;
   };
 
   const splitLargeUnit = (unit, limit) => {
@@ -92,6 +110,17 @@ export function recursiveChunkPages(
   };
 
   for (const page of cleanPages) {
+    const startsNewChapter = /^(?:Chapter\s+\d+|Section\s+\d+|\d+\.\d+\s+[A-Z])/i.test(
+      page.text.trim()
+    );
+    if (
+      buffer.trim().length > 0 &&
+      (pagesInCurrentChunk >= effectiveMaxPages ||
+        (startsNewChapter && pagesInCurrentChunk >= 2))
+    ) {
+      flushBuffer(page.pageNumber);
+    }
+
     const taggedPage = `[Page ${page.pageNumber}] ${page.text}`;
     const subUnits = splitLargeUnit(taggedPage, chunkSize - Math.min(chunkOverlap, 600));
 
@@ -102,6 +131,7 @@ export function recursiveChunkPages(
       buffer = buffer ? `${buffer}\n\n${unit}` : unit;
       endPage = page.pageNumber;
     }
+    pagesInCurrentChunk += 1;
   }
 
   if (buffer.trim().length > 0) {

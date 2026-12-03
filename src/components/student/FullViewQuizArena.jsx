@@ -3,6 +3,7 @@ import React, { useState, useRef } from 'react';
 import { CheckCircle2, Loader2 } from 'lucide-react';
 import { sanitizeStudyText } from '../../utils/sanitizeStudyText';
 import { recordQuizAttempt } from '../../services/quizTelemetryService';
+import { recordCorrectlyAnsweredQuestions } from '../../services/quizSampler';
 import { DEFAULT_STUDENT_ID } from '../../services/dbClient';
 
 export default function FullViewQuizArena({
@@ -60,6 +61,16 @@ export default function FullViewQuizArena({
     });
     setSubmitting(false);
     setResult(res);
+    if (!isPreviewMode) {
+      const correctIds = cleanQuestions
+        .filter((q) => {
+          const picked = answers[q.id];
+          const corr = Number(q.correctIndex ?? q.correct_index ?? 0);
+          return picked !== undefined && Number(picked) === corr;
+        })
+        .map((q) => q.id);
+      recordCorrectlyAnsweredQuestions({ userId, courseId, questionIds: correctIds });
+    }
     onCompleted?.(res);
   };
 

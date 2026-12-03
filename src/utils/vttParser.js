@@ -1,7 +1,8 @@
 // src/utils/vttParser.js
 
 /**
- * Parse WebVTT/SRT timestamp (HH:MM:SS.mmm or MM:SS.mmm) into seconds.
+ * Parse WebVTT/SRT timestamp (HH:MM:SS.mmm, MM:SS.mmm, single-digit H:MM:SS.mmm / M:SS.mmm,
+ * or comma-separated SRT 00:02:15,400) into seconds.
  */
 export function parseVttTimestamp(raw = '00:00:00.000') {
   const cleaned = String(raw || '')
@@ -19,12 +20,16 @@ export function parseVttTimestamp(raw = '00:00:00.000') {
 }
 
 /**
- * Format seconds into MM:SS display timestamp (e.g. "04:18").
+ * Format seconds into MM:SS (or HH:MM:SS if >= 3600s).
  */
 export function formatDisplayTime(totalSeconds = 0) {
   const s = Math.max(0, Math.floor(Number(totalSeconds) || 0));
-  const mins = Math.floor(s / 60);
+  const hours = Math.floor(s / 3600);
+  const mins = Math.floor((s % 3600) / 60);
   const secs = s % 60;
+  if (hours > 0) {
+    return `${String(hours).padStart(2, '0')}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  }
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 }
 
@@ -37,11 +42,44 @@ function stripVttTags(text = '') {
 }
 
 /**
- * Zero-dependency WebVTT cue parser.
- * Returns [{ id, startSeconds, endSeconds, displayTime, text }].
- * Falls back to transcriptSegments if subtitlesVtt is empty.
+ * Fallback for legacy un-timestamped transcriptText: splits into sentence cues
+ * and assigns proportional timestamps across durationSeconds.
  */
-export function parseVttToCues(subtitlesVtt = '', transcriptSegments = []) {
+export function synthesizeTimedCuesFromText(transcriptText = '', durationSeconds = 600) {
+  const clean = stripVttTags(transcriptText);
+  if (!clean) return [];
+  const sentences = clean
+    .split(/(?<=[.!?])\s+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const parts = sentences.length > 0 ? sentences : [clean];
+  const totalDur = Math.max(parts.length * 10, Number(durationSeconds) || 600);
+  const step = totalDur / parts.length;
+
+  return parts.map((text, idx) => {
+    const startSeconds = Math.round(idx * step * 10) / 10;
+    const endSeconds = Math.round((idx + 1) * step * 10) / 10;
+    return {
+      id: `cue-${idx + 1}`,
+      startSeconds,
+      endSeconds,
+      displayTime: formatDisplayTime(startSeconds),
+      text,
+    };
+  });
+}
+
+/**
+ * Hardened WebVTT & SRT cue parser.
+ * Supports HH:MM:SS.mmm, MM:SS.mmm, single-digit hours/minutes, and comma-separated SRT timestamps.
+ * Returns [{ id, startSeconds, endSeconds, displayTime, text }].
+ */
+export function parseVttToCues(
+  subtitlesVtt = '',
+  transcriptSegments = [],
+  fallbackTranscriptText = '',
+  durationSeconds = 600
+) {
   const raw = String(subtitlesVtt || '').replace(/\r\n/g, '\n').trim();
   const cues = [];
 
@@ -97,6 +135,10 @@ export function parseVttToCues(subtitlesVtt = '', transcriptSegments = []) {
         });
       }
     });
+  }
+
+  if (cues.length === 0 && fallbackTranscriptText) {
+    return synthesizeTimedCuesFromText(fallbackTranscriptText, durationSeconds);
   }
 
   return cues;
