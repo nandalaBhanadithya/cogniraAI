@@ -1,4 +1,15 @@
 // src/services/playlistClient.js
+import { recordActivityEvent } from './streakEngine';
+import { stripQuizMetadata } from './quizEngine';
+import { executeAiAction } from './aiClient';
+import {
+  saveQuestionBank,
+  getQuestionBank,
+  deleteDocumentCascade,
+  getCachedMaterials,
+  saveFlashcards,
+  buildTopicWiseFlashcardsFromQuestions,
+} from './dbClient';
 
 const PLAYLIST_STORAGE_KEY = 'cogniraai_playlists_v1';
 const DB_FALLBACK_STORAGE_KEY = 'cogniraai_db_fallback_v2';
@@ -133,6 +144,15 @@ function getInitialPlaylistStore() {
         created_by: 'teacher',
         created_at: new Date().toISOString(),
       },
+      {
+        _id: 'pl-dsa-2026',
+        id: 'pl-dsa-2026',
+        title: 'DSA',
+        description:
+          'Data Structures & Algorithms: Graph traversals (BFS/DFS), dynamic programming, and B-Tree indexing.',
+        created_by: 'teacher',
+        created_at: new Date().toISOString(),
+      },
     ],
     items: [
       {
@@ -173,6 +193,53 @@ function getInitialPlaylistStore() {
         cached_mcqs: [],
         created_at: new Date().toISOString(),
       },
+      {
+        _id: 'pl_item_dsa_1',
+        id: 'pl_item_dsa_1',
+        playlist_id: 'pl-dsa-2026',
+        parent_item_id: null,
+        order_index: 1,
+        code: '2.1',
+        title: 'Graph Traversal: BFS & DFS',
+        video_url: '',
+        video_metadata: {
+          title: 'Graph Traversal: BFS & DFS',
+          description:
+            'Shortest unweighted paths with queues (BFS) vs topological sort and cycle detection (DFS).',
+          tags: ['DSA', 'Graphs', 'BFS', 'DFS'],
+          duration: '16:40',
+        },
+        cached_mcqs: [
+          {
+            id: 'dsa_q1',
+            question: 'Which data structure does Breadth-First Search (BFS) use to guarantee shortest-path discovery in unweighted graphs?',
+            options: ['FIFO Queue', 'LIFO Stack', 'Min-Heap', 'Disjoint Set'],
+            correctIndex: 0,
+            conceptTag: 'BFS Queue Frontier',
+            explanation: 'A FIFO queue explores vertices level by level in order of edge distance.',
+          },
+        ],
+        created_at: new Date().toISOString(),
+      },
+      {
+        _id: 'pl_item_dsa_2',
+        id: 'pl_item_dsa_2',
+        playlist_id: 'pl-dsa-2026',
+        parent_item_id: null,
+        order_index: 2,
+        code: '2.2',
+        title: 'Dynamic Programming & Memoization',
+        video_url: '',
+        video_metadata: {
+          title: 'Dynamic Programming & Memoization',
+          description:
+            'Optimal substructure and overlapping subproblems with top-down memoization vs bottom-up tabulation.',
+          tags: ['DSA', 'Dynamic Programming'],
+          duration: '18:10',
+        },
+        cached_mcqs: [],
+        created_at: new Date().toISOString(),
+      },
     ],
     itemChunks: [
       {
@@ -193,6 +260,30 @@ function getInitialPlaylistStore() {
         id: `${plId}_student-alex-liu-2026`,
         playlist_id: plId,
         student_id: 'student-alex-liu-2026',
+        assigned_by: 'teacher',
+        assigned_at: new Date().toISOString(),
+      },
+      {
+        _id: `${plId}_usr-student-alex`,
+        id: `${plId}_usr-student-alex`,
+        playlist_id: plId,
+        student_id: 'usr-student-alex',
+        assigned_by: 'teacher',
+        assigned_at: new Date().toISOString(),
+      },
+      {
+        _id: `pl-dsa-2026_student-alex-liu-2026`,
+        id: `pl-dsa-2026_student-alex-liu-2026`,
+        playlist_id: 'pl-dsa-2026',
+        student_id: 'student-alex-liu-2026',
+        assigned_by: 'teacher',
+        assigned_at: new Date().toISOString(),
+      },
+      {
+        _id: `pl-dsa-2026_usr-student-alex`,
+        id: `pl-dsa-2026_usr-student-alex`,
+        playlist_id: 'pl-dsa-2026',
+        student_id: 'usr-student-alex',
         assigned_by: 'teacher',
         assigned_at: new Date().toISOString(),
       },
@@ -221,6 +312,115 @@ function writePlaylistStore(store) {
   } catch {
     // ignore quota errors
   }
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('cognira-playlist-updated'));
+  }
+}
+
+/**
+ * Canonical lecture normalizer:
+ * Maps legacy `pdfChunks`, `itemChunks`, `attached_pdf_title`, and `attachedPdfs`
+ * into `{ id, courseId, code, title, videoUrl, summary, attachedPdfs, lectureNotes, mcqBank }`.
+ */
+export function normalizeLectureRecord(rawItem, allItemChunks = [], materials = []) {
+  if (!rawItem) return null;
+  const itemId = rawItem.id || rawItem._id;
+  const matMap = new Map(
+    (Array.isArray(materials) ? materials : []).map((m) => [m._id || m.id, m])
+  );
+
+  // Collect chunks from explicit `attachedPdfs`, `rawItem.pdfChunks`, or `allItemChunks`
+  const explicitPdfs = Array.isArray(rawItem.attachedPdfs) ? rawItem.attachedPdfs : [];
+  const legacyChunks = [
+    ...(Array.isArray(rawItem.pdfChunks) ? rawItem.pdfChunks : []),
+    ...(Array.isArray(allItemChunks)
+      ? allItemChunks.filter((c) => c.playlist_item_id === itemId)
+      : []),
+  ];
+
+  const pdfById = new Map();
+  for (const pdf of explicitPdfs) {
+    if (!pdf) continue;
+    const pid = pdf.id || `pdf-${itemId}`;
+    const mat = matMap.get(pid);
+    pdfById.set(pid, {
+      id: pid,
+      title: mat?.title || pdf.title || pdf.fileName || 'Attached Reference PDF',
+      fileName: pdf.fileName || pdf.title || 'Reference.pdf',
+      totalPages: Number(pdf.totalPages || pdf.chunks?.length || 1),
+      chunks: Array.isArray(pdf.chunks) ? pdf.chunks : [],
+    });
+  }
+
+  for (const ch of legacyChunks) {
+    const pid = ch.document_id || rawItem.attached_pdf_id || `pdf-${itemId}`;
+    const mat = matMap.get(pid);
+    const existing = pdfById.get(pid) || {
+      id: pid,
+      title:
+        mat?.title ||
+        rawItem.attached_pdf_title ||
+        ch.documentTitle ||
+        'Attached Reference PDF',
+      fileName: rawItem.attached_pdf_title || mat?.title || 'Reference.pdf',
+      totalPages: Number(mat?.pageCount || 1),
+      chunks: [],
+    };
+    const cid = ch.chunk_id || ch._id || `${pid}_c_${existing.chunks.length}`;
+    if (!existing.chunks.some((c) => (c.chunk_id || c._id) === cid)) {
+      existing.chunks.push({ ...ch, chunk_id: cid, document_id: pid });
+    }
+    existing.totalPages = Math.max(existing.totalPages, existing.chunks.length);
+    pdfById.set(pid, existing);
+  }
+
+  // Handle single attached_pdf_title with 0 chunks
+  if (pdfById.size === 0 && (rawItem.attached_pdf_title || rawItem.attached_pdf_id)) {
+    const pid = rawItem.attached_pdf_id || `pdf-${itemId}`;
+    const mat = matMap.get(pid);
+    pdfById.set(pid, {
+      id: pid,
+      title: mat?.title || rawItem.attached_pdf_title || 'Attached Reference PDF',
+      fileName: rawItem.attached_pdf_title || mat?.title || 'Reference.pdf',
+      totalPages: Number(mat?.pageCount || 1),
+      chunks: [],
+    });
+  }
+
+  const attachedPdfs = Array.from(pdfById.values());
+
+  return {
+    ...rawItem,
+    id: itemId,
+    courseId: rawItem.playlist_id || rawItem.playlistId || rawItem.courseId || '',
+    code: rawItem.code || '',
+    title: rawItem.title || '',
+    videoUrl: rawItem.video_url || rawItem.videoUrl || '',
+    summary: rawItem.video_metadata?.description || rawItem.summary || '',
+    attachedPdfs,
+    attached_pdf_title: attachedPdfs[0]?.title || rawItem.attached_pdf_title || '',
+    attached_pdf_id: attachedPdfs[0]?.id || rawItem.attached_pdf_id || '',
+    lectureNotes: rawItem.attached_notes || rawItem.lectureNotes || '',
+    transcriptText: rawItem.transcriptText || '',
+    subtitlesVtt: rawItem.subtitlesVtt || '',
+    transcriptSegments: Array.isArray(rawItem.transcriptSegments)
+      ? rawItem.transcriptSegments
+      : [],
+    transcriptionStatus: rawItem.transcriptionStatus || 'idle',
+    mcqBank: Array.isArray(rawItem.cached_mcqs)
+      ? rawItem.cached_mcqs
+      : Array.isArray(rawItem.mcqBank)
+      ? rawItem.mcqBank
+      : [],
+  };
+}
+
+export function getLectureById(lectureId) {
+  if (!lectureId) return null;
+  const store = readPlaylistStore();
+  const materials = getCachedMaterials();
+  const raw = (store.items || []).find((it) => (it.id || it._id) === lectureId);
+  return normalizeLectureRecord(raw, store.itemChunks || [], materials);
 }
 
 /**
@@ -337,10 +537,71 @@ export async function getDocumentChunks({ documentId, userRole = 'teacher' }) {
   return { chunks: [] };
 }
 
+export function normalizeCourseModules(courseId, storeOverride = null) {
+  const store = storeOverride || readPlaylistStore();
+  const playlists = Array.isArray(store.playlists) ? store.playlists : [];
+  const course = playlists.find((p) => (p.id || p._id) === courseId) || null;
+  const rawModules = [
+    ...(Array.isArray(store.modules)
+      ? store.modules.filter((m) => (m.playlistId || m.playlist_id) === courseId)
+      : []),
+    ...(Array.isArray(course?.modules) ? course.modules : []),
+  ];
+
+  const moduleMap = new Map();
+  rawModules.forEach((m, idx) => {
+    const mid = m.id || m._id || `mod_${courseId}_${idx + 1}`;
+    if (!moduleMap.has(mid)) {
+      moduleMap.set(mid, {
+        id: mid,
+        playlistId: courseId,
+        number: String(m.number || idx + 1),
+        title: String(m.title || 'Introduction').trim(),
+        orderIndex: Number(m.orderIndex ?? idx + 1),
+        lectures: [],
+      });
+    }
+  });
+
+  const courseItems = (store.items || []).filter(
+    (it) => (it.playlist_id || it.playlistId) === courseId
+  );
+
+  // Auto-migrate flat lectures (e.g. 1.1, 1.2) into a default "1 Introduction" folder
+  if (moduleMap.size === 0 || courseItems.some((it) => !it.moduleId || !moduleMap.has(it.moduleId))) {
+    const defaultId = `mod_${courseId}_1`;
+    if (!moduleMap.has(defaultId)) {
+      moduleMap.set(defaultId, {
+        id: defaultId,
+        playlistId: courseId,
+        number: '1',
+        title: 'Introduction',
+        orderIndex: 1,
+        lectures: [],
+      });
+    }
+  }
+
+  const defaultModuleId = Array.from(moduleMap.keys())[0];
+  courseItems.forEach((it) => {
+    const targetModId =
+      it.moduleId && moduleMap.has(it.moduleId) ? it.moduleId : defaultModuleId;
+    moduleMap.get(targetModId).lectures.push({
+      ...it,
+      moduleId: targetModId,
+    });
+  });
+
+  return Array.from(moduleMap.values()).sort(
+    (a, b) => (a.orderIndex || 0) - (b.orderIndex || 0)
+  );
+}
+
 export function listTeacherPlaylists() {
   const store = readPlaylistStore();
   return {
     playlists: store.playlists || [],
+    modules: store.modules || [],
     items: store.items || [],
     itemChunks: store.itemChunks || [],
     assignments: store.assignments || [],
@@ -357,10 +618,65 @@ export function listAssignedPlaylistsForStudent(studentId) {
   const playlists = (store.playlists || []).filter((p) =>
     assignedPlaylistIds.has(p.id || p._id)
   );
+  const modules = (store.modules || []).filter((m) =>
+    assignedPlaylistIds.has(m.playlistId || m.playlist_id)
+  );
   const items = (store.items || []).filter((it) => assignedPlaylistIds.has(it.playlist_id));
   const itemIds = new Set(items.map((it) => it.id || it._id));
   const itemChunks = (store.itemChunks || []).filter((c) => itemIds.has(c.playlist_item_id));
-  return { playlists, items, itemChunks };
+  return { playlists, modules, items, itemChunks };
+}
+
+export async function createMainModule({
+  playlistId,
+  title = 'Introduction',
+  number = null,
+  userRole = 'teacher',
+}) {
+  if (userRole !== 'teacher') {
+    return { error: 'Forbidden: Teacher role required.', status: 403 };
+  }
+  if (!playlistId) return { error: 'Missing playlistId', status: 400 };
+  const store = readPlaylistStore();
+  const existing = normalizeCourseModules(playlistId, store);
+  const nextNum = String(number || existing.length + 1);
+  const id = `mod_${playlistId}_${Date.now()}`;
+  const mod = {
+    id,
+    playlistId,
+    number: nextNum,
+    title: String(title || `Module ${nextNum}`).trim(),
+    orderIndex: existing.length + 1,
+  };
+  store.modules = [...(store.modules || []), mod];
+  writePlaylistStore(store);
+  return { module: mod };
+}
+
+export async function renameMainModule({
+  moduleId,
+  title,
+  number = null,
+  userRole = 'teacher',
+}) {
+  if (userRole !== 'teacher') {
+    return { error: 'Forbidden: Teacher role required.', status: 403 };
+  }
+  const store = readPlaylistStore();
+  let updated = null;
+  store.modules = (store.modules || []).map((m) => {
+    if (m.id === moduleId) {
+      updated = {
+        ...m,
+        title: title !== undefined ? String(title).trim() : m.title,
+        number: number !== null ? String(number).trim() : m.number,
+      };
+      return updated;
+    }
+    return m;
+  });
+  writePlaylistStore(store);
+  return { module: updated };
 }
 
 export async function createPlaylist({ title, description, userRole = 'teacher' }) {
@@ -392,6 +708,7 @@ export async function createPlaylist({ title, description, userRole = 'teacher' 
 
 export async function addPlaylistItem({
   playlistId,
+  moduleId = null,
   code,
   title,
   videoUrl,
@@ -404,15 +721,31 @@ export async function addPlaylistItem({
   }
   const store = readPlaylistStore();
   const existingForPl = (store.items || []).filter((it) => it.playlist_id === playlistId);
+  const courseMods = normalizeCourseModules(playlistId, store);
+  const targetMod =
+    courseMods.find((m) => m.id === moduleId) || courseMods[0] || { id: `mod_${playlistId}_1`, number: '1', lectures: [] };
+  if (!(store.modules || []).some((m) => m.id === targetMod.id)) {
+    store.modules = [
+      ...(store.modules || []),
+      {
+        id: targetMod.id,
+        playlistId,
+        number: targetMod.number || '1',
+        title: targetMod.title || 'Introduction',
+        orderIndex: targetMod.orderIndex || 1,
+      },
+    ];
+  }
   const id = `item_${Date.now()}`;
   const normalizedUrl = getEmbedVideoUrl(videoUrl).embedUrl;
   const item = {
     _id: id,
     id,
     playlist_id: playlistId,
+    moduleId: targetMod.id,
     parent_item_id: null,
     order_index: existingForPl.length + 1,
-    code: String(code || `1.${existingForPl.length + 1}`),
+    code: String(code || `${targetMod.number || '1'}.${(targetMod.lectures?.length || 0) + 1}`),
     title: String(title || 'Untitled Lesson'),
     video_url: normalizedUrl,
     video_metadata: videoMetadata || {
@@ -572,6 +905,8 @@ export async function markLessonVideoCompleted({ itemId, studentId }) {
   };
   store.progress = { ...(store.progress || {}), [key]: updated };
   writePlaylistStore(store);
+  recordActivityEvent(studentId);
+  recordActivityEvent(studentId, updated.passive_learning_completed_at);
 
   fetch(`/api/progress/${encodeURIComponent(itemId)}/video-complete`, {
     method: 'POST',
@@ -607,6 +942,8 @@ export async function submitLessonQuiz({ itemId, studentId, answers, mcqs = [] }
   };
   store.progress = { ...(store.progress || {}), [key]: updated };
   writePlaylistStore(store);
+  recordActivityEvent(studentId);
+  recordActivityEvent(studentId, updated.passive_learning_completed_at);
 
   fetch(`/api/progress/${encodeURIComponent(itemId)}/submit-quiz`, {
     method: 'POST',
@@ -619,4 +956,496 @@ export async function submitLessonQuiz({ itemId, studentId, answers, mcqs = [] }
     active_learning_completed: activeCompleted,
     progress: updated,
   };
+}
+
+export async function updatePlaylistDetails({
+  playlistId,
+  title,
+  description = '',
+  items = null,
+  linkedMaterialIds = null,
+}) {
+  const store = readPlaylistStore();
+  store.playlists = (store.playlists || []).map((p) => {
+    const pid = p.id || p._id;
+    if (pid !== playlistId) return p;
+    return {
+      ...p,
+      title: String(title || p.title).trim() || p.title,
+      description: description ?? p.description,
+      ...(Array.isArray(linkedMaterialIds) ? { linkedMaterialIds } : {}),
+    };
+  });
+
+  if (Array.isArray(items)) {
+    const otherItems = (store.items || []).filter(
+      (it) => (it.playlist_id || it.playlistId) !== playlistId
+    );
+    const normalized = items.map((it, idx) => ({
+      ...it,
+      playlist_id: playlistId,
+      playlistId,
+      order_index: idx,
+    }));
+    store.items = [...otherItems, ...normalized];
+  }
+
+  writePlaylistStore(store);
+  return { ok: true, store };
+}
+
+export function getStudentCourseCompletionMetrics({ studentId, courseId }) {
+  const store = readPlaylistStore();
+  const courseItems = (store.items || []).filter(
+    (it) => (it.playlist_id || it.playlistId) === courseId
+  );
+  const progressMap = getStudentLessonProgress(studentId);
+
+  let watchedCount = 0;
+  let bestQuizScore = null;
+  let quizPassed = false;
+
+  for (const it of courseItems) {
+    const iid = it.id || it._id;
+    const lp = progressMap[iid];
+    if (lp?.video_completed) watchedCount += 1;
+    if (typeof lp?.latest_quiz_score === 'number') {
+      bestQuizScore =
+        bestQuizScore === null ? lp.latest_quiz_score : Math.max(bestQuizScore, lp.latest_quiz_score);
+    }
+    if (lp?.active_learning_completed) quizPassed = true;
+  }
+
+  // Also check db fallback attempts for weak concepts & quiz scores
+  let weakConcepts = [];
+  try {
+    const raw = localStorage.getItem(DB_FALLBACK_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      const studentAttempts = (parsed?.attempts || []).filter(
+        (a) =>
+          (!a.studentId || a.studentId === studentId) &&
+          (!a.playlistId || a.playlistId === courseId)
+      );
+      for (const att of studentAttempts) {
+        const s = Number(att.scorePercentage ?? 0);
+        if (bestQuizScore === null || s > bestQuizScore) bestQuizScore = Math.round(s);
+        if (s > 60) quizPassed = true;
+        for (const wt of att.weakTopics || []) {
+          if (!weakConcepts.includes(wt)) weakConcepts.push(wt);
+        }
+      }
+    }
+  } catch {
+    // ignore
+  }
+
+  const lecturePct =
+    courseItems.length > 0 ? Math.round((watchedCount / courseItems.length) * 100) : 0;
+
+  return {
+    lecturePct,
+    watchedCount,
+    totalLectures: courseItems.length,
+    bestQuizScore,
+    quizPassed,
+    weakConcepts,
+  };
+}
+
+export async function updateLectureItem({
+  itemId,
+  code,
+  title,
+  videoUrl,
+  summary,
+  attachedNotes,
+  attachedPdfId,
+  attachedPdfTitle,
+  attachedChunks = null,
+  transcriptText,
+  subtitlesVtt,
+  transcriptSegments,
+  transcriptionStatus,
+  userRole = 'teacher',
+}) {
+  if (userRole !== 'teacher') {
+    return { error: 'Forbidden: Teacher role required.', status: 403 };
+  }
+  const store = readPlaylistStore();
+  const normalizedUrl =
+    videoUrl !== undefined ? getEmbedVideoUrl(videoUrl).embedUrl : undefined;
+
+  let updatedItem = null;
+  store.items = (store.items || []).map((it) => {
+    if ((it.id || it._id) !== itemId) return it;
+    updatedItem = {
+      ...it,
+      ...(code !== undefined ? { code: String(code).trim() || it.code } : {}),
+      ...(title !== undefined ? { title: String(title).trim() || it.title } : {}),
+      ...(normalizedUrl !== undefined ? { video_url: normalizedUrl } : {}),
+      ...(summary !== undefined
+        ? {
+            video_metadata: {
+              ...(it.video_metadata || {}),
+              description: summary,
+            },
+          }
+        : {}),
+      ...(attachedNotes !== undefined ? { attached_notes: attachedNotes } : {}),
+      ...(attachedPdfId !== undefined ? { attached_pdf_id: attachedPdfId } : {}),
+      ...(attachedPdfTitle !== undefined ? { attached_pdf_title: attachedPdfTitle } : {}),
+      ...(transcriptText !== undefined ? { transcriptText } : {}),
+      ...(subtitlesVtt !== undefined ? { subtitlesVtt } : {}),
+      ...(transcriptSegments !== undefined ? { transcriptSegments } : {}),
+      ...(transcriptionStatus !== undefined ? { transcriptionStatus } : {}),
+    };
+    return updatedItem;
+  });
+
+  if (Array.isArray(attachedChunks)) {
+    const others = (store.itemChunks || []).filter(
+      (c) => c.playlist_item_id !== itemId
+    );
+    const nextChunks = attachedChunks.map((c, idx) => ({
+      ...c,
+      playlist_item_id: itemId,
+      chunk_index: c.chunk_index ?? idx,
+    }));
+    store.itemChunks = [...others, ...nextChunks];
+  }
+
+  writePlaylistStore(store);
+  return { ok: true, item: updatedItem };
+}
+
+export async function deleteLectureItem({ itemId, userRole = 'teacher' }) {
+  if (userRole !== 'teacher') {
+    return { error: 'Forbidden: Teacher role required.', status: 403 };
+  }
+  const store = readPlaylistStore();
+  store.items = (store.items || []).filter((it) => (it.id || it._id) !== itemId);
+  store.itemChunks = (store.itemChunks || []).filter(
+    (c) => c.playlist_item_id !== itemId
+  );
+  writePlaylistStore(store);
+  await deleteDocumentCascade({ documentId: itemId, userRole }).catch(() => {});
+  return { ok: true };
+}
+
+function buildExpandedLecturePool({ item, notesText = '', attachedChunks = [], targetCount = 18 }) {
+  const cleanTitle = stripQuizMetadata(item?.title || 'Core Concept');
+  const snippet = stripQuizMetadata(
+    notesText || attachedChunks.map((c) => c.preview || c.text || '').join(' ') || ''
+  ).slice(0, 180);
+
+  const scenarios = [
+    {
+      concept: 'Time & Space Complexity',
+      stem: `When scaling ${cleanTitle} to large production inputs, which design choice prevents asymptotic bottlenecks?`,
+      correct: `Selecting data structures and bounds that keep dominant operations sub-quadratic`,
+      distractors: [
+        `Recomputing intermediate results on every iteration without memoization`,
+        `Copying full collections inside nested loops to simplify ownership`,
+        `Replacing indexed lookups with linear scans across unsorted buffers`,
+      ],
+      explanation: `Sub-quadratic complexity keeps latency predictable as input volume grows. ${snippet}`,
+    },
+    {
+      concept: 'Boundary & Edge Cases',
+      stem: `Which failure mode most commonly occurs when ${cleanTitle} receives empty, null, or single-element inputs?`,
+      correct: `Off-by-one index bounds or unguarded base cases causing invalid state transitions`,
+      distractors: [
+        `Automatic compiler vectorization eliminating all conditional checks`,
+        `Constant-time cache hits bypassing memory allocation`,
+        `Deterministic convergence regardless of loop termination conditions`,
+      ],
+      explanation: `Explicit base-case guards prevent out-of-bounds access and infinite loops on minimal inputs.`,
+    },
+    {
+      concept: 'Data Structure Invariants',
+      stem: `During concurrent or multi-step updates in ${cleanTitle}, what preserves structural invariants?`,
+      correct: `Validating preconditions and restoring ordering or balance properties after each mutation`,
+      distractors: [
+        `Skipping invariant checks in release builds to save branch instructions`,
+        `Mutating shared pointers without synchronizing state transitions`,
+        `Deferring all validation until process shutdown`,
+      ],
+      explanation: `Restoring invariants immediately after each mutation guarantees subsequent reads observe valid state.`,
+    },
+    {
+      concept: 'Algorithmic Trade-offs',
+      stem: `If a workload using ${cleanTitle} shifts from read-heavy to write-heavy traffic, which trade-off becomes decisive?`,
+      correct: `Balancing incremental update overhead against query-time lookup efficiency`,
+      distractors: [
+        `Eliminating all write paths in favor of static read-only snapshots`,
+        `Increasing key duplication across every partition without compaction`,
+        `Disabling deterministic hashing to avoid bucket resizing`,
+      ],
+      explanation: `Write-heavy workloads require bounding maintenance cost per update rather than optimizing reads alone.`,
+    },
+    {
+      concept: 'Memory & Allocation',
+      stem: `How can memory overhead be minimized without degrading correctness in ${cleanTitle}?`,
+      correct: `Reusing bounded buffers and avoiding unnecessary deep copies along the hot path`,
+      distractors: [
+        `Allocating unbounded recursive stack frames for arbitrary input depths`,
+        `Retaining stale references in global caches indefinitely`,
+        `Serializing and deserializing every element on each comparison`,
+      ],
+      explanation: `Bounded in-place or pooled allocations reduce garbage-collection pressure and peak memory usage.`,
+    },
+    {
+      concept: 'Implementation Pitfalls',
+      stem: `A baseline implementation of ${cleanTitle} passes small unit tests but fails under skewed real-world data. What is the likeliest cause?`,
+      correct: `Worst-case degradation triggered by non-uniform input distributions or collisions`,
+      distractors: [
+        `CPU branch predictors disabling arithmetic instructions`,
+        `Excessive code comments increasing runtime stack depth`,
+        `Using immutable constants for configuration thresholds`,
+      ],
+      explanation: `Skewed inputs expose worst-case paths that uniform synthetic fixtures rarely exercise.`,
+    },
+  ];
+
+  const pool = [];
+  for (let i = 0; i < targetCount; i++) {
+    const sc = scenarios[i % scenarios.length];
+    const pass = Math.floor(i / scenarios.length);
+    const contextQualifier =
+      pass === 0
+        ? ''
+        : pass === 1
+        ? ' Under high-concurrency workloads, '
+        : ' Under strict latency SLAs, ';
+    const rawSourceRef = attachedChunks[i % Math.max(1, attachedChunks.length)]?.pageRef || 'Notes';
+    const stemText = contextQualifier
+      ? `${contextQualifier.trim()} ${sc.stem.charAt(0).toLowerCase()}${sc.stem.slice(1)}`
+      : sc.stem;
+
+    pool.push({
+      id: `${item?.id || 'lec'}_mcq_${Date.now()}_${i}`,
+      question: stripQuizMetadata(stemText),
+      options: [
+        stripQuizMetadata(sc.distractors[0]),
+        stripQuizMetadata(sc.correct),
+        stripQuizMetadata(sc.distractors[1]),
+        stripQuizMetadata(sc.distractors[2]),
+      ],
+      correctIndex: 1,
+      conceptTag: sc.concept,
+      difficulty: 5 + (i % 4),
+      explanation: stripQuizMetadata(sc.explanation),
+      sourceRef: rawSourceRef,
+    });
+  }
+  return pool;
+}
+
+export async function generateLectureMcqBank({
+  itemId,
+  notesText = '',
+  attachedChunks = [],
+  targetCount = 18,
+  userRole = 'teacher',
+}) {
+  if (userRole !== 'teacher') {
+    return { error: 'Forbidden: Teacher role required.', mcqs: [] };
+  }
+  const store = readPlaylistStore();
+  const item = (store.items || []).find((it) => (it.id || it._id) === itemId);
+  if (!item) return { error: 'Lecture not found', mcqs: [] };
+
+  const effectiveChunks =
+    attachedChunks.length > 0
+      ? attachedChunks
+      : (store.itemChunks || []).filter((c) => c.playlist_item_id === itemId);
+  const combinedText = [
+    notesText || item.attached_notes || '',
+    item.transcriptText || '',
+    ...effectiveChunks.map((c) => c.preview || c.text || ''),
+  ]
+    .filter(Boolean)
+    .join('\n')
+    .trim();
+
+  let generated = [];
+  try {
+    const aiRes = await executeAiAction('quiz', {
+      topic: item.title || 'Lecture Topic',
+      notes: combinedText.slice(0, 12000),
+      questionCount: Math.max(18, Math.min(24, targetCount)),
+    });
+    if (Array.isArray(aiRes?.questions) && aiRes.questions.length > 0) {
+      generated = aiRes.questions;
+    }
+  } catch {
+    // fallback to deterministic pool below
+  }
+
+  // Ensure 18-24 unique stripped MCQs are cached in the pool
+  const strippedAi = generated.map((q, idx) => ({
+    ...q,
+    id: q.id || `${itemId}_ai_${Date.now()}_${idx}`,
+    question: stripQuizMetadata(q.question || ''),
+    options: (q.options || []).map((opt) => stripQuizMetadata(opt)),
+    explanation: stripQuizMetadata(q.explanation || ''),
+  }));
+
+  const fallbackPool = buildExpandedLecturePool({
+    item,
+    notesText: combinedText,
+    attachedChunks: effectiveChunks,
+    targetCount: Math.max(18, Math.min(24, targetCount)),
+  });
+
+  const combinedPool = [...strippedAi];
+  const seenStems = new Set(combinedPool.map((q) => q.question.toLowerCase()));
+  for (const fq of fallbackPool) {
+    if (combinedPool.length >= 18) break;
+    if (!seenStems.has(fq.question.toLowerCase())) {
+      seenStems.add(fq.question.toLowerCase());
+      combinedPool.push(fq);
+    }
+  }
+
+  store.items = (store.items || []).map((it) =>
+    (it.id || it._id) === itemId
+      ? { ...it, cached_mcqs: combinedPool, attached_notes: notesText || it.attached_notes }
+      : it
+  );
+  writePlaylistStore(store);
+  await saveQuestionBank(itemId, combinedPool).catch(() => {});
+  const topicCards = buildTopicWiseFlashcardsFromQuestions({
+    questions: combinedPool,
+    materialId: item.attached_pdf_id || itemId,
+    courseId: item.playlist_id || item.playlistId || null,
+    fallbackTitle: item.title || 'Lecture Topic',
+  });
+  if (topicCards.length > 0) {
+    await saveFlashcards(topicCards).catch(() => {});
+  }
+
+  return { ok: true, mcqs: combinedPool, count: combinedPool.length, flashcardCount: topicCards.length };
+}
+
+export function sampleSixUniqueLectureMcqs({ itemId, studentId = 'default', pool = [] }) {
+  const bankFromDb = getQuestionBank(itemId);
+  const rawPool = Array.isArray(pool) && pool.length > 0 ? pool : bankFromDb;
+  if (!Array.isArray(rawPool) || rawPool.length === 0) return [];
+
+  const storageKey = `cognira_seen_mcqs_${studentId}_${itemId}`;
+  let seenIds = [];
+  try {
+    const raw = localStorage.getItem(storageKey);
+    seenIds = raw ? JSON.parse(raw) : [];
+    if (!Array.isArray(seenIds)) seenIds = [];
+  } catch {
+    seenIds = [];
+  }
+
+  const seenSet = new Set(seenIds);
+  let unseen = rawPool.filter((q) => !seenSet.has(q.id));
+  if (unseen.length < 6 && rawPool.length >= 6) {
+    // Cycle cleanly once the entire pool has been seen
+    seenIds = [];
+    unseen = [...rawPool];
+  }
+
+  const picked = unseen.slice(0, 6);
+  const nextSeen = Array.from(new Set([...seenIds, ...picked.map((q) => q.id)]));
+  try {
+    localStorage.setItem(storageKey, JSON.stringify(nextSeen));
+  } catch {
+    // ignore storage errors
+  }
+
+  return picked.map((q) => ({
+    ...q,
+    question: stripQuizMetadata(q.question || ''),
+    options: (q.options || []).map((opt) => stripQuizMetadata(opt)),
+    explanation: stripQuizMetadata(q.explanation || ''),
+  }));
+}
+
+export async function attachExistingPdfToLecture({ itemId, material, userRole = 'teacher' }) {
+  if (userRole !== 'teacher') {
+    return { error: 'Forbidden: Teacher role required.' };
+  }
+  if (!itemId || !material) return { error: 'Missing lecture or PDF material.' };
+  const store = readPlaylistStore();
+  const matId = material._id || material.id;
+  const topicChunks = Array.isArray(material.topicIndex) && material.topicIndex.length > 0
+    ? material.topicIndex.map((sec, idx) => ({
+        playlist_item_id: itemId,
+        document_id: matId,
+        chunk_id: `${matId}_chunk_${idx}`,
+        pageRef: sec.pageRef || `Page ${idx + 1}`,
+        chunk_index: idx,
+        preview: sec.highlightSnippet || sec.sectionTitle || '',
+        text: sec.highlightSnippet || sec.sectionTitle || '',
+      }))
+    : [
+        {
+          playlist_item_id: itemId,
+          document_id: matId,
+          chunk_id: `${matId}_chunk_0`,
+          pageRef: 'Page 1',
+          chunk_index: 0,
+          preview: String(material.rawText || material.title || '').slice(0, 400),
+          text: String(material.rawText || material.title || '').slice(0, 4000),
+        },
+      ];
+
+  const remainingChunks = (store.itemChunks || []).filter(
+    (c) => !(c.playlist_item_id === itemId && c.document_id === matId)
+  );
+  store.itemChunks = [...remainingChunks, ...topicChunks];
+
+  store.items = (store.items || []).map((it) => {
+    if ((it.id || it._id) !== itemId) return it;
+    const prevPdfs = Array.isArray(it.attachedPdfs) ? it.attachedPdfs : [];
+    const nextPdf = {
+      id: matId,
+      title: material.title,
+      fileName: material.title,
+      totalPages: Number(material.pageCount || topicChunks.length || 1),
+      chunks: topicChunks,
+    };
+    const filteredPdfs = prevPdfs.filter((p) => p.id !== matId);
+    return {
+      ...it,
+      attached_pdf_id: matId,
+      attached_pdf_title: material.title,
+      attachedPdfs: [...filteredPdfs, nextPdf],
+    };
+  });
+
+  writePlaylistStore(store);
+  return { ok: true, lecture: getLectureById(itemId) };
+}
+
+export async function detachPdfFromLecture({ itemId, pdfId, userRole = 'teacher' }) {
+  if (userRole !== 'teacher') {
+    return { error: 'Forbidden: Teacher role required.' };
+  }
+  const store = readPlaylistStore();
+  store.itemChunks = (store.itemChunks || []).filter(
+    (c) => !(c.playlist_item_id === itemId && (!pdfId || c.document_id === pdfId))
+  );
+  store.items = (store.items || []).map((it) => {
+    if ((it.id || it._id) !== itemId) return it;
+    const nextPdfs = (Array.isArray(it.attachedPdfs) ? it.attachedPdfs : []).filter(
+      (p) => pdfId && p.id !== pdfId
+    );
+    return {
+      ...it,
+      attachedPdfs: nextPdfs,
+      attached_pdf_id: nextPdfs[0]?.id || '',
+      attached_pdf_title: nextPdfs[0]?.title || '',
+      pdfChunks: [],
+    };
+  });
+  writePlaylistStore(store);
+  return { ok: true, lecture: getLectureById(itemId) };
 }

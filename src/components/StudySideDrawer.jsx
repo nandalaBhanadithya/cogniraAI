@@ -15,7 +15,9 @@ import {
   PanelRightOpen,
   Sparkles,
 } from 'lucide-react';
-import { getPdfByMaterial, savePdfAnnotations } from '../services/dbClient';
+import { getPdfByMaterial, savePdfAnnotations, DEFAULT_STUDENT_ID } from '../services/dbClient';
+import { markPdfPageRead } from '../services/theaterSync';
+import { recordActivityEvent } from '../services/streakEngine';
 
 const HIGHLIGHT_COLORS = [
   { id: 'yellow', rgba: 'rgba(250, 204, 21, 0.38)', swatch: '#facc15', label: 'Yellow' },
@@ -41,6 +43,8 @@ export default function StudySideDrawer({
   initialPage = 1,
   onJumpToSource,
   formatTime,
+  studentId = DEFAULT_STUDENT_ID,
+  isPreviewMode = false,
 }) {
   const [selectedMaterialId, setSelectedMaterialId] = useState(initialMaterialId);
   const [currentPage, setCurrentPage] = useState(initialPage || 1);
@@ -85,9 +89,27 @@ export default function StudySideDrawer({
     };
   }, [selectedMaterialId, activeTab]);
 
+  const docxHtmlContent =
+    pdfVaultData?.htmlContent || activeMaterial?.htmlContent || null;
+
+  // Sync pdf_progress on open and every page turn (skip in Teacher Preview Mode)
+  useEffect(() => {
+    if (!isOpen || !selectedMaterialId || activeTab !== 'cheatsheets' || isPreviewMode) return;
+    const pagesCount = Math.max(
+      1,
+      totalPages || activeMaterial?.pageCount || 1
+    );
+    markPdfPageRead(selectedMaterialId, currentPage, pagesCount, studentId);
+    recordActivityEvent(studentId);
+  }, [isOpen, selectedMaterialId, activeTab, currentPage, totalPages, activeMaterial?.pageCount, studentId, isPreviewMode]);
+
   // Render PDF page to background canvas (via pdfjs-dist if binary exists, else clean Document Sheet)
   useEffect(() => {
     if (!activeMaterial || activeTab !== 'cheatsheets') return;
+    if (docxHtmlContent && !pdfVaultData?.pdfBuffer && !pdfVaultData?.pdfBase64) {
+      setTotalPages(activeMaterial.pageCount || 1);
+      return;
+    }
     let cancelled = false;
 
     async function renderPage() {
@@ -96,7 +118,25 @@ export default function StudySideDrawer({
       const ctx = canvas.getContext('2d');
       if (!ctx) return;
 
-      if (pdfVaultData?.pdfBase64) {
+      let pdfBytes = null;
+      if (pdfVaultData?.pdfBuffer) {
+        pdfBytes =
+          pdfVaultData.pdfBuffer instanceof Uint8Array
+            ? pdfVaultData.pdfBuffer
+            : new Uint8Array(pdfVaultData.pdfBuffer);
+      } else if (pdfVaultData?.pdfBase64) {
+        const base64Part = pdfVaultData.pdfBase64.includes(',')
+          ? pdfVaultData.pdfBase64.split(',')[1]
+          : pdfVaultData.pdfBase64;
+        const binaryStr = atob(base64Part);
+        const bytes = new Uint8Array(binaryStr.length);
+        for (let i = 0; i < binaryStr.length; i++) {
+          bytes[i] = binaryStr.charCodeAt(i);
+        }
+        pdfBytes = bytes;
+      }
+
+      if (pdfBytes) {
         try {
           const pdfjsLib = await import('pdfjs-dist');
           pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
@@ -104,16 +144,7 @@ export default function StudySideDrawer({
             import.meta.url
           ).toString();
 
-          const base64Part = pdfVaultData.pdfBase64.includes(',')
-            ? pdfVaultData.pdfBase64.split(',')[1]
-            : pdfVaultData.pdfBase64;
-          const binaryStr = atob(base64Part);
-          const bytes = new Uint8Array(binaryStr.length);
-          for (let i = 0; i < binaryStr.length; i++) {
-            bytes[i] = binaryStr.charCodeAt(i);
-          }
-
-          const pdf = await pdfjsLib.getDocument({ data: bytes }).promise;
+          const pdf = await pdfjsLib.getDocument({ data: pdfBytes }).promise;
           if (cancelled) return;
           setTotalPages(pdf.numPages || 1);
           const safePage = Math.max(1, Math.min(pdf.numPages || 1, currentPage));
@@ -357,7 +388,7 @@ export default function StudySideDrawer({
 
       {/* Slide-In Right Drawer */}
       {isOpen && (
-        <div className="fixed inset-y-0 right-0 z-50 w-full sm:w-[540px] md:w-[620px] bg-white dark:bg-slate-900 border-l border-slate-200 dark:border-slate-800 shadow-2xl flex flex-col animate-in slide-in-from-right duration-200">
+        <div className="fixed inset-0 z-50 h-screen w-screen bg-white dark:bg-slate-900 flex flex-col">
           {/* Header */}
           <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
             <div className="flex items-center space-x-2">
@@ -628,14 +659,21 @@ export default function StudySideDrawer({
                       </div>
                     </div>
 
-                    {/* Dual-Canvas Annotated PDF Page */}
-                    <div className="relative rounded-2xl overflow-hidden border border-slate-200 dark:border-slate-700 bg-white shadow-sm">
-                      <canvas
-                        ref={pdfRenderCanvasRef}
-                        width={620}
-                        height={780}
-                        className="w-full h-auto block"
-                      />
+                    {/* Dual-Canvas Annotated PDF Page or Native DOCX HTML Reader */}
+                    <div className="relative rounded-2xl overflow-hidden border border-slate-200 dark:border-slate-700 bg-white shadow-sm max-w-4xl mx-auto">
+                      {docxHtmlContent && !pdfVaultData?.pdfBuffer && !pdfVaultData?.pdfBase64 ? (
+                        <div
+                          className="p-8 text-slate-900 text-sm leading-relaxed space-y-3 [&_h1]:text-2xl [&_h1]:font-bold [&_h1]:mb-3 [&_h2]:text-xl [&_h2]:font-bold [&_h2]:mt-5 [&_h2]:mb-2 [&_h3]:text-base [&_h3]:font-semibold [&_ul]:list-disc [&_ul]:pl-6 [&_table]:w-full [&_table]:border-collapse [&_th]:border [&_th]:border-slate-300 [&_th]:bg-slate-100 [&_th]:p-2 [&_th]:text-left [&_td]:border [&_td]:border-slate-300 [&_td]:p-2"
+                          dangerouslySetInnerHTML={{ __html: docxHtmlContent }}
+                        />
+                      ) : (
+                        <canvas
+                          ref={pdfRenderCanvasRef}
+                          width={620}
+                          height={780}
+                          className="w-full h-auto block"
+                        />
+                      )}
                       <canvas
                         ref={inkCanvasRef}
                         width={620}

@@ -1,8 +1,16 @@
 // src/App.jsx
-import React, { useState, useEffect, Suspense, lazy } from 'react';
+import React, { useState, useEffect, Suspense, lazy, useCallback } from 'react';
 import Navbar from './components/Navbar';
 import StudentWorkspace from './components/StudentWorkspace';
 import FloatingNotepad from './components/FloatingNotepad';
+import AuthGateway from './components/AuthGateway';
+import ProtectedRoute from './components/ProtectedRoute';
+import PlaylistTheater from './components/PlaylistTheater';
+import {
+  getCurrentSession,
+  getStoredToken,
+  signOut as authSignOut,
+} from './services/authService';
 
 const TeacherStudio = lazy(() => import('./components/TeacherStudio'));
 const AdminOps = lazy(() => import('./components/AdminOps'));
@@ -18,16 +26,71 @@ import {
   initialHistoricalRecords 
 } from './data/mockLmsData';
 import { detectInitialAiTier, getAiQuotaStatus } from './services/aiClient';
-import { getCachedSavedNotes, saveLinkedNote, DEFAULT_STUDENT_ID } from './services/dbClient';
+import {
+  getCachedSavedNotes,
+  saveLinkedNote,
+  getCachedQuizAttempts,
+  getCachedFlashcards,
+  DEFAULT_STUDENT_ID,
+} from './services/dbClient';
+import {
+  listAssignedPlaylistsForStudent,
+  listTeacherPlaylists,
+  getStudentLessonProgress,
+} from './services/playlistClient';
+import {
+  calculateStreakStats,
+  getStoredActivityTimestamps,
+} from './services/streakEngine';
+import {
+  listCourseAssignments,
+  listNotifications,
+  markNotificationsRead,
+} from './services/assignmentService';
 
 export default function App() {
-  // Navigation, Theme & Exam State
-  const [currentRole, setCurrentRole] = useState('student'); // 'student' | 'teacher' | 'admin'
+  // Strict RBAC Session & URL Route State
+  const [token, setToken] = useState(() => getStoredToken());
+  const [session, setSession] = useState(() => getCurrentSession());
+  const [currentPath, setCurrentPath] = useState(() =>
+    typeof window !== 'undefined' ? window.location.pathname || '/' : '/'
+  );
+
+  const navigate = useCallback((nextPath) => {
+    const normalized = nextPath || '/';
+    if (typeof window !== 'undefined' && window.location.pathname !== normalized) {
+      window.history.pushState({}, '', normalized);
+    }
+    setCurrentPath(normalized);
+  }, []);
+
+  useEffect(() => {
+    const onPopState = () => {
+      setCurrentPath(window.location.pathname || '/');
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  const handleAuthSuccess = (user, nextToken) => {
+    setToken(nextToken);
+    setSession(getCurrentSession() || user);
+    navigate(`/${user.role}`);
+  };
+
+  const handleSignOut = () => {
+    authSignOut();
+    setToken('');
+    setSession(null);
+    navigate('/');
+  };
+
+  // Theme & Exam State
   const [theme, setTheme] = useState(() => {
     try {
-      return localStorage.getItem('cogniraai_theme') || 'light';
+      return localStorage.getItem('cognira_theme') || localStorage.getItem('cogniraai_theme') || 'dark';
     } catch {
-      return 'light';
+      return 'dark';
     }
   });
   const [isExamActive, setIsExamActive] = useState(false);
@@ -35,6 +98,62 @@ export default function App() {
   const [savedNotes, setSavedNotes] = useState(() => getCachedSavedNotes(DEFAULT_STUDENT_ID));
   const [activeOriginContext, setActiveOriginContext] = useState(null);
   const [dueReviewCount, setDueReviewCount] = useState(0);
+  const [globalSearchQuery, setGlobalSearchQuery] = useState('');
+  const [courseOptions, setCourseOptions] = useState(() => {
+    try {
+      const res = listAssignedPlaylistsForStudent(session?.sub || DEFAULT_STUDENT_ID);
+      return Array.isArray(res?.playlists) ? res.playlists : [];
+    } catch {
+      return [];
+    }
+  });
+  const [selectedCourseId, setSelectedCourseId] = useState(() => {
+    try {
+      const res = listAssignedPlaylistsForStudent(session?.sub || DEFAULT_STUDENT_ID);
+      return res?.playlists?.[0]?.id || res?.playlists?.[0]?._id || null;
+    } catch {
+      return null;
+    }
+  });
+  const [theaterPlaylistId, setTheaterPlaylistId] = useState(null);
+  const [serverNotifications, setServerNotifications] = useState([]);
+  const [requestedView, setRequestedView] = useState(null);
+  const [navToast, setNavToast] = useState('');
+
+  useEffect(() => {
+    setServerNotifications([]);
+    if (!session?.sub || !session?.role) return;
+    let active = true;
+
+    if (session.role === 'student') {
+      listCourseAssignments({ studentId: session.sub })
+        .then((asgs) => {
+          if (!active || !Array.isArray(asgs)) return;
+          const allCourses = listTeacherPlaylists()?.playlists || [];
+          const assignedIds = new Set(asgs.map((a) => a.courseId));
+          const syncedCourses = allCourses.filter((c) => assignedIds.has(c.id || c._id));
+          if (asgs.length > 0 || syncedCourses.length > 0) {
+            setCourseOptions(syncedCourses);
+            setSelectedCourseId((prev) =>
+              syncedCourses.some((c) => (c?.id || c?._id) === prev)
+                ? prev
+                : syncedCourses[0]?.id || syncedCourses[0]?._id || null
+            );
+          }
+        })
+        .catch(() => {});
+    }
+
+    listNotifications(session.sub, session.role)
+      .then((notifs) => {
+        if (active && Array.isArray(notifs)) setServerNotifications(notifs);
+      })
+      .catch(() => {});
+
+    return () => {
+      active = false;
+    };
+  }, [session?.sub, session?.role]);
 
   const handleSaveNoteToDrawer = async (notePayload) => {
     const res = await saveLinkedNote({
@@ -51,6 +170,7 @@ export default function App() {
   useEffect(() => {
     document.documentElement.classList.toggle('dark', theme === 'dark');
     try {
+      localStorage.setItem('cognira_theme', theme);
       localStorage.setItem('cogniraai_theme', theme);
     } catch {
       // ignore
@@ -72,20 +192,112 @@ export default function App() {
     }
   };
 
-  // Video Player Reactive State
-  const [videos, setVideos] = useState(initialVideos);
-  const [activeVideo, setActiveVideo] = useState(initialVideos[0]);
-  const [currentVideoTime, setCurrentVideoTime] = useState(522); // 08:42 default
+  // Video Player Reactive State (no dummy hardcoded defaults for new students)
+  const [videos, setVideos] = useState([]);
+  const [activeVideo, setActiveVideo] = useState(null);
+  const [currentVideoTime, setCurrentVideoTime] = useState(0);
   const [isPlaying, setIsPlaying] = useState(false);
   const [playbackSpeed, setPlaybackSpeed] = useState(1);
 
-  // Floating Glassmorphic Notepad State
-  const [notepadOpen, setNotepadOpen] = useState(true);
+  // Floating Glassmorphic Notepad State (minimized to origin trigger by default outside fullscreen)
+  const [notepadOpen, setNotepadOpen] = useState(false);
+  const [notepadOrigin, setNotepadOrigin] = useState({ originId: 'navbar-notes', originRect: null });
+  const [hasActiveNoteDraft, setHasActiveNoteDraft] = useState(false);
 
-  // Progress & Diagnostics
-  const [studentProgress, setStudentProgress] = useState(initialStudentProgress);
+  const handleToggleNotepadFromOrigin = (originId = 'navbar-notes', originRect = null) => {
+    if (notepadOpen && notepadOrigin.originId === originId) {
+      setNotepadOpen(false);
+      return;
+    }
+    setNotepadOrigin({ originId, originRect: originRect || null });
+    setNotepadOpen(true);
+  };
+
+  const handleSelectNotification = (item) => {
+    const target = item?.target;
+    if (session?.role === 'teacher') {
+      navigate('/teacher');
+      setNavToast(
+        target?.type === 'enrollment_requests'
+          ? 'Opened Teacher Enrollment Requests.'
+          : 'Opened Teacher Course Roster.'
+      );
+      setTimeout(() => setNavToast(''), 2500);
+      return;
+    }
+    if (session?.role === 'admin') {
+      navigate('/admin');
+      setNavToast('Opened Admin Pending Approvals Queue.');
+      setTimeout(() => setNavToast(''), 2500);
+      return;
+    }
+    if (!target || !target.type) {
+      navigate('/student');
+      setRequestedView({ tab: 'overview', nonce: Date.now() });
+      setNavToast(`Opened "${item?.title || 'Notification'}" in Dashboard Overview.`);
+      setTimeout(() => setNavToast(''), 2500);
+      return;
+    }
+    if (target.courseId) {
+      setSelectedCourseId(target.courseId);
+    }
+    if (target.type === 'course') {
+      if (target.courseId) setTheaterPlaylistId(target.courseId);
+      navigate('/student/theater');
+      return;
+    }
+    if (target.type === 'quiz') {
+      navigate('/student');
+      setRequestedView({ tab: 'assessments', nonce: Date.now() });
+      return;
+    }
+    if (target.type === 'pdf') {
+      navigate('/student');
+      setRequestedView({ tab: 'study', studyMode: 'pdf', nonce: Date.now() });
+      return;
+    }
+    if (target.type === 'flashcards') {
+      navigate('/student');
+      setRequestedView({ tab: 'flashcards', nonce: Date.now() });
+      return;
+    }
+    navigate('/student');
+    setRequestedView({ tab: 'overview', nonce: Date.now() });
+  };
+
+  // Progress & Diagnostics (strictly zero-state until real student activity exists)
+  const [studentProgress, setStudentProgress] = useState({
+    courseName: '',
+    completionPercentage: 0,
+    totalModules: 0,
+    completedModules: 0,
+    averageScore: '0%',
+    streakDays: 0,
+  });
+
+  useEffect(() => {
+    if (!session?.sub || session.role !== 'student') return;
+    const recomputeStreak = () => {
+      const sid = session.sub;
+      const stats = calculateStreakStats({
+        quizAttempts: getCachedQuizAttempts(sid),
+        videoProgress: getStudentLessonProgress(sid),
+        flashcardReviews: getCachedFlashcards(sid),
+        activityTimestamps: getStoredActivityTimestamps(sid),
+      });
+      setStudentProgress((prev) => ({
+        ...prev,
+        streakDays: stats.currentStreak,
+        longestStreak: stats.longestStreak,
+        consistency30dPct: stats.consistency30dPct,
+      }));
+    };
+    recomputeStreak();
+    window.addEventListener('cognira-activity-updated', recomputeStreak);
+    return () => window.removeEventListener('cognira-activity-updated', recomputeStreak);
+  }, [session?.sub, session?.role]);
   const [diagnosticScorecard, setDiagnosticScorecard] = useState(initialTestScorecard);
-  const [aiRecommendations, setAiRecommendations] = useState(initialAiRecommendations);
+  const [aiRecommendations, setAiRecommendations] = useState([]);
 
   // Teacher Studio State
   const [scheduledClasses, setScheduledClasses] = useState(initialScheduledClasses);
@@ -207,108 +419,175 @@ export default function App() {
     ]);
   };
 
+  // Unauthenticated or Auth Gateway Route
+  if (!session) {
+    return <AuthGateway onAuthSuccess={handleAuthSuccess} />;
+  }
+
+  const activeRole = session.role;
+  const resolvedPath =
+    currentPath === '/' || currentPath === '/login' ? `/${activeRole}` : currentPath;
+  const isTheaterRoute = resolvedPath.startsWith('/student/theater');
+  const isStudentRoute = resolvedPath.startsWith('/student') && !isTheaterRoute;
+  const isTeacherRoute = resolvedPath.startsWith('/teacher');
+  const isAdminRoute = resolvedPath.startsWith('/admin');
+
+  if (isTheaterRoute) {
+    return (
+      <ProtectedRoute allowedRoles={['student']} token={token} onRedirect={navigate}>
+        <PlaylistTheater
+          playlistId={theaterPlaylistId || selectedCourseId}
+          studentId={session.sub}
+          onBackToDashboard={() => navigate('/student')}
+        />
+      </ProtectedRoute>
+    );
+  }
+
   return (
-    <div className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col font-sans selection:bg-indigo-600 selection:text-white transition-colors">
+    <div className="min-h-screen bg-slate-50 dark:bg-[#090d16] text-slate-900 dark:text-slate-100 flex flex-col font-sans selection:bg-indigo-600 selection:text-white transition-colors">
       
-      {/* Global Navigation with Segmented Role Switcher */}
+      {/* Global Unified Top Bar with Locked User Role & Sign Out */}
       {!isExamActive && (
         <Navbar
-          currentRole={currentRole}
-          onRoleChange={setCurrentRole}
+          currentRole={activeRole}
+          user={session}
+          onSignOut={handleSignOut}
           notepadOpen={notepadOpen}
-          onToggleNotepad={() => setNotepadOpen(!notepadOpen)}
+          notepadOriginId={notepadOrigin.originId}
+          hasActiveNoteDraft={hasActiveNoteDraft}
+          onToggleNotepad={handleToggleNotepadFromOrigin}
+          onSelectNotification={handleSelectNotification}
           aiTier={aiTier}
           aiQuota={aiQuota}
+          courseOptions={courseOptions}
+          selectedCourseId={selectedCourseId}
+          onSelectCourse={setSelectedCourseId}
+          searchQuery={globalSearchQuery}
+          onSearchChange={setGlobalSearchQuery}
+          streakDays={studentProgress?.streakDays ?? 0}
           theme={theme}
           onToggleTheme={toggleTheme}
-          dueReviewCount={dueReviewCount}
+          serverNotifications={serverNotifications}
+          onMarkNotificationsRead={(notifId) =>
+            session?.sub && markNotificationsRead(session.sub, session.role, notifId)
+          }
         />
       )}
 
-      {/* Main Workspace Body */}
-      <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6">
+      {/* Main Workspace Body (pt-14 clears fixed top-0 Navbar) */}
+      <main className="flex-1 w-full pt-14">
+        {navToast && (
+          <div className="fixed top-16 right-6 z-50 bg-slate-900 text-slate-100 border border-indigo-500/40 px-4 py-2 rounded-xl text-xs font-semibold shadow-xl">
+            {navToast}
+          </div>
+        )}
         
         {/* Role 1: Student Workspace */}
-        {currentRole === 'student' && (
-          <StudentWorkspace
-            activeVideo={activeVideo}
-            allVideos={videos}
-            onSelectVideo={handleSelectVideo}
-            currentVideoTime={currentVideoTime}
-            onSeekTime={handleSeekTime}
-            isPlaying={isPlaying}
-            onTogglePlay={handleTogglePlay}
-            playbackSpeed={playbackSpeed}
-            onChangePlaybackSpeed={setPlaybackSpeed}
-            formatTime={formatTime}
-            studentProgress={studentProgress}
-            diagnosticScorecard={diagnosticScorecard}
-            aiRecommendations={aiRecommendations}
-            onOpenNotepad={() => setNotepadOpen(true)}
-            onAiStateUpdate={handleAiStateUpdate}
-            onExamStateChange={setIsExamActive}
-            onVideoFullscreenHostChange={setVideoFullscreenHostEl}
-            savedNotes={savedNotes}
-            onSavedNotesHydrated={setSavedNotes}
-            onOriginContextChange={setActiveOriginContext}
-            onDueReviewCountChange={setDueReviewCount}
-          />
+        {isStudentRoute && (
+          <ProtectedRoute allowedRoles={['student']} token={token} onRedirect={navigate}>
+            <StudentWorkspace
+              activeVideo={activeVideo}
+              allVideos={videos}
+              onSelectVideo={handleSelectVideo}
+              currentVideoTime={currentVideoTime}
+              onSeekTime={handleSeekTime}
+              isPlaying={isPlaying}
+              onTogglePlay={handleTogglePlay}
+              playbackSpeed={playbackSpeed}
+              onChangePlaybackSpeed={setPlaybackSpeed}
+              formatTime={formatTime}
+              studentProgress={studentProgress}
+              diagnosticScorecard={diagnosticScorecard}
+              aiRecommendations={aiRecommendations}
+              onOpenNotepad={() => setNotepadOpen(true)}
+              studentId={session.sub}
+              studentName={session.name}
+              studentEmail={session.email}
+              requestedView={requestedView}
+              onLaunchTheater={(plId) => {
+                if (plId) setTheaterPlaylistId(plId);
+                navigate('/student/theater');
+              }}
+              onAiStateUpdate={handleAiStateUpdate}
+              onExamStateChange={setIsExamActive}
+              onVideoFullscreenHostChange={setVideoFullscreenHostEl}
+              savedNotes={savedNotes}
+              onSavedNotesHydrated={setSavedNotes}
+              onOriginContextChange={setActiveOriginContext}
+              onDueReviewCountChange={setDueReviewCount}
+              searchQuery={globalSearchQuery}
+              selectedPlaylistId={selectedCourseId}
+            />
+          </ProtectedRoute>
         )}
 
         {/* Role 2: Teacher Studio */}
-        {currentRole === 'teacher' && (
-          <Suspense fallback={<div className="p-6 text-slate-500 dark:text-slate-400">Loading workspace...</div>}>
-            <TeacherStudio
-              userRole={currentRole}
-              scheduledClasses={scheduledClasses}
-              onScheduleClass={handleScheduleClass}
-              onTriggerNotification={handleTriggerClassNotification}
-              teacherUploads={teacherUploads}
-              onUploadLecture={handleUploadLecture}
-              onAiStateUpdate={handleAiStateUpdate}
-            />
-          </Suspense>
+        {isTeacherRoute && (
+          <ProtectedRoute allowedRoles={['teacher']} token={token} onRedirect={navigate}>
+            <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6">
+              <Suspense fallback={<div className="p-6 text-slate-400">Loading workspace...</div>}>
+                <TeacherStudio
+                  userRole={activeRole}
+                  scheduledClasses={scheduledClasses}
+                  onScheduleClass={handleScheduleClass}
+                  onTriggerNotification={handleTriggerClassNotification}
+                  teacherUploads={teacherUploads}
+                  onUploadLecture={handleUploadLecture}
+                  onAiStateUpdate={handleAiStateUpdate}
+                />
+              </Suspense>
+            </div>
+          </ProtectedRoute>
         )}
 
-        {/* Role 3: Admin & Ops */}
-        {currentRole === 'admin' && (
-          <Suspense fallback={<div className="p-6 text-slate-500 dark:text-slate-400">Loading workspace...</div>}>
-            <AdminOps
-              adminKpis={adminKpis}
-              adminSeminars={adminSeminars}
-              onTriggerSeminarReminders={handleTriggerSeminarReminders}
-              historicalRecords={historicalRecords}
-              onCloneHistoricalSeminar={handleCloneHistoricalSeminar}
-              onAiStateUpdate={handleAiStateUpdate}
-            />
-          </Suspense>
+        {/* Role 3: Admin User Governance Console */}
+        {isAdminRoute && (
+          <ProtectedRoute allowedRoles={['admin']} token={token} onRedirect={navigate}>
+            <Suspense fallback={<div className="p-6 text-slate-400">Loading workspace...</div>}>
+              <AdminOps />
+            </Suspense>
+          </ProtectedRoute>
+        )}
+
+        {!isStudentRoute && !isTeacherRoute && !isAdminRoute && (
+          <ProtectedRoute allowedRoles={[activeRole]} token={token} onRedirect={navigate}>
+            {null}
+          </ProtectedRoute>
         )}
 
       </main>
 
-      {/* Signature Feature: Adaptive-Contrast Floating Notepad (hidden during Fullscreen Exam) */}
+      {/* Signature Feature: Origin-Anchored Notepad (Bubble in Fullscreen Video Mode only) */}
       {!isExamActive && (
         <FloatingNotepad
           isOpen={notepadOpen}
           onClose={() => setNotepadOpen(false)}
+          onRequestOpen={() => setNotepadOpen(true)}
           currentVideoTime={currentVideoTime}
           formatTime={formatTime}
           onJumpToTime={handleSeekTime}
           activeVideoTitle={activeVideo?.title}
           activeOriginContext={activeOriginContext}
+          originRect={notepadOrigin.originRect}
+          originId={notepadOrigin.originId}
+          onDraftStateChange={setHasActiveNoteDraft}
           onSaveNoteToDrawer={handleSaveNoteToDrawer}
           onAiStateUpdate={handleAiStateUpdate}
           theme={theme}
           fullscreenHostEl={videoFullscreenHostEl}
+          userId={session?.sub || DEFAULT_STUDENT_ID}
+          courseId={selectedCourseId || 'general'}
+          lectureId={activeVideo?.id || activeOriginContext?.materialId || 'general'}
         />
       )}
 
       {/* Subtle Footer */}
       {!isExamActive && (
-        <footer className="border-t border-slate-200/80 dark:border-slate-800 bg-white/70 dark:bg-slate-900/70 py-4 text-center text-xs text-slate-500 dark:text-slate-400">
+        <footer className="border-t border-slate-800/80 bg-[#090d16] py-4 text-center text-xs text-slate-400">
           <div className="max-w-7xl mx-auto px-4 flex flex-col sm:flex-row items-center justify-between gap-2">
-            <span className="font-medium text-slate-600 dark:text-slate-300">cogniraAI Learning Workspace</span>
-            <span className="text-slate-400 dark:text-slate-500">Calm, distraction-free study environment</span>
+            <span className="font-medium text-slate-300">cogniraAI Learning Workspace</span>
+            <span className="text-slate-500">Calm, distraction-free study environment</span>
           </div>
         </footer>
       )}

@@ -7,6 +7,77 @@ import {
 const DB_GATEWAY_URL = '/.netlify/functions/db-gateway';
 const FALLBACK_STORAGE_KEY = 'cogniraai_db_fallback_v2';
 const PDF_VAULT_STORAGE_KEY = 'cogniraai_pdf_vault_v1';
+const PDF_IDB_NAME = 'cognira_pdf_vault';
+const PDF_IDB_STORE = 'pdfs';
+const memoryPdfIdbFallback = new Map();
+
+function openPdfIdb() {
+  return new Promise((resolve, reject) => {
+    if (typeof indexedDB === 'undefined') {
+      reject(new Error('IndexedDB unavailable'));
+      return;
+    }
+    const req = indexedDB.open(PDF_IDB_NAME, 1);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(PDF_IDB_STORE)) {
+        db.createObjectStore(PDF_IDB_STORE, { keyPath: 'materialId' });
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error || new Error('IndexedDB open failed'));
+  });
+}
+
+export async function idbPutPdfVault(materialId, record) {
+  if (!materialId || !record) return;
+  const entry = { ...record, materialId };
+  memoryPdfIdbFallback.set(materialId, entry);
+  try {
+    const db = await openPdfIdb();
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction(PDF_IDB_STORE, 'readwrite');
+      tx.objectStore(PDF_IDB_STORE).put(entry);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  } catch {
+    // Fallback to memoryPdfIdbFallback + small localStorage entry
+  }
+}
+
+export async function idbGetPdfVault(materialId) {
+  if (!materialId) return null;
+  try {
+    const db = await openPdfIdb();
+    const res = await new Promise((resolve, reject) => {
+      const tx = db.transaction(PDF_IDB_STORE, 'readonly');
+      const req = tx.objectStore(PDF_IDB_STORE).get(materialId);
+      req.onsuccess = () => resolve(req.result || null);
+      req.onerror = () => reject(req.error);
+    });
+    if (res) return res;
+  } catch {
+    // fallback to memory map
+  }
+  return memoryPdfIdbFallback.get(materialId) || null;
+}
+
+export async function idbDeletePdfVault(materialId) {
+  if (!materialId) return;
+  memoryPdfIdbFallback.delete(materialId);
+  try {
+    const db = await openPdfIdb();
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction(PDF_IDB_STORE, 'readwrite');
+      tx.objectStore(PDF_IDB_STORE).delete(materialId);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  } catch {
+    // ignore
+  }
+}
 export const DEFAULT_STUDENT_ID = 'student-alex-liu-2026';
 
 export const SRS_INTERVAL_DAYS = {
@@ -653,17 +724,24 @@ export async function saveCourseMaterial({
   extractedText,
   topicIndex = [],
   pdfBase64 = null,
+  pdfBuffer = null,
+  htmlContent = null,
   fileName = null,
   mimeType = 'application/pdf',
   uploadedBy = 'teacher',
   chunks = [],
   userRole = 'teacher',
+  courseId = null,
+  playlistId = null,
+  moduleId = null,
+  lectureId = null,
 }) {
   if (userRole !== 'teacher') {
     return { error: 'Forbidden: Teacher role required.', status: 403 };
   }
 
   const id = documentId || generateId('mat');
+  const resolvedCourseId = courseId || playlistId || null;
   const record = {
     _id: id,
     id,
@@ -675,6 +753,12 @@ export async function saveCourseMaterial({
     sourceType,
     pageCount,
     chunkCount: chunks.length || 1,
+    mimeType,
+    courseId: resolvedCourseId,
+    playlistId: resolvedCourseId,
+    moduleId: moduleId || null,
+    lectureId: lectureId || null,
+    hasBinary: Boolean(pdfBuffer || pdfBase64 || htmlContent),
     extractedText: String(extractedText || '').slice(0, 12000),
     topicIndex,
     createdAt: new Date().toISOString(),
@@ -699,19 +783,26 @@ export async function saveCourseMaterial({
   writeFallbackDb(db);
 
   let pdfVaultDoc = null;
-  if (pdfBase64) {
+  if (pdfBuffer || pdfBase64 || htmlContent) {
     pdfVaultDoc = {
       _id: generateId('vault'),
       materialId: id,
       fileName: record.filename,
       mimeType,
-      pdfBase64,
+      totalPages: pageCount,
+      ...(pdfBuffer ? { pdfBuffer } : {}),
+      ...(pdfBase64 ? { pdfBase64 } : {}),
+      ...(htmlContent ? { htmlContent } : {}),
       annotationsJson: [],
       createdAt: new Date().toISOString(),
     };
-    const vault = readPdfVaultFallback();
-    vault[id] = pdfVaultDoc;
-    writePdfVaultFallback(vault);
+    await idbPutPdfVault(id, pdfVaultDoc);
+    // Only mirror small entries (< 1.5MB) to localStorage to avoid QuotaExceededError
+    if (!pdfBase64 || pdfBase64.length < 1_500_000) {
+      const vault = readPdfVaultFallback();
+      vault[id] = { ...pdfVaultDoc, pdfBuffer: undefined };
+      writePdfVaultFallback(vault);
+    }
   }
 
   // Persist to /api/documents/upload (chunks) + db-gateway (material & vault)
@@ -743,6 +834,9 @@ export async function saveCourseMaterial({
     pdfVaultDoc,
     userRole,
   });
+  if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+    window.dispatchEvent(new CustomEvent('cognira-materials-updated', { detail: { materialId: id } }));
+  }
   return { data: record, source: remote ? 'mongodb' : 'localStorage' };
 }
 
@@ -770,6 +864,35 @@ export async function deleteDocumentCascade({ documentId, userRole = 'teacher' }
   if (vault[documentId]) {
     delete vault[documentId];
     writePdfVaultFallback(vault);
+  }
+  await idbDeletePdfVault(documentId);
+
+  // Clean up linked PDF references inside cogniraai_playlists_v1
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      const rawPl = window.localStorage.getItem('cogniraai_playlists_v1');
+      if (rawPl) {
+        const plStore = JSON.parse(rawPl);
+        const nextItems = (plStore.items || []).map((it) => ({
+          ...it,
+          attached_pdf_id: it.attached_pdf_id === documentId ? null : it.attached_pdf_id,
+          attachedPdfs: Array.isArray(it.attachedPdfs)
+            ? it.attachedPdfs.filter((p) => p.id !== documentId)
+            : it.attachedPdfs,
+        }));
+        const nextChunks = (plStore.itemChunks || []).filter(
+          (c) => c.document_id !== documentId
+        );
+        window.localStorage.setItem(
+          'cogniraai_playlists_v1',
+          JSON.stringify({ ...plStore, items: nextItems, itemChunks: nextChunks })
+        );
+      }
+      window.dispatchEvent(new CustomEvent('cognira-materials-updated', { detail: { documentId } }));
+      window.dispatchEvent(new Event('cognira-playlist-updated'));
+    }
+  } catch {
+    // ignore storage errors
   }
 
   // Call DELETE /api/documents/{document_id} & db-gateway
@@ -809,11 +932,12 @@ export async function deleteDocumentCascade({ documentId, userRole = 'teacher' }
 
 export async function getPdfByMaterial(materialId) {
   if (!materialId) return null;
+  const idbDoc = await idbGetPdfVault(materialId);
+  if (idbDoc) return idbDoc;
+
   const remote = await postDbGateway({ action: 'get_pdf_by_material', materialId });
   if (remote?.found && remote.pdfVault) {
-    const vault = readPdfVaultFallback();
-    vault[materialId] = remote.pdfVault;
-    writePdfVaultFallback(vault);
+    await idbPutPdfVault(materialId, remote.pdfVault);
     return remote.pdfVault;
   }
   const localVault = readPdfVaultFallback();
@@ -822,12 +946,16 @@ export async function getPdfByMaterial(materialId) {
 
 export async function savePdfAnnotations(materialId, annotationsJson) {
   if (!materialId) return;
+  const existingIdb = await idbGetPdfVault(materialId);
   const vault = readPdfVaultFallback();
-  vault[materialId] = {
-    ...(vault[materialId] || { materialId }),
+  const base = existingIdb || vault[materialId] || { materialId };
+  const updated = {
+    ...base,
     annotationsJson,
     updatedAt: new Date().toISOString(),
   };
+  await idbPutPdfVault(materialId, updated);
+  vault[materialId] = { ...updated, pdfBuffer: undefined };
   writePdfVaultFallback(vault);
 
   await postDbGateway({
@@ -868,9 +996,11 @@ export async function saveQuizAttempt({
   studentId = DEFAULT_STUDENT_ID,
   quizId,
   materialId = null,
+  playlistId = null,
   answersTelemetry,
   scorePct,
   aiDiagnosis,
+  weakTopics = [],
 }) {
   const id = generateId('att');
   const record = {
@@ -879,9 +1009,11 @@ export async function saveQuizAttempt({
     studentId,
     quizId,
     materialId,
+    ...(playlistId ? { playlistId } : {}),
     scorePct,
     telemetry: answersTelemetry || {},
     analysisReport: aiDiagnosis || {},
+    weakTopics: Array.isArray(weakTopics) ? weakTopics : [],
     createdAt: new Date().toISOString(),
   };
 
@@ -901,23 +1033,43 @@ export async function listQuizAttempts(studentId = DEFAULT_STUDENT_ID) {
 export async function saveFlashcards(cards) {
   if (!cards || cards.length === 0) return { data: [], source: 'localStorage' };
 
-  const records = cards.map((c) => {
-    const id = generateId('fc');
-    return {
-      _id: id,
-      id,
-      studentId: c.studentId || DEFAULT_STUDENT_ID,
-      materialId: c.materialId || null,
-      sourceSection: c.sourceSection || 'Core Concept Review',
-      pageRef: c.pageRef || 'Pages 1–3',
-      conceptTag: c.conceptTag,
-      frontPrompt: c.frontPrompt,
-      backExplanation: c.backExplanation,
-      srsStage: 0,
-      masteryLevel: 1,
-      nextReviewAt: new Date().toISOString(),
-    };
-  });
+  const records = cards
+    .map((c) => {
+      const id = c.id || generateId('fc');
+      const topic =
+        String(c.topicTitle || c.conceptTag || c.concept_tag || 'Key Topic').trim() ||
+        'Key Topic';
+      const prompt =
+        String(c.frontPrompt || c.front_prompt || c.question || '').trim() ||
+        `Explain the core principles of ${topic}.`;
+      const answer =
+        String(c.backExplanation || c.back_explanation || c.answer || '').trim() ||
+        (Array.isArray(c.summaryPoints) && c.summaryPoints.length > 0
+          ? c.summaryPoints.join(' ')
+          : `Review the key invariants of ${topic}.`);
+
+      return {
+        _id: id,
+        id,
+        studentId: c.studentId || DEFAULT_STUDENT_ID,
+        playlistId: c.playlistId || c.courseId || null,
+        materialId: c.materialId || null,
+        topicTitle: topic,
+        conceptTag: topic,
+        concept_tag: topic,
+        summaryPoints: Array.isArray(c.summaryPoints) ? c.summaryPoints.filter(Boolean) : [],
+        frontPrompt: prompt,
+        front_prompt: prompt,
+        question: prompt,
+        backExplanation: answer,
+        back_explanation: answer,
+        answer,
+        srsStage: Number(c.srsStage ?? 0),
+        masteryLevel: Number(c.masteryLevel ?? 1),
+        nextReviewAt: c.nextReviewAt || new Date().toISOString(),
+      };
+    })
+    .filter((r) => Boolean(r.frontPrompt && r.backExplanation));
 
   const db = readFallbackDb();
   db.flashcards = [...records, ...(db.flashcards || [])];
@@ -925,6 +1077,51 @@ export async function saveFlashcards(cards) {
 
   const remote = await postDbGateway({ action: 'save_flashcards', flashcards: records });
   return { data: records.map(normalizeFlashcard), source: remote ? 'mongodb' : 'localStorage' };
+}
+
+export function buildTopicWiseFlashcardsFromQuestions({
+  questions = [],
+  materialId = null,
+  courseId = null,
+  studentId = DEFAULT_STUDENT_ID,
+  fallbackTitle = 'Course Topic',
+}) {
+  const grouped = new Map();
+  for (const q of Array.isArray(questions) ? questions : []) {
+    const rawConcept = q.metadata?.concept_tag || q.conceptTag || fallbackTitle || 'Topic Summary';
+    const topicTitle = String(rawConcept).replace(/\s*\(Pages?\s*[\d–-]+\)/gi, '').trim() || 'Topic Summary';
+    const existing = grouped.get(topicTitle) || {
+      topicTitle,
+      questions: [],
+      points: [],
+    };
+    if (q.question) existing.questions.push(q.question);
+    const ans =
+      q.options?.[q.correctIndex ?? q.correct_index ?? 1] ||
+      q.metadata?.remediation_hint ||
+      q.explanation;
+    if (ans) existing.points.push(String(ans).trim());
+    grouped.set(topicTitle, existing);
+  }
+
+  return Array.from(grouped.values()).map((grp, idx) => {
+    const uniquePoints = Array.from(new Set(grp.points)).slice(0, 5);
+    const front = grp.questions[0] || `What are the core takeaways for ${grp.topicTitle}?`;
+    const back = uniquePoints[0] || `Master the key architectural trade-offs in ${grp.topicTitle}.`;
+    return {
+      id: `fc-topic-${materialId || 'mat'}-${idx}-${Date.now()}`,
+      studentId,
+      playlistId: courseId,
+      materialId,
+      topicTitle: grp.topicTitle,
+      conceptTag: grp.topicTitle,
+      summaryPoints: uniquePoints,
+      frontPrompt: front,
+      backExplanation: back,
+      srsStage: 0,
+      nextReviewAt: new Date().toISOString(),
+    };
+  });
 }
 
 export async function listFlashcards(studentId = DEFAULT_STUDENT_ID) {
@@ -999,6 +1196,176 @@ export function simulateSrsTimeJump(days, studentId = DEFAULT_STUDENT_ID) {
 export function getQuestionBankCount(materialId) {
   const db = readFallbackDb();
   return (db.questionBank || []).filter((q) => q.materialId === materialId).length;
+}
+
+export function getQuestionBank(materialId) {
+  const db = readFallbackDb();
+  const bankItems = (db.questionBank || []).filter((q) => q.materialId === materialId);
+  if (bankItems.length > 0) return bankItems;
+  const quiz = (db.quizzes || []).find(
+    (q) => q.materialId === materialId || q.material_id === materialId
+  );
+  return Array.isArray(quiz?.questions_json)
+    ? quiz.questions_json
+    : Array.isArray(quiz?.questions)
+    ? quiz.questions
+    : [];
+}
+
+export async function updatePublishedQuizAndMaterial({
+  quizId,
+  materialId,
+  title,
+  description = '',
+  linkedCourseId = '',
+  questions = null,
+}) {
+  const cleanTitle = String(title || '').trim();
+  const db = readFallbackDb();
+
+  if (materialId) {
+    db.materials = (db.materials || []).map((m) =>
+      m._id === materialId || m.id === materialId
+        ? {
+            ...m,
+            title: cleanTitle || m.title,
+            description: description ?? m.description,
+            linkedCourseId: linkedCourseId ?? m.linkedCourseId,
+          }
+        : m
+    );
+  }
+
+  db.quizzes = (db.quizzes || []).map((qz) => {
+    const matches =
+      (quizId && (qz.id === quizId || qz._id === quizId)) ||
+      (materialId && (qz.materialId === materialId || qz.material_id === materialId));
+    if (!matches) return qz;
+    return {
+      ...qz,
+      title: cleanTitle || qz.title,
+      description: description ?? qz.description,
+      linkedCourseId: linkedCourseId ?? qz.linkedCourseId,
+      courses_materials: qz.courses_materials
+        ? {
+            ...qz.courses_materials,
+            title: cleanTitle || qz.courses_materials.title,
+            description: description ?? qz.courses_materials.description,
+          }
+        : qz.courses_materials,
+      ...(Array.isArray(questions)
+        ? { questions, questions_json: questions }
+        : {}),
+    };
+  });
+
+  if (Array.isArray(questions) && materialId) {
+    const others = (db.questionBank || []).filter((q) => q.materialId !== materialId);
+    const updatedForMat = questions.map((q, idx) => ({
+      ...q,
+      id: q.id || `mcq-${materialId}-${idx}`,
+      materialId,
+      options: Array.isArray(q.options) ? q.options.slice(0, 4) : ['', '', '', ''],
+      correctIndex: Number(q.correctIndex ?? 0),
+    }));
+    db.questionBank = [...updatedForMat, ...others];
+  }
+
+  writeFallbackDb(db);
+
+  await postDbGateway({
+    action: 'update_published_quiz',
+    quizId,
+    materialId,
+    title: cleanTitle,
+    description,
+    linkedCourseId,
+    questions,
+  });
+
+  return {
+    ok: true,
+    quizzes: db.quizzes,
+    materials: db.materials,
+  };
+}
+
+export async function renameUploadedPdf({ materialId, newTitle }) {
+  const cleanTitle = String(newTitle || '').trim();
+  if (!materialId || !cleanTitle) return { ok: false };
+
+  const res = await updatePublishedQuizAndMaterial({
+    materialId,
+    title: cleanTitle,
+  });
+
+  // Also sync renamed PDF title into any lecture's attachedPdfs in playlist store
+  try {
+    const raw = localStorage.getItem('cogniraai_playlists_v1');
+    if (raw) {
+      const store = JSON.parse(raw);
+      store.items = (store.items || []).map((it) => {
+        const nextPdfs = (Array.isArray(it.attachedPdfs) ? it.attachedPdfs : []).map((p) =>
+          p.id === materialId ? { ...p, title: cleanTitle } : p
+        );
+        const matchesDirect = it.attached_pdf_id === materialId;
+        return {
+          ...it,
+          ...(nextPdfs.length > 0 ? { attachedPdfs: nextPdfs } : {}),
+          ...(matchesDirect ? { attached_pdf_title: cleanTitle } : {}),
+        };
+      });
+      localStorage.setItem('cogniraai_playlists_v1', JSON.stringify(store));
+    }
+  } catch {
+    // ignore
+  }
+
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('cognira-playlist-updated'));
+  }
+
+  return res;
+}
+
+export function getPublishedQuizAnalytics({ materialId, quizId }) {
+  const db = readFallbackDb();
+  const attempts = (db.attempts || []).filter(
+    (a) =>
+      (quizId && a.quizId === quizId) ||
+      (materialId && (a.materialId === materialId || a.material_id === materialId))
+  );
+  const totalAttempts = attempts.length;
+  if (totalAttempts === 0) {
+    return {
+      totalAttempts: 0,
+      averageScore: null,
+      passRatePct: null,
+      highestConfusionQuestions: [],
+    };
+  }
+  const scores = attempts.map((a) => Math.round(Number(a.scorePercentage ?? 0)));
+  const averageScore = Math.round(scores.reduce((s, v) => s + v, 0) / totalAttempts);
+  const passCount = scores.filter((s) => s > 60).length;
+  const passRatePct = Math.round((passCount / totalAttempts) * 100);
+
+  const confusionCounts = {};
+  for (const att of attempts) {
+    for (const wt of att.weakTopics || []) {
+      confusionCounts[wt] = (confusionCounts[wt] || 0) + 1;
+    }
+  }
+  const highestConfusionQuestions = Object.entries(confusionCounts)
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 4)
+    .map(([topic, count]) => ({ topic, count }));
+
+  return {
+    totalAttempts,
+    averageScore,
+    passRatePct,
+    highestConfusionQuestions,
+  };
 }
 
 export async function saveQuestionBank(materialId, rawQuestions = []) {

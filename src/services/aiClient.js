@@ -94,11 +94,27 @@ export function validateAcademicText(text, maxChars = MAX_ACADEMIC_CHARS) {
 }
 
 /**
- * Document-level educational check: validates only title + first 3,000 chars.
+ * Strip GoalKicker / Free Programming Books disclaimers, copyright lines, and TOC dot-leaders
+ * before educational topic validation or chunking.
+ */
+export function stripBoilerplateText(text = '') {
+  return String(text || '')
+    .replace(/GoalKicker\.com[^\n]*/gi, '')
+    .replace(/Free\s+Programming\s+Books\s+Disclaimer[^\n]*/gi, '')
+    .replace(/This\s+is\s+an\s+unofficial\s+free\s+book[^\n]*/gi, '')
+    .replace(/(?:Copyright|©)\s*\d{4}[^\n]*/gi, '')
+    .replace(/^[^\n]*\.{4,}[^\n]*$/gm, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
+
+/**
+ * Document-level educational check: strips disclaimers/boilerplate first, then validates title + first 3,000 chars.
  * Never rejects large PDFs based on total character length.
  */
 export function validateDocumentTopicOnce({ title = '', extractedText = '' }) {
-  const sample = `${title}\n${String(extractedText).slice(0, MAX_ACADEMIC_CHARS)}`.trim();
+  const cleanedBody = stripBoilerplateText(extractedText);
+  const sample = `${title}\n${cleanedBody.slice(0, MAX_ACADEMIC_CHARS)}`.trim();
   if (!sample) {
     return { valid: false, reason: 'Document appears empty or unreadable.' };
   }
@@ -131,7 +147,7 @@ export function validateCourseworkFile(file) {
     };
   }
 
-  const allowedExtensions = ['.mp4', '.mov', '.pdf', '.pptx', '.txt', '.md'];
+  const allowedExtensions = ['.mp4', '.mov', '.pdf', '.docx', '.pptx', '.txt', '.md'];
   const hasAllowedExt = allowedExtensions.some((ext) => name.endsWith(ext));
   if (!hasAllowedExt) {
     return {
@@ -309,7 +325,7 @@ function getStaticFallbackResponse(action, payload) {
       const questions = concepts.map((concept, idx) => ({
         id: `c${chunkIdx}_q${idx + 1}`,
         pageRef,
-        question: `[${pageRef}] In "${topicTitle}" (${concept}), which architectural choice prevents correctness or latency degradation under high-skew production workloads?`,
+        question: `Regarding ${concept}, which architectural choice prevents correctness or latency degradation under high-skew production workloads?`,
         options: [
           `Bypassing ${concept.toLowerCase()} validation in the hot path to minimize CPU cycles`,
           `Applying ${concept.toLowerCase()} constraints with selective ordering and bounded state transitions`,
@@ -318,8 +334,9 @@ function getStaticFallbackResponse(action, payload) {
         ],
         correct_index: 1,
         metadata: {
-          concept_tag: `${concept} (${pageRef})`,
+          concept_tag: concept,
           subtopic: concept,
+          sourcePageRef: pageRef,
           difficulty_score: 5 + ((chunkIdx + idx) % 4), // 5 to 8
           bloom_level: idx % 2 === 0 ? 'Analyze' : 'Evaluate',
           expected_time_sec: 40 + (idx % 3) * 5,
@@ -328,7 +345,7 @@ function getStaticFallbackResponse(action, payload) {
             '2': `Introduces global contention and tail-latency spikes in ${concept.toLowerCase()}`,
             '3': `Causes stale-state anomalies when ${concept.toLowerCase()} state mutates`,
           },
-          remediation_hint: `Review ${concept} in ${pageRef} of "${topicTitle}" (${snippet ? snippet + '...' : 'core section'}).`,
+          remediation_hint: `Review ${concept} fundamentals and bounded state transitions for high-skew workloads.`,
         },
       }));
 

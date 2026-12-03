@@ -18,6 +18,7 @@ dist-ssr
 __pycache__/
 *.sqlite
 *.db
+.cogniraai-shared-db.json
 uploads/
 
 # Editor directories and files

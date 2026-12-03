@@ -169,7 +169,7 @@ export default function TeacherPlaylistBuilder({ userRole = 'teacher' }) {
         <ListVideo className="w-5 h-5 text-indigo-600 dark:text-indigo-400" />
         <div>
           <h2 className="text-base sm:text-lg font-bold text-slate-900 dark:text-slate-100">
-            Learning Playlists & Module Builder
+            Course Manager &amp; Module Builder
           </h2>
           <p className="text-xs text-slate-500 dark:text-slate-400">
             Create numbered lessons, attach videos & specific PDF chunks, generate topic MCQs, and assign to students.

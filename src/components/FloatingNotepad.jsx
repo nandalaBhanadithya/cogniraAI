@@ -20,12 +20,16 @@ import {
   PenTool,
   Trash2,
   BookmarkPlus,
+  Maximize2,
+  Minimize2,
 } from 'lucide-react';
 import {
   executeAiAction,
   MAX_ACADEMIC_CHARS,
   validateAcademicText,
 } from '../services/aiClient';
+import { DEFAULT_STUDENT_ID } from '../services/dbClient';
+import { getLectureNote, saveLectureNote } from '../services/theaterSync';
 
 const BUBBLE_SIZE = 44;
 const SAFE_MARGIN = 20;
@@ -33,24 +37,31 @@ const SAFE_MARGIN = 20;
 export default function FloatingNotepad({
   isOpen,
   onClose,
+  onRequestOpen,
   currentVideoTime,
   formatTime,
   onJumpToTime,
   activeVideoTitle,
   activeOriginContext = null,
+  originRect = null,
+  originId = null,
+  onDraftStateChange,
   onSaveNoteToDrawer,
+  onSavedNote = null,
   onAiStateUpdate,
   theme = 'light',
   fullscreenHostEl = null,
+  userId = DEFAULT_STUDENT_ID,
+  courseId = 'general',
+  lectureId = 'general',
+  docked = false,
+  onToggleDocked = null,
+  onDraggingChange = null,
+  appendQuoteRequest = null,
 }) {
   const [isBubble, setIsBubble] = useState(false);
   const [opacity, setOpacity] = useState(80); // 5% to 95%
-  const [notes, setNotes] = useState(`# Module 4: Neural Network Optimization Notes
-
-## Key Concepts & Timestamps:
-- [03:15] Gradient descent struggles in ill-conditioned quadratic ravines; eigenvalues of the Hessian determine oscillation frequency.
-- [06:40] Vectorized chain rule requires keeping track of tensor contraction indices.
-- [08:42] Weight decay effectively applies an L2 penalty to keep weights within a stable hypersphere.`);
+  const [notes, setNotes] = useState('');
 
   const [activeTab, setActiveTab] = useState('edit'); // 'edit' | 'preview'
   const [copied, setCopied] = useState(false);
@@ -91,6 +102,74 @@ export default function FloatingNotepad({
   const bubbleStartClient = useRef({ x: 0, y: 0 });
   const bubbleMovedRef = useRef(false);
   const lastActivityRef = useRef(Date.now());
+  const scopeStateRef = useRef({
+    userId,
+    courseId,
+    lectureId,
+    notes: '',
+    strokes: [],
+    dirty: false,
+  });
+
+  useEffect(() => {
+    scopeStateRef.current.notes = notes;
+    scopeStateRef.current.strokes = strokes;
+  }, [notes, strokes]);
+
+  // Strict per-lecture isolation: flush outgoing edits, reset buffer, load incoming scope
+  useEffect(() => {
+    const prev = scopeStateRef.current;
+    const scopeChanged =
+      prev.userId !== userId ||
+      prev.courseId !== courseId ||
+      prev.lectureId !== lectureId;
+
+    if (scopeChanged && prev.dirty) {
+      saveLectureNote({
+        userId: prev.userId || DEFAULT_STUDENT_ID,
+        courseId: prev.courseId || 'general',
+        lectureId: prev.lectureId || 'general',
+        title: activeVideoTitle || 'Lecture Note',
+        content: prev.notes,
+        strokesJson: prev.strokes,
+        timestampLabel: formatTime ? formatTime(currentVideoTime) : '00:00',
+      }).catch(() => {});
+    }
+
+    scopeStateRef.current = {
+      userId,
+      courseId,
+      lectureId,
+      notes: '',
+      strokes: [],
+      dirty: false,
+    };
+    setNotes('');
+    setStrokes([]);
+    setGuardrailAlert(null);
+
+    let active = true;
+    getLectureNote({
+      userId: userId || DEFAULT_STUDENT_ID,
+      courseId: courseId || 'general',
+      lectureId: lectureId || 'general',
+    })
+      .then((record) => {
+        if (!active) return;
+        const nextNotes = record?.content ?? '';
+        const nextStrokes = Array.isArray(record?.strokesJson) ? record.strokesJson : [];
+        scopeStateRef.current.notes = nextNotes;
+        scopeStateRef.current.strokes = nextStrokes;
+        scopeStateRef.current.dirty = false;
+        setNotes(nextNotes);
+        setStrokes(nextStrokes);
+      })
+      .catch(() => {});
+
+    return () => {
+      active = false;
+    };
+  }, [userId, courseId, lectureId]);
 
   const recordActivity = () => {
     lastActivityRef.current = Date.now();
@@ -268,6 +347,7 @@ export default function FloatingNotepad({
     const finished = activeStrokeRef.current;
     activeStrokeRef.current = null;
     if (finished.points.length > 1) {
+      scopeStateRef.current.dirty = true;
       setStrokes((prev) => [...prev, finished]);
     }
     e.currentTarget.releasePointerCapture?.(e.pointerId);
@@ -283,6 +363,19 @@ export default function FloatingNotepad({
       y: e.clientY - position.y,
     };
   };
+
+  useEffect(() => {
+    onDraggingChange?.(isDraggingPanel);
+  }, [isDraggingPanel, onDraggingChange]);
+
+  useEffect(() => {
+    if (!appendQuoteRequest?.text) return;
+    setNotes((prev) => {
+      const next = prev ? `${prev}\n${appendQuoteRequest.text}` : appendQuoteRequest.text;
+      return next.slice(0, MAX_ACADEMIC_CHARS);
+    });
+    setIsBubble(false);
+  }, [appendQuoteRequest?.id]);
 
   useEffect(() => {
     if (!isDraggingPanel) return;
@@ -355,6 +448,7 @@ export default function FloatingNotepad({
         );
         setPosition({ x: expandX, y: expandY });
         setIsBubble(false);
+        onRequestOpen?.();
         recordActivity();
       } else {
         const finalX = Math.max(
@@ -377,14 +471,52 @@ export default function FloatingNotepad({
     };
   }, [isDraggingBubble, bubblePos, fullscreenHostEl, snapToNearestCorner]);
 
+  const isFullscreenVideo = Boolean(fullscreenHostEl);
+
+  // Sync bubble lifecycle strictly to Fullscreen Video Mode
+  useEffect(() => {
+    if (fullscreenHostEl) {
+      setIsBubble(true);
+    } else {
+      setIsBubble(false);
+    }
+  }, [fullscreenHostEl]);
+
+  // Anchor expanded panel position near originRect when opened outside fullscreen
+  useEffect(() => {
+    if (!isOpen || fullscreenHostEl || !originRect || typeof window === 'undefined') return;
+    const panelW = Math.min(440, window.innerWidth * 0.9);
+    const panelH = 540;
+    const targetX = Math.max(
+      16,
+      Math.min(window.innerWidth - panelW - 16, originRect.right - panelW)
+    );
+    const targetY = Math.max(
+      64,
+      Math.min(window.innerHeight - panelH - 16, originRect.bottom + 10)
+    );
+    setPosition({ x: targetX, y: targetY });
+  }, [isOpen, originRect, originId, fullscreenHostEl]);
+
+  // Notify parent when draft notes/strokes exist
+  useEffect(() => {
+    onDraftStateChange?.(Boolean(notes?.trim() || strokes.length > 0));
+  }, [notes, strokes.length, onDraftStateChange]);
+
   const handleMinimizeToBubble = () => {
-    setIsBubble(true);
-    snapToNearestCorner(position.x, position.y);
+    if (isFullscreenVideo) {
+      setIsBubble(true);
+      snapToNearestCorner(position.x, position.y);
+      return;
+    }
+    onDraftStateChange?.(Boolean(notes?.trim() || strokes.length > 0));
+    onClose?.();
   };
 
   const handleNotesChange = (val) => {
     recordActivity();
     captureOriginIfNeeded();
+    scopeStateRef.current.dirty = true;
     if (val.length > MAX_ACADEMIC_CHARS) {
       setGuardrailAlert('Only educational coursework text is permitted (max 3,000 chars).');
       setNotes(val.slice(0, MAX_ACADEMIC_CHARS));
@@ -439,11 +571,10 @@ export default function FloatingNotepad({
   };
 
   const handleSaveToDrawer = async () => {
-    if (!onSaveNoteToDrawer) return;
     const tsMatches = Array.from(notes.matchAll(/\[(\d{1,2}:\d{2})\]/g)).map((m) => m[1]);
     const origin = capturedOrigin || activeOriginContext || {
       sourceType: 'video',
-      materialId: 'vid-1',
+      materialId: lectureId || 'vid-1',
       title: activeVideoTitle || 'Lecture Notes',
       startTimestamp: currentVideoTime,
       startPage: null,
@@ -454,13 +585,30 @@ export default function FloatingNotepad({
       ?.replace(/^#+\s*/, '')
       .trim();
 
-    await onSaveNoteToDrawer({
-      title: firstHeading || origin.title || 'Study Note',
-      typedText: notes,
+    const savedTitle = firstHeading || origin.title || activeVideoTitle || 'Lecture Note';
+    const tsLabel = formatTime ? formatTime(currentVideoTime) : '00:00';
+
+    const savedRecord = await saveLectureNote({
+      userId: userId || DEFAULT_STUDENT_ID,
+      courseId: courseId || 'general',
+      lectureId: lectureId || 'general',
+      title: savedTitle,
+      content: notes,
       strokesJson: strokes,
-      originContext: origin,
-      timestamps: Array.from(new Set(tsMatches)),
+      timestampLabel: tsMatches[0] || tsLabel,
     });
+    scopeStateRef.current.dirty = false;
+    onSavedNote?.(savedRecord);
+
+    if (onSaveNoteToDrawer) {
+      await onSaveNoteToDrawer({
+        title: savedTitle,
+        typedText: notes,
+        strokesJson: strokes,
+        originContext: origin,
+        timestamps: Array.from(new Set(tsMatches)),
+      });
+    }
     setSavedToast(true);
     setTimeout(() => setSavedToast(false), 2500);
   };
@@ -488,7 +636,12 @@ export default function FloatingNotepad({
     URL.revokeObjectURL(url);
   };
 
-  if (!isOpen) return null;
+  // Outside Fullscreen Video Mode: never render floating bubble when closed
+  if (!isFullscreenVideo && !isOpen) return null;
+  if (!isFullscreenVideo && isBubble) return null;
+
+  const isDockedInline = Boolean(docked && !isFullscreenVideo);
+  const showBubbleView = isFullscreenVideo && (isBubble || !isOpen);
 
   // Smooth 5%–20% Translucent-to-Transparent Interpolation & Opposite-Contrast Engine
   const alpha = opacity / 100;
@@ -561,8 +714,15 @@ export default function FloatingNotepad({
     );
   };
 
-  const notepadNode = isBubble ? (
+  const computedTransformOrigin = originRect
+    ? `${Math.round(originRect.left + originRect.width / 2 - position.x)}px ${Math.round(
+        originRect.top + originRect.height / 2 - position.y
+      )}px`
+    : 'top right';
+
+  const notepadNode = showBubbleView ? (
     <div
+      data-testid="fullscreen-notepad-bubble"
       onPointerDown={handleBubblePointerDown}
       style={{
         left: `${bubblePos.x}px`,
@@ -571,7 +731,7 @@ export default function FloatingNotepad({
         height: `${BUBBLE_SIZE}px`,
       }}
       title="Drag to any corner or click to open Study Notepad"
-      className={`fixed z-50 rounded-full backdrop-blur-md shadow-lg border flex items-center justify-center cursor-grab active:cursor-grabbing select-none ${
+      className={`fixed z-[70] rounded-full backdrop-blur-md shadow-lg border flex items-center justify-center cursor-grab active:cursor-grabbing select-none ${
         useDarkSurface
           ? 'bg-slate-900/75 border-slate-400/30 text-white'
           : 'bg-white/80 border-slate-300/80 text-slate-900'
@@ -583,10 +743,17 @@ export default function FloatingNotepad({
   ) : (
     <div
       ref={dragRef}
+      data-testid="floating-notepad-panel"
+      data-notepad-mode={isDockedInline ? 'docked' : 'floating'}
       onMouseMove={recordActivity}
       style={{
-        left: `${position.x}px`,
-        top: `${position.y}px`,
+        ...(isDockedInline
+          ? {}
+          : {
+              left: `${position.x}px`,
+              top: `${position.y}px`,
+              transformOrigin: computedTransformOrigin,
+            }),
         backgroundColor: bgColor,
         backdropFilter: `blur(${blurPx.toFixed(1)}px)`,
         WebkitBackdropFilter: `blur(${blurPx.toFixed(1)}px)`,
@@ -596,29 +763,35 @@ export default function FloatingNotepad({
         transition:
           'background-color 250ms ease, backdrop-filter 250ms ease, border-color 250ms ease, box-shadow 250ms ease, color 200ms ease',
       }}
-      className="fixed z-50 w-[90vw] sm:w-[440px] h-[540px] rounded-2xl border flex flex-col overflow-hidden"
+      className={
+        isDockedInline
+          ? 'w-full h-[460px] rounded-3xl border flex flex-col overflow-hidden'
+          : 'fixed z-[70] w-[90vw] sm:w-[440px] h-[540px] rounded-2xl border flex flex-col overflow-hidden animate-in zoom-in-95 fade-in duration-200'
+      }
     >
       {/* Header / Drag Handle */}
       <div
-        onMouseDown={handlePanelMouseDown}
+        onMouseDown={isDockedInline ? undefined : handlePanelMouseDown}
         style={{
           backgroundColor: headerBg,
           borderColor,
           transition: 'background-color 250ms ease, border-color 250ms ease',
         }}
-        className="flex items-center justify-between px-3.5 py-2.5 border-b cursor-move select-none"
+        className={`flex items-center justify-between px-3.5 py-2.5 border-b select-none ${
+          isDockedInline ? '' : 'cursor-move'
+        }`}
       >
-        <div className="flex items-center space-x-2">
-          <GripHorizontal className={`w-4 h-4 ${mutedTextClass}`} />
-          <div className="w-6 h-6 rounded-lg bg-indigo-600 text-white flex items-center justify-center">
+        <div className="flex items-center space-x-2 min-w-0">
+          {!isDockedInline && <GripHorizontal className={`w-4 h-4 ${mutedTextClass} shrink-0`} />}
+          <div className="w-6 h-6 rounded-lg bg-indigo-600 text-white flex items-center justify-center shrink-0">
             <FileText className="w-3.5 h-3.5" />
           </div>
-          <span className={`text-xs font-bold tracking-tight ${textShadowClass}`}>
-            Study Notepad
+          <span className={`text-xs font-bold tracking-tight truncate ${textShadowClass}`}>
+            {activeVideoTitle ? `Notes — ${activeVideoTitle}` : 'Study Notepad'}
           </span>
         </div>
 
-        <div className="flex items-center space-x-1">
+        <div className="flex items-center space-x-1 shrink-0">
           <button
             type="button"
             onClick={handlePinTimestamp}
@@ -629,6 +802,27 @@ export default function FloatingNotepad({
             <span>+ Pin [{formatTime(currentVideoTime)}]</span>
           </button>
 
+          {onToggleDocked && !isFullscreenVideo && (
+            <button
+              type="button"
+              onClick={onToggleDocked}
+              aria-label={isDockedInline ? 'Float Note Taker' : 'Dock Note Taker'}
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-slate-800/80 hover:bg-slate-700 text-slate-200 text-[11px] font-bold transition-colors cursor-pointer"
+            >
+              {isDockedInline ? (
+                <>
+                  <Maximize2 className="w-3 h-3 text-indigo-400" />
+                  <span>Float</span>
+                </>
+              ) : (
+                <>
+                  <Minimize2 className="w-3 h-3 text-indigo-400" />
+                  <span>Dock</span>
+                </>
+              )}
+            </button>
+          )}
+
           <button
             type="button"
             onClick={() => setShowSettings(!showSettings)}
@@ -638,23 +832,27 @@ export default function FloatingNotepad({
             <Sliders className="w-3.5 h-3.5" />
           </button>
 
-          <button
-            type="button"
-            onClick={handleMinimizeToBubble}
-            className={`p-1 rounded-lg hover:bg-slate-500/20 transition-colors cursor-pointer ${mutedTextClass}`}
-            title="Minimize to Corner Bubble"
-          >
-            <Minus className="w-3.5 h-3.5" />
-          </button>
+          {!isDockedInline && (
+            <>
+              <button
+                type="button"
+                onClick={handleMinimizeToBubble}
+                className={`p-1 rounded-lg hover:bg-slate-500/20 transition-colors cursor-pointer ${mutedTextClass}`}
+                title={isFullscreenVideo ? 'Minimize to Corner Bubble' : 'Minimize to Notes Button'}
+              >
+                <Minus className="w-3.5 h-3.5" />
+              </button>
 
-          <button
-            type="button"
-            onClick={onClose}
-            className={`p-1 rounded-lg hover:text-red-500 hover:bg-red-500/15 transition-colors cursor-pointer ${mutedTextClass}`}
-            title="Close Notepad"
-          >
-            <X className="w-3.5 h-3.5" />
-          </button>
+              <button
+                type="button"
+                onClick={onClose}
+                className={`p-1 rounded-lg hover:text-red-500 hover:bg-red-500/15 transition-colors cursor-pointer ${mutedTextClass}`}
+                title="Close Notepad"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </>
+          )}
         </div>
       </div>
 

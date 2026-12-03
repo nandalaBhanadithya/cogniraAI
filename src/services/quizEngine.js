@@ -1,4 +1,5 @@
 // src/services/quizEngine.js
+import { sanitizeStudyText } from '../utils/sanitizeStudyText';
 
 export const MAX_PDF_BANK_CHARS = 36000;
 export const DEFAULT_CHUNK_SIZE = 9500;
@@ -398,4 +399,12 @@ export function evaluateQuizTelemetry({ questions = [], answers = {}, telemetry 
     missedDiagnoses,
     itemResults,
   };
+}
+
+/**
+ * Strips internal RAG/chunking metadata (PDF filenames, page numbers, concept section counts,
+ * and chunk IDs) from student-facing quiz stems, options, and explanations.
+ */
+export function stripQuizMetadata(text = '') {
+  return sanitizeStudyText(text);
 }

@@ -1,391 +1,590 @@
 // src/components/AdminOps.jsx
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
-  Users,
-  TrendingUp,
-  Award,
-  Calendar,
-  Send,
+  ShieldCheck,
+  UserPlus,
   Search,
-  Copy,
-  Sparkles,
   CheckCircle2,
-  Clock,
-  Star,
-  ArrowUpRight,
-  Mail,
-  Smartphone,
+  XCircle,
+  Ban,
+  RotateCcw,
+  Copy,
   Check,
-  AlertTriangle,
-  Loader2,
+  Clock,
+  KeyRound,
+  Lock,
+  X,
 } from 'lucide-react';
 import {
-  executeAiAction,
-  MAX_ACADEMIC_CHARS,
-  validateAcademicText,
-} from '../services/aiClient';
+  fetchAllUsers,
+  listAllUsers,
+  approveUser,
+  rejectUser,
+  createUserWithTempPassword,
+  suspendUser,
+  reactivateUser,
+} from '../services/authService';
+import {
+  listEnrollmentRequests,
+  approveEnrollmentRequest,
+  rejectEnrollmentRequest,
+} from '../services/assignmentService';
 
-export default function AdminOps({
-  adminKpis,
-  adminSeminars,
-  onTriggerSeminarReminders,
-  historicalRecords,
-  onCloneHistoricalSeminar,
-  onAiStateUpdate,
-}) {
+function generateTempPassword() {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789!@#$';
+  let out = '';
+  for (let i = 0; i < 10; i++) {
+    out += chars[Math.floor(Math.random() * chars.length)];
+  }
+  return out;
+}
+
+export default function AdminOps() {
+  const [users, setUsers] = useState(() => {
+    try {
+      return listAllUsers();
+    } catch {
+      return [];
+    }
+  });
+  const [enrollmentRequests, setEnrollmentRequests] = useState([]);
+
+  useEffect(() => {
+    let active = true;
+    fetchAllUsers()
+      .then((list) => {
+        if (active && Array.isArray(list)) setUsers(list);
+      })
+      .catch(() => {});
+    listEnrollmentRequests({ status: 'requested' })
+      .then((reqs) => {
+        if (active && Array.isArray(reqs)) setEnrollmentRequests(reqs);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
   const [searchQuery, setSearchQuery] = useState('');
-  const [selectedTag, setSelectedTag] = useState('All');
-  const [toastMessage, setToastMessage] = useState(null);
-  const [guardrailAlert, setGuardrailAlert] = useState(null);
-  const [aiSearchSummary, setAiSearchSummary] = useState(null);
-  const [isSearchingAi, setIsSearchingAi] = useState(false);
+  const [toast, setToast] = useState('');
 
-  const tagsList = ['All', 'RAG', 'AI Workshop', 'Fine-Tuning', 'Agents', 'Red Teaming'];
+  // Create User Modal State
+  const [showCreateModal, setShowCreateModal] = useState(false);
+  const [newName, setNewName] = useState('');
+  const [newEmail, setNewEmail] = useState('');
+  const [newRole, setNewRole] = useState('student');
+  const [tempPassword, setTempPassword] = useState(() => generateTempPassword());
+  const [createdCredentials, setCreatedCredentials] = useState(null);
+  const [copiedCreds, setCopiedCreds] = useState(false);
+  const [formError, setFormError] = useState('');
 
-  const handleAiSearch = async () => {
-    if (!searchQuery.trim()) return;
-    setIsSearchingAi(true);
-    setGuardrailAlert(null);
-    const result = await executeAiAction('admin_search', { query: searchQuery });
-    setIsSearchingAi(false);
+  // Suspension Modal State
+  const [suspendTarget, setSuspendTarget] = useState(null);
+  const [suspendReason, setSuspendReason] = useState('');
+  const [suspendError, setSuspendError] = useState('');
 
-    if (result?.quota && onAiStateUpdate) {
-      onAiStateUpdate({
-        tier: result.tier,
-        tierLabel: result.tierLabel,
-        quota: result.quota,
-      });
-    }
-
-    if (result?.blocked) {
-      setGuardrailAlert(result.reason);
-      return;
-    }
-
-    setAiSearchSummary(result.executiveSummary);
+  const showToast = (msg) => {
+    setToast(msg);
+    setTimeout(() => setToast(''), 3000);
   };
 
-  const filteredRecords = historicalRecords.filter((rec) => {
-    const query = searchQuery.toLowerCase().trim();
-    const matchesQuery =
-      !query ||
-      rec.title.toLowerCase().includes(query) ||
-      rec.curriculumSummary.toLowerCase().includes(query) ||
-      rec.speakers.toLowerCase().includes(query) ||
-      rec.tags.some((t) => t.toLowerCase().includes(query));
-
-    const matchesTag =
-      selectedTag === 'All' ||
-      rec.tags.some((t) => t.toLowerCase() === selectedTag.toLowerCase());
-
-    return matchesQuery && matchesTag;
+  const pendingUsers = users.filter((u) => u.status === 'pending');
+  const filteredDirectory = users.filter((u) => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return true;
+    return (
+      u.name.toLowerCase().includes(q) ||
+      u.email.toLowerCase().includes(q) ||
+      u.role.toLowerCase().includes(q) ||
+      u.status.toLowerCase().includes(q)
+    );
   });
 
-  const handleTriggerReminders = (seminarId) => {
-    onTriggerSeminarReminders(seminarId);
-    setToastMessage('AI Reminders Dispatched to 340 Enrolled Students');
-    setTimeout(() => setToastMessage(null), 4000);
+  const handleApprove = async (userId, name) => {
+    const updated = await approveUser(userId);
+    setUsers(updated);
+    showToast(`Approved access for ${name}.`);
   };
 
-  const handleClone = (record) => {
-    onCloneHistoricalSeminar(record);
-    setToastMessage(`Cloned "${record.title}" and ${record.inviteCount} student invites.`);
-    setTimeout(() => setToastMessage(null), 4000);
+  const handleReject = async (userId, name) => {
+    const updated = await rejectUser(userId);
+    setUsers(updated);
+    showToast(`Rejected access request for ${name}.`);
+  };
+
+  const handleCreateUser = async (e) => {
+    e.preventDefault();
+    setFormError('');
+    const res = await createUserWithTempPassword({
+      name: newName,
+      email: newEmail,
+      role: newRole,
+      tempPassword,
+    });
+    if (!res.ok) {
+      setFormError(res.error || 'Could not create user.');
+      return;
+    }
+    setUsers(res.users);
+    setCreatedCredentials({
+      name: res.user.name,
+      email: res.user.email,
+      role: res.user.role,
+      tempPassword,
+    });
+    setNewName('');
+    setNewEmail('');
+  };
+
+  const handleCopyCredentials = () => {
+    if (!createdCredentials) return;
+    const text = `cogniraAI Credentials\nName: ${createdCredentials.name}\nEmail: ${createdCredentials.email}\nRole: ${createdCredentials.role}\nTemporary Password: ${createdCredentials.tempPassword}\n(Password change required on first login)`;
+    navigator.clipboard?.writeText(text).catch(() => {});
+    setCopiedCreds(true);
+    setTimeout(() => setCopiedCreds(false), 2000);
+  };
+
+  const handleConfirmSuspend = async (e) => {
+    e.preventDefault();
+    setSuspendError('');
+    if (!suspendTarget) return;
+    const res = await suspendUser(suspendTarget.id, suspendReason);
+    if (!res.ok) {
+      setSuspendError(res.error || 'Could not suspend user.');
+      return;
+    }
+    setUsers(res.users);
+    showToast(`Suspended ${suspendTarget.name}.`);
+    setSuspendTarget(null);
+    setSuspendReason('');
+  };
+
+  const handleReactivate = async (user) => {
+    const res = await reactivateUser(user.id);
+    if (res.ok) {
+      setUsers(res.users);
+      showToast(`Reactivated ${user.name}.`);
+    }
   };
 
   return (
-    <div className="space-y-6 animate-in fade-in duration-200">
-      {toastMessage && (
-        <div className="fixed top-20 right-6 z-50 bg-slate-900 dark:bg-slate-800 text-white px-5 py-3 rounded-2xl shadow-xl flex items-center space-x-3 border border-slate-700">
-          <Check className="w-4 h-4 text-emerald-400" />
-          <span className="text-xs font-semibold">{toastMessage}</span>
+    <div className="max-w-7xl mx-auto px-4 sm:px-6 py-6 space-y-6 text-slate-100">
+      {toast && (
+        <div
+          role="status"
+          className="fixed top-16 right-6 z-50 bg-slate-900 border border-indigo-500/40 text-slate-100 px-4 py-2.5 rounded-2xl shadow-xl text-xs font-semibold flex items-center gap-2"
+        >
+          <CheckCircle2 className="w-4 h-4 text-emerald-400" />
+          <span>{toast}</span>
         </div>
       )}
 
-      {/* Calm Header */}
-      <div className="bg-white dark:bg-slate-900 rounded-3xl p-6 border border-slate-200 dark:border-slate-800">
-        <p className="text-xs font-semibold text-indigo-600 dark:text-indigo-400 mb-1">
-          Operations Overview
-        </p>
-        <h1 className="text-xl sm:text-2xl font-extrabold text-slate-900 dark:text-slate-100 tracking-tight">
-          Admin & Management Ops
-        </h1>
-        <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 mt-1">
-          Cohort outcomes, seminar reminders, and past workshop archives.
-        </p>
+      {/* Header */}
+      <div className="bg-slate-900 border border-slate-800 rounded-3xl p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div className="space-y-1">
+          <div className="inline-flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-indigo-400">
+            <ShieldCheck className="w-4 h-4" />
+            <span>Admin User Governance Console</span>
+          </div>
+          <h1 className="text-xl font-extrabold text-slate-100">
+            Access Control, Approvals &amp; Provisioning
+          </h1>
+          <p className="text-xs text-slate-400 flex items-center gap-1.5">
+            <Lock className="w-3.5 h-3.5 text-emerald-400" />
+            <span>
+              Integrity Lock: Student growth %, passive completion, and quiz mastery telemetry are read-only and cannot be modified by Admins.
+            </span>
+          </p>
+        </div>
+
+        <button
+          type="button"
+          onClick={() => {
+            setCreatedCredentials(null);
+            setFormError('');
+            setTempPassword(generateTempPassword());
+            setShowCreateModal(true);
+          }}
+          className="shrink-0 inline-flex items-center gap-2 px-4 py-2.5 rounded-2xl bg-indigo-500 hover:bg-indigo-600 text-white text-xs font-bold transition-colors cursor-pointer"
+        >
+          <UserPlus className="w-4 h-4" />
+          <span>Create User</span>
+        </button>
       </div>
 
-      {/* Executive KPIs */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-6">
-        <div className="bg-white dark:bg-slate-900 rounded-3xl p-6 border border-slate-200 dark:border-slate-800 space-y-2">
-          <div className="flex items-center justify-between text-xs font-semibold text-slate-500 dark:text-slate-400">
-            <span>Active Learners</span>
-            <Users className="w-4 h-4 text-indigo-500" />
-          </div>
-          <div className="flex items-baseline space-x-2">
-            <span className="text-2xl font-extrabold text-slate-900 dark:text-slate-100">
-              {adminKpis.activeLearners}
-            </span>
-            <span className="text-xs font-semibold text-emerald-600 dark:text-emerald-400">
-              {adminKpis.activeLearnersGrowth}
-            </span>
+      {/* Pending Access Requests Queue */}
+      <section className="bg-slate-900 border border-slate-800 rounded-3xl p-6 space-y-4">
+        <div className="flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            <Clock className="w-4 h-4 text-amber-400" />
+            <h2 className="text-sm sm:text-base font-bold text-slate-100">
+              Pending Access Requests ({pendingUsers.length})
+            </h2>
           </div>
         </div>
 
-        <div className="bg-white dark:bg-slate-900 rounded-3xl p-6 border border-slate-200 dark:border-slate-800 space-y-2">
-          <div className="flex items-center justify-between text-xs font-semibold text-slate-500 dark:text-slate-400">
-            <span>Completion Rate</span>
-            <Award className="w-4 h-4 text-emerald-500" />
+        {pendingUsers.length === 0 ? (
+          <div className="p-5 rounded-2xl bg-slate-950/60 border border-slate-800 text-xs text-slate-400">
+            No pending access requests at this time.
           </div>
-          <div className="flex items-baseline space-x-2">
-            <span className="text-2xl font-extrabold text-slate-900 dark:text-slate-100">
-              {adminKpis.completionRate}
-            </span>
-            <span className="text-xs font-semibold text-emerald-600 dark:text-emerald-400">
-              {adminKpis.completionRateGrowth}
-            </span>
-          </div>
-        </div>
-
-        <div className="bg-white dark:bg-slate-900 rounded-3xl p-6 border border-slate-200 dark:border-slate-800 space-y-2">
-          <div className="flex items-center justify-between text-xs font-semibold text-slate-500 dark:text-slate-400">
-            <span>Avg. Score Lift</span>
-            <ArrowUpRight className="w-4 h-4 text-indigo-500" />
-          </div>
-          <div className="flex items-baseline space-x-2">
-            <span className="text-2xl font-extrabold text-indigo-600 dark:text-indigo-400">
-              {adminKpis.avgScoreLift}
-            </span>
-            <span className="text-xs text-slate-500 dark:text-slate-400">after review</span>
-          </div>
-        </div>
-
-        <div className="bg-white dark:bg-slate-900 rounded-3xl p-6 border border-slate-200 dark:border-slate-800 space-y-2">
-          <div className="flex items-center justify-between text-xs font-semibold text-slate-500 dark:text-slate-400">
-            <span>Upcoming Seminars</span>
-            <Calendar className="w-4 h-4 text-purple-500" />
-          </div>
-          <div className="flex items-baseline space-x-2">
-            <span className="text-2xl font-extrabold text-slate-900 dark:text-slate-100">
-              {adminKpis.upcomingSeminars}
-            </span>
-            <span className="text-xs text-slate-500 dark:text-slate-400">scheduled</span>
-          </div>
-        </div>
-      </div>
-
-      {/* Scheduled Seminars */}
-      <div className="bg-white dark:bg-slate-900 rounded-3xl p-6 border border-slate-200 dark:border-slate-800 space-y-5">
-        <h2 className="text-base sm:text-lg font-bold text-slate-900 dark:text-slate-100">
-          Scheduled Seminars
-        </h2>
-
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-          {adminSeminars.map((sem) => (
-            <div
-              key={sem.id}
-              className="p-5 rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-800/40 space-y-4"
-            >
-              <div className="flex items-start justify-between gap-2">
-                <div>
-                  <h3 className="text-sm sm:text-base font-bold text-slate-900 dark:text-slate-100">
-                    {sem.title}
-                  </h3>
-                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                    {sem.datetime} • {sem.speaker}
+        ) : (
+          <div className="space-y-3">
+            {pendingUsers.map((u) => (
+              <div
+                key={u.id}
+                className="p-4 rounded-2xl bg-slate-950/70 border border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-4"
+              >
+                <div className="space-y-1">
+                  <div className="flex items-center gap-2">
+                    <span className="text-sm font-bold text-slate-100">{u.name}</span>
+                    <span className="px-2 py-0.5 rounded-full text-[10px] font-bold uppercase bg-indigo-500/15 text-indigo-300 border border-indigo-500/30">
+                      {u.role}
+                    </span>
+                  </div>
+                  <p className="text-xs text-slate-400">
+                    {u.email} • Requested {new Date(u.createdAt).toLocaleString()}
                   </p>
                 </div>
-                <span
-                  className={`shrink-0 text-[11px] font-semibold px-2.5 py-0.5 rounded-full ${
-                    sem.remindersDispatched
-                      ? 'bg-emerald-100 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-300'
-                      : 'bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300'
-                  }`}
-                >
-                  {sem.remindersDispatched ? 'Dispatched' : 'Scheduled'}
-                </span>
-              </div>
 
-              {sem.remindersDispatched ? (
-                <div className="p-3 bg-white dark:bg-slate-900 rounded-xl border border-emerald-200 dark:border-emerald-800 space-y-2">
-                  <div className="flex items-center space-x-2 text-xs font-bold text-emerald-700 dark:text-emerald-400">
-                    <CheckCircle2 className="w-4 h-4" />
-                    <span>AI Reminders Dispatched to {sem.enrolledCount} Enrolled Students</span>
-                  </div>
-                  <div className="flex items-center space-x-4 text-[11px] text-slate-600 dark:text-slate-400">
-                    <span className="flex items-center space-x-1">
-                      <Mail className="w-3.5 h-3.5" />
-                      <span>Email: {sem.dispatchedDetails?.email || 340}</span>
-                    </span>
-                    <span className="flex items-center space-x-1">
-                      <Smartphone className="w-3.5 h-3.5" />
-                      <span>Push: {sem.dispatchedDetails?.whatsapp || 318}</span>
-                    </span>
-                  </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => handleApprove(u.id, u.name)}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 text-emerald-300 text-xs font-bold cursor-pointer"
+                  >
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    <span>Approve</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleReject(u.id, u.name)}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-rose-300 text-xs font-bold cursor-pointer"
+                  >
+                    <XCircle className="w-3.5 h-3.5" />
+                    <span>Reject</span>
+                  </button>
                 </div>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => handleTriggerReminders(sem.id)}
-                  className="w-full inline-flex items-center justify-center space-x-2 px-4 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-semibold text-xs cursor-pointer"
-                >
-                  <Send className="w-3.5 h-3.5" />
-                  <span>Trigger AI Seminar Reminders ({sem.enrolledCount})</span>
-                </button>
-              )}
-            </div>
-          ))}
-        </div>
-      </div>
-
-      {/* Similar Past Records */}
-      <div className="bg-white dark:bg-slate-900 rounded-3xl p-6 border border-slate-200 dark:border-slate-800 space-y-5">
-        <div className="flex items-center justify-between">
-          <h2 className="text-base sm:text-lg font-bold text-slate-900 dark:text-slate-100">
-            Past Seminar Records
-          </h2>
-          <span className="text-xs text-slate-500 dark:text-slate-400">
-            {filteredRecords.length} records
-          </span>
-        </div>
-
-        {guardrailAlert && (
-          <div className="p-3.5 rounded-2xl bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800 flex items-center justify-between text-xs text-amber-900 dark:text-amber-200">
-            <div className="flex items-center space-x-2 font-semibold">
-              <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
-              <span>{guardrailAlert}</span>
-            </div>
-            <button
-              type="button"
-              onClick={() => setGuardrailAlert(null)}
-              className="font-bold ml-3 cursor-pointer"
-            >
-              ✕
-            </button>
-          </div>
-        )}
-
-        <div className="space-y-3">
-          <div className="flex items-center space-x-2">
-            <div className="relative flex-1">
-              <Search className="absolute left-4 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
-              <input
-                type="text"
-                value={searchQuery}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') handleAiSearch();
-                }}
-                onChange={(e) => {
-                  const val = e.target.value;
-                  if (val.length > MAX_ACADEMIC_CHARS) {
-                    setGuardrailAlert('Search query is limited to 3,000 characters.');
-                    setSearchQuery(val.slice(0, MAX_ACADEMIC_CHARS));
-                  } else {
-                    const check = validateAcademicText(val);
-                    if (val && !check.valid && check.guardrailTriggered) {
-                      setGuardrailAlert(check.reason);
-                    } else {
-                      setGuardrailAlert(null);
-                    }
-                    setSearchQuery(val);
-                  }
-                }}
-                placeholder="Search past workshops (e.g. 'RAG', 'AI Workshop', 'Fine-Tuning')..."
-                className="w-full pl-11 pr-16 py-3 rounded-2xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 text-xs sm:text-sm text-slate-800 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500"
-              />
-              {searchQuery && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSearchQuery('');
-                    setAiSearchSummary(null);
-                    setGuardrailAlert(null);
-                  }}
-                  className="absolute right-4 top-1/2 -translate-y-1/2 text-xs text-slate-400 hover:text-slate-600 font-semibold cursor-pointer"
-                >
-                  Clear
-                </button>
-              )}
-            </div>
-            <button
-              type="button"
-              onClick={handleAiSearch}
-              disabled={isSearchingAi || !searchQuery.trim()}
-              className="shrink-0 inline-flex items-center space-x-1.5 px-4 py-3 rounded-2xl bg-indigo-600 hover:bg-indigo-700 text-white font-semibold text-xs cursor-pointer disabled:opacity-50"
-            >
-              {isSearchingAi ? (
-                <Loader2 className="w-4 h-4 animate-spin" />
-              ) : (
-                <Sparkles className="w-4 h-4" />
-              )}
-              <span>Search</span>
-            </button>
-          </div>
-
-          {aiSearchSummary && (
-            <div className="p-3 rounded-2xl bg-indigo-50/70 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-800 text-xs text-slate-700 dark:text-slate-200">
-              {aiSearchSummary}
-            </div>
-          )}
-
-          <div className="flex flex-wrap items-center gap-2">
-            {tagsList.map((tag) => (
-              <button
-                key={tag}
-                type="button"
-                onClick={() => {
-                  setSelectedTag(tag);
-                  setSearchQuery(tag === 'All' ? '' : tag);
-                }}
-                className={`px-3 py-1 rounded-xl text-xs font-semibold cursor-pointer ${
-                  selectedTag === tag
-                    ? 'bg-indigo-600 text-white'
-                    : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300'
-                }`}
-              >
-                {tag}
-              </button>
+              </div>
             ))}
           </div>
+        )}
+      </section>
+
+      {/* Course Enrollment Requests Queue */}
+      {enrollmentRequests.length > 0 && (
+        <section className="bg-slate-900 border border-slate-800 rounded-3xl p-6 space-y-4">
+          <h2 className="text-sm sm:text-base font-bold text-slate-100">
+            Course Enrollment Requests ({enrollmentRequests.length})
+          </h2>
+          <div className="space-y-3">
+            {enrollmentRequests.map((req) => (
+              <div
+                key={req.id}
+                className="p-4 rounded-2xl bg-slate-950/70 border border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs"
+              >
+                <div>
+                  <p className="font-bold text-slate-100">
+                    {req.studentName} <span className="text-slate-400 font-normal">({req.studentEmail})</span>
+                  </p>
+                  <p className="text-indigo-400 font-semibold mt-0.5">
+                    Requested Course: {req.courseTitle}
+                  </p>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await approveEnrollmentRequest({ requestId: req.id, approvedBy: 'Admin' });
+                      setEnrollmentRequests((prev) => prev.filter((r) => r.id !== req.id));
+                      showToast(`Approved & assigned ${req.courseTitle} to ${req.studentName}.`);
+                    }}
+                    className="px-3.5 py-2 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 text-emerald-300 font-bold cursor-pointer"
+                  >
+                    Approve &amp; Assign
+                  </button>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await rejectEnrollmentRequest({ requestId: req.id });
+                      setEnrollmentRequests((prev) => prev.filter((r) => r.id !== req.id));
+                    }}
+                    className="px-3.5 py-2 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-rose-300 font-bold cursor-pointer"
+                  >
+                    Reject
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+
+      {/* User Directory & Account Suspension */}
+      <section className="bg-slate-900 border border-slate-800 rounded-3xl p-6 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <h2 className="text-sm sm:text-base font-bold text-slate-100">
+            User Directory ({filteredDirectory.length})
+          </h2>
+          <div className="relative w-full sm:w-72">
+            <Search className="w-4 h-4 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Search name, email, role, status..."
+              aria-label="Search user directory"
+              className="w-full pl-9 pr-3 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-indigo-500"
+            />
+          </div>
         </div>
 
-        <div className="space-y-4 pt-2">
-          {filteredRecords.map((item) => (
-            <div
-              key={item.id}
-              className="p-5 rounded-2xl bg-slate-50/60 dark:bg-slate-800/40 border border-slate-200 dark:border-slate-800 flex flex-col lg:flex-row lg:items-center justify-between gap-4"
-            >
-              <div className="space-y-1.5 flex-1">
-                <div className="flex items-center space-x-3 text-xs text-slate-500 dark:text-slate-400">
-                  <span>{item.date}</span>
-                  <span>•</span>
-                  <span>{item.attendance}</span>
-                  <span>•</span>
-                  <span className="flex items-center text-amber-600 dark:text-amber-400 font-semibold">
-                    <Star className="w-3.5 h-3.5 mr-1 fill-amber-500 text-amber-500" />
-                    {item.rating}
-                  </span>
-                </div>
-                <h3 className="text-sm sm:text-base font-bold text-slate-900 dark:text-slate-100">
-                  {item.title}
-                </h3>
-                <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
-                  {item.curriculumSummary}
-                </p>
-              </div>
+        <div className="overflow-x-auto">
+          <table className="w-full text-left border-collapse">
+            <thead>
+              <tr className="border-b border-slate-800 text-[11px] uppercase tracking-wider text-slate-400">
+                <th className="py-3 pr-4 font-semibold">User</th>
+                <th className="py-3 px-4 font-semibold">Role</th>
+                <th className="py-3 px-4 font-semibold">Status</th>
+                <th className="py-3 pl-4 font-semibold text-right">Governance Action</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-800/80 text-xs">
+              {filteredDirectory.map((u) => (
+                <tr key={u.id} className="hover:bg-slate-800/30 transition-colors">
+                  <td className="py-3.5 pr-4">
+                    <p className="font-bold text-slate-100">{u.name}</p>
+                    <p className="text-[11px] text-slate-400">{u.email}</p>
+                    {u.status === 'suspended' && u.suspensionReason && (
+                      <p className="text-[11px] text-rose-400 mt-0.5">
+                        Reason: {u.suspensionReason}
+                      </p>
+                    )}
+                  </td>
+                  <td className="py-3.5 px-4">
+                    <span className="px-2.5 py-1 rounded-full text-[10px] font-bold uppercase bg-indigo-500/15 text-indigo-300 border border-indigo-500/30">
+                      {u.role}
+                    </span>
+                  </td>
+                  <td className="py-3.5 px-4">
+                    {u.status === 'active' ? (
+                      <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-bold bg-emerald-500/10 text-emerald-400 border border-emerald-500/30">
+                        Active
+                        {u.mustChangePassword && ' (Temp PW)'}
+                      </span>
+                    ) : u.status === 'pending' ? (
+                      <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-bold bg-amber-500/10 text-amber-400 border border-amber-500/30">
+                        Pending
+                      </span>
+                    ) : (
+                      <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-bold bg-rose-500/10 text-rose-400 border border-rose-500/30">
+                        Suspended
+                      </span>
+                    )}
+                  </td>
+                  <td className="py-3.5 pl-4 text-right">
+                    {u.status === 'suspended' ? (
+                      <button
+                        type="button"
+                        onClick={() => handleReactivate(u)}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 text-emerald-300 text-xs font-bold cursor-pointer"
+                      >
+                        <RotateCcw className="w-3.5 h-3.5" />
+                        <span>Reactivate</span>
+                      </button>
+                    ) : u.status === 'active' && u.role !== 'admin' ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSuspendTarget(u);
+                          setSuspendReason('');
+                          setSuspendError('');
+                        }}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-rose-300 text-xs font-bold cursor-pointer"
+                      >
+                        <Ban className="w-3.5 h-3.5" />
+                        <span>Suspend</span>
+                      </button>
+                    ) : (
+                      <span className="text-[11px] text-slate-500">—</span>
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </section>
 
+      {/* Create User with Temporary Password Modal */}
+      {showCreateModal && (
+        <div className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="w-full max-w-md bg-slate-900 border border-slate-800 rounded-3xl p-6 space-y-4 shadow-2xl">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2 text-indigo-400 font-bold text-sm">
+                <KeyRound className="w-4 h-4" />
+                <span>Create User with Temporary Password</span>
+              </div>
               <button
                 type="button"
-                onClick={() => handleClone(item)}
-                className="shrink-0 inline-flex items-center justify-center space-x-2 px-4 py-2.5 rounded-xl bg-slate-900 dark:bg-indigo-600 hover:bg-indigo-600 dark:hover:bg-indigo-700 text-white font-semibold text-xs cursor-pointer"
+                onClick={() => setShowCreateModal(false)}
+                aria-label="Close create user modal"
+                className="p-1 text-slate-400 hover:text-slate-100 cursor-pointer"
               >
-                <Copy className="w-3.5 h-3.5" />
-                <span>Clone Curriculum & Invite List ({item.inviteCount})</span>
+                <X className="w-4 h-4" />
               </button>
             </div>
-          ))}
+
+            {createdCredentials ? (
+              <div className="space-y-4">
+                <div className="p-4 rounded-2xl bg-emerald-500/10 border border-emerald-500/30 space-y-2 text-xs">
+                  <p className="font-bold text-emerald-400">
+                    User Provisioned (Password Reset Required on Login)
+                  </p>
+                  <p className="text-slate-200">
+                    <strong>Email:</strong> {createdCredentials.email}
+                  </p>
+                  <p className="text-slate-200">
+                    <strong>Role:</strong> {createdCredentials.role}
+                  </p>
+                  <p className="text-slate-200 font-mono">
+                    <strong>Temporary Password:</strong> {createdCredentials.tempPassword}
+                  </p>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={handleCopyCredentials}
+                    className="flex-1 inline-flex items-center justify-center gap-1.5 py-2.5 rounded-xl bg-indigo-500 hover:bg-indigo-600 text-white text-xs font-bold cursor-pointer"
+                  >
+                    {copiedCreds ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                    <span>{copiedCreds ? 'Copied!' : 'Copy Credentials'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowCreateModal(false)}
+                    className="px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold cursor-pointer"
+                  >
+                    Done
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <form onSubmit={handleCreateUser} className="space-y-3">
+                {formError && (
+                  <p className="text-xs text-rose-400 font-semibold">{formError}</p>
+                )}
+                <div>
+                  <label className="block text-xs font-semibold text-slate-300 mb-1">Full Name</label>
+                  <input
+                    type="text"
+                    required
+                    value={newName}
+                    onChange={(e) => setNewName(e.target.value)}
+                    placeholder="Maya Patel"
+                    className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs text-slate-100"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-300 mb-1">Email</label>
+                  <input
+                    type="email"
+                    required
+                    value={newEmail}
+                    onChange={(e) => setNewEmail(e.target.value)}
+                    placeholder="maya@cognira.ai"
+                    className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs text-slate-100"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-300 mb-1">Role</label>
+                  <select
+                    aria-label="Provisioned User Role"
+                    value={newRole}
+                    onChange={(e) => setNewRole(e.target.value)}
+                    className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs text-slate-100"
+                  >
+                    <option value="student">Student</option>
+                    <option value="teacher">Teacher</option>
+                  </select>
+                </div>
+                <div>
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="text-xs font-semibold text-slate-300">
+                      Temporary Password
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => setTempPassword(generateTempPassword())}
+                      className="text-[11px] text-indigo-400 hover:text-indigo-300 font-semibold cursor-pointer"
+                    >
+                      Generate New
+                    </button>
+                  </div>
+                  <input
+                    type="text"
+                    required
+                    value={tempPassword}
+                    onChange={(e) => setTempPassword(e.target.value)}
+                    className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs font-mono text-slate-100"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  className="w-full py-2.5 rounded-xl bg-indigo-500 hover:bg-indigo-600 text-white text-xs font-bold cursor-pointer"
+                >
+                  Provision Account
+                </button>
+              </form>
+            )}
+          </div>
         </div>
-      </div>
+      )}
+
+      {/* Suspend Account Modal */}
+      {suspendTarget && (
+        <div className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-xs flex items-center justify-center p-4">
+          <form
+            onSubmit={handleConfirmSuspend}
+            className="w-full max-w-md bg-slate-900 border border-slate-800 rounded-3xl p-6 space-y-4 shadow-2xl"
+          >
+            <h3 className="text-sm font-bold text-rose-400">
+              Suspend Account: {suspendTarget.name}
+            </h3>
+            {suspendError && (
+              <p className="text-xs text-rose-300 font-semibold">{suspendError}</p>
+            )}
+            <div>
+              <label className="block text-xs font-semibold text-slate-300 mb-1">
+                Required Suspension Reason
+              </label>
+              <textarea
+                required
+                rows={3}
+                value={suspendReason}
+                onChange={(e) => setSuspendReason(e.target.value)}
+                placeholder="Enter policy or access reason..."
+                className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs text-slate-100"
+              />
+            </div>
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setSuspendTarget(null)}
+                className="px-4 py-2 rounded-xl bg-slate-800 text-slate-200 text-xs font-bold cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold cursor-pointer"
+              >
+                Confirm Suspend
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
     </div>
   );
 }
