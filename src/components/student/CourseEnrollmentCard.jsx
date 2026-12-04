@@ -48,17 +48,23 @@ export default function CourseEnrollmentCard({
   const handleRequestEnrollment = async () => {
     if (selectedCourseIds.length === 0) return;
     setIsSubmitting(true);
-    const selectedCourses = courses.filter((c) => selectedCourseIds.includes(c.id || c._id));
-    const res = await requestCourseEnrollment({
-      studentId,
-      studentName,
-      studentEmail,
-      courses: selectedCourses.map((c) => ({ id: c.id || c._id, title: c.title })),
-    });
-    setIsSubmitting(false);
-    if (res?.ok && Array.isArray(res.requests)) {
-      setExistingRequests(res.requests);
-      setSelectedCourseIds([]);
+    try {
+      const selectedCourses = courses.filter((c) => selectedCourseIds.includes(c.id || c._id));
+      const res = await requestCourseEnrollment({
+        studentId,
+        studentName,
+        studentEmail,
+        courses: selectedCourses.map((c) => ({ id: c.id || c._id, title: c.title })),
+      });
+      if (res?.ok) {
+        const persisted = Array.isArray(res.requests)
+          ? res.requests
+          : await listEnrollmentRequests({ studentId });
+        setExistingRequests(persisted);
+        setSelectedCourseIds([]);
+      }
+    } finally {
+      setIsSubmitting(false);
     }
   };
 

@@ -1,5 +1,29 @@
 // src/services/assignmentService.js
-import { getSeededUsers, getStoredToken } from './authService';
+import { getSeededUsers, getStoredToken, loadUsersStore } from './authService';
+
+const ENROLLMENTS_CACHE_KEY = 'cognira_enrollments_cache_v1';
+const ENROLLMENT_REQUESTS_CACHE_KEY = 'cognira_enrollment_requests_cache_v1';
+
+function readCachedList(key) {
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeCachedList(key, list) {
+  try {
+    if (Array.isArray(list)) {
+      localStorage.setItem(key, JSON.stringify(list));
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
 
 let memoryAssignments = [
   {
@@ -57,6 +81,12 @@ export function resetAssignmentStoreForTests() {
   ];
   memoryNotifications = [];
   memoryEnrollmentRequests = [];
+  try {
+    localStorage.removeItem(ENROLLMENTS_CACHE_KEY);
+    localStorage.removeItem(ENROLLMENT_REQUESTS_CACHE_KEY);
+  } catch {
+    // ignore
+  }
 }
 
 async function callDbGateway(payload) {
@@ -73,6 +103,7 @@ async function callDbGateway(payload) {
     if (!contentType.includes('application/json')) return null;
     const data = await res.json();
     if (data && data.fallback) return null;
+    if (!res.ok && data?.ok !== true) return null;
     return data;
   } catch {
     return null;
@@ -99,17 +130,25 @@ export async function listActiveStudents() {
   } catch {
     // fallback for offline unit tests
   }
-  return getSeededUsers()
+  const localUsers = typeof loadUsersStore === 'function' ? loadUsersStore() : getSeededUsers();
+  return localUsers
     .filter((u) => u.role === 'student' && u.status === 'active')
-    .map(({ password: _pw, ...safe }) => safe);
+    .map(({ password: _pw, passwordHash: _ph, ...safe }) => safe);
 }
 
 export async function listCourseAssignments({ courseId = '', studentId = '' } = {}) {
-  const res = await callDbGateway({ action: 'list_course_assignments', courseId, studentId });
-  if (res?.ok && Array.isArray(res.assignments)) {
-    return res.assignments;
+  const res = await callDbGateway({ action: 'get_enrollments', courseId, studentId });
+  const serverList = res?.ok ? (res.enrollments || res.assignments) : null;
+  if (Array.isArray(serverList)) {
+    if (!courseId && !studentId) {
+      memoryAssignments = serverList;
+      writeCachedList(ENROLLMENTS_CACHE_KEY, serverList);
+    }
+    return serverList;
   }
-  return memoryAssignments.filter(
+  const cached = readCachedList(ENROLLMENTS_CACHE_KEY);
+  const source = cached || memoryAssignments;
+  return source.filter(
     (a) => (!courseId || a.courseId === courseId) && (!studentId || a.studentId === studentId)
   );
 }
@@ -130,8 +169,18 @@ export async function assignCourseToStudents({
     dueDate,
   });
   if (res?.ok) {
-    return res;
+    const serverAssignments = res.assignments || res.enrollments || [];
+    const others = (readCachedList(ENROLLMENTS_CACHE_KEY) || memoryAssignments).filter(
+      (a) => a.courseId !== courseId
+    );
+    const merged = [...serverAssignments, ...others];
+    memoryAssignments = merged;
+    writeCachedList(ENROLLMENTS_CACHE_KEY, merged);
+    return { ...res, assignments: serverAssignments };
   }
+
+  const cached = readCachedList(ENROLLMENTS_CACHE_KEY);
+  if (cached) memoryAssignments = cached;
 
   const now = new Date().toISOString();
   const createdNotifs = [];
@@ -163,6 +212,7 @@ export async function assignCourseToStudents({
       createdNotifs.push(notif);
     }
   }
+  writeCachedList(ENROLLMENTS_CACHE_KEY, memoryAssignments);
   memoryNotifications = [...createdNotifs, ...memoryNotifications];
   return {
     ok: true,
@@ -178,11 +228,21 @@ export async function unassignCourseStudent({ courseId, studentId }) {
     studentId,
   });
   if (res?.ok) {
-    return res;
+    const serverAssignments = res.assignments || res.enrollments || [];
+    const others = (readCachedList(ENROLLMENTS_CACHE_KEY) || memoryAssignments).filter(
+      (a) => a.courseId !== courseId
+    );
+    const merged = [...serverAssignments, ...others];
+    memoryAssignments = merged;
+    writeCachedList(ENROLLMENTS_CACHE_KEY, merged);
+    return { ...res, assignments: serverAssignments };
   }
+  const cached = readCachedList(ENROLLMENTS_CACHE_KEY);
+  if (cached) memoryAssignments = cached;
   memoryAssignments = memoryAssignments.filter(
     (a) => !(a.courseId === courseId && a.studentId === studentId)
   );
+  writeCachedList(ENROLLMENTS_CACHE_KEY, memoryAssignments);
   return {
     ok: true,
     assignments: memoryAssignments.filter((a) => !courseId || a.courseId === courseId),
@@ -256,13 +316,24 @@ export async function requestCourseEnrollment({
   courses = [],
 }) {
   const res = await callDbGateway({
-    action: 'request_course_enrollment',
+    action: 'save_enrollment_request',
     studentId,
     studentName,
     studentEmail,
     courses,
   });
-  if (res?.ok) return res;
+  if (res?.ok && Array.isArray(res.requests)) {
+    const others = (readCachedList(ENROLLMENT_REQUESTS_CACHE_KEY) || memoryEnrollmentRequests).filter(
+      (r) => r.studentId !== studentId
+    );
+    const merged = [...res.requests, ...others];
+    memoryEnrollmentRequests = merged;
+    writeCachedList(ENROLLMENT_REQUESTS_CACHE_KEY, merged);
+    return res;
+  }
+
+  const cached = readCachedList(ENROLLMENT_REQUESTS_CACHE_KEY);
+  if (cached) memoryEnrollmentRequests = cached;
 
   const now = new Date().toISOString();
   for (const c of courses) {
@@ -284,6 +355,7 @@ export async function requestCourseEnrollment({
       });
     }
   }
+  writeCachedList(ENROLLMENT_REQUESTS_CACHE_KEY, memoryEnrollmentRequests);
   return {
     ok: true,
     requests: memoryEnrollmentRequests.filter((r) => !studentId || r.studentId === studentId),
@@ -291,16 +363,45 @@ export async function requestCourseEnrollment({
 }
 
 export async function listEnrollmentRequests({ studentId = '', status = '' } = {}) {
-  const res = await callDbGateway({ action: 'list_enrollment_requests', studentId, status });
-  if (res?.ok && Array.isArray(res.requests)) return res.requests;
-  return memoryEnrollmentRequests.filter(
+  const res = await callDbGateway({ action: 'get_enrollments', studentId, status });
+  if (res?.ok && Array.isArray(res.requests)) {
+    if (!studentId && !status) {
+      memoryEnrollmentRequests = res.requests;
+      writeCachedList(ENROLLMENT_REQUESTS_CACHE_KEY, res.requests);
+    }
+    return res.requests;
+  }
+  const cached = readCachedList(ENROLLMENT_REQUESTS_CACHE_KEY);
+  const source = cached || memoryEnrollmentRequests;
+  return source.filter(
     (r) => (!studentId || r.studentId === studentId) && (!status || r.status === status)
   );
 }
 
 export async function approveEnrollmentRequest({ requestId, approvedBy = 'Instructor' }) {
-  const res = await callDbGateway({ action: 'approve_enrollment_request', requestId, approvedBy });
-  if (res?.ok) return res;
+  const res = await callDbGateway({
+    action: 'resolve_enrollment_request',
+    requestId,
+    status: 'approved',
+    approvedBy,
+  });
+  if (res?.ok) {
+    if (Array.isArray(res.requests)) {
+      memoryEnrollmentRequests = res.requests;
+      writeCachedList(ENROLLMENT_REQUESTS_CACHE_KEY, res.requests);
+    }
+    const serverAssignments = res.assignments || res.enrollments;
+    if (Array.isArray(serverAssignments)) {
+      memoryAssignments = serverAssignments;
+      writeCachedList(ENROLLMENTS_CACHE_KEY, serverAssignments);
+    }
+    return res;
+  }
+
+  const cachedReqs = readCachedList(ENROLLMENT_REQUESTS_CACHE_KEY);
+  if (cachedReqs) memoryEnrollmentRequests = cachedReqs;
+  const cachedAsgs = readCachedList(ENROLLMENTS_CACHE_KEY);
+  if (cachedAsgs) memoryAssignments = cachedAsgs;
 
   const now = new Date().toISOString();
   let targetReq = null;
@@ -338,14 +439,29 @@ export async function approveEnrollmentRequest({ requestId, approvedBy = 'Instru
       ...memoryNotifications,
     ];
   }
-  return { ok: true, requests: memoryEnrollmentRequests };
+  writeCachedList(ENROLLMENT_REQUESTS_CACHE_KEY, memoryEnrollmentRequests);
+  writeCachedList(ENROLLMENTS_CACHE_KEY, memoryAssignments);
+  return { ok: true, requests: memoryEnrollmentRequests, assignments: memoryAssignments };
 }
 
 export async function rejectEnrollmentRequest({ requestId }) {
-  const res = await callDbGateway({ action: 'reject_enrollment_request', requestId });
-  if (res?.ok) return res;
+  const res = await callDbGateway({
+    action: 'resolve_enrollment_request',
+    requestId,
+    status: 'rejected',
+  });
+  if (res?.ok) {
+    if (Array.isArray(res.requests)) {
+      memoryEnrollmentRequests = res.requests;
+      writeCachedList(ENROLLMENT_REQUESTS_CACHE_KEY, res.requests);
+    }
+    return res;
+  }
+  const cachedReqs = readCachedList(ENROLLMENT_REQUESTS_CACHE_KEY);
+  if (cachedReqs) memoryEnrollmentRequests = cachedReqs;
   memoryEnrollmentRequests = memoryEnrollmentRequests.map((r) =>
     r.id === requestId ? { ...r, status: 'rejected' } : r
   );
+  writeCachedList(ENROLLMENT_REQUESTS_CACHE_KEY, memoryEnrollmentRequests);
   return { ok: true, requests: memoryEnrollmentRequests };
 }

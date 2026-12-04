@@ -676,8 +676,12 @@ export default function AdminOps() {
                   <button
                     type="button"
                     onClick={async () => {
-                      await approveEnrollmentRequest({ requestId: req.id, approvedBy: 'Admin' });
-                      setEnrollmentRequests((prev) => prev.filter((r) => r.id !== req.id));
+                      const res = await approveEnrollmentRequest({ requestId: req.id, approvedBy: 'Admin' });
+                      if (Array.isArray(res?.requests)) {
+                        setEnrollmentRequests(res.requests.filter((r) => r.status === 'requested'));
+                      } else {
+                        setEnrollmentRequests((prev) => prev.filter((r) => r.id !== req.id));
+                      }
                       showToast(`Approved & assigned ${req.courseTitle} to ${req.studentName}.`);
                     }}
                     className="px-3.5 py-2 rounded-xl bg-emerald-50 hover:bg-emerald-100 dark:bg-emerald-500/15 dark:hover:bg-emerald-500/25 border border-emerald-200 dark:border-emerald-500/30 text-emerald-700 dark:text-emerald-300 font-bold cursor-pointer"
@@ -687,8 +691,12 @@ export default function AdminOps() {
                   <CrushDeleteButton
                     previewTitle={req.studentName}
                     onDelete={async () => {
-                      await rejectEnrollmentRequest({ requestId: req.id });
-                      setEnrollmentRequests((prev) => prev.filter((r) => r.id !== req.id));
+                      const res = await rejectEnrollmentRequest({ requestId: req.id });
+                      if (Array.isArray(res?.requests)) {
+                        setEnrollmentRequests(res.requests.filter((r) => r.status === 'requested'));
+                      } else {
+                        setEnrollmentRequests((prev) => prev.filter((r) => r.id !== req.id));
+                      }
                     }}
                     className="px-3.5 py-2 rounded-xl bg-rose-50 hover:bg-rose-100 dark:bg-rose-500/15 dark:hover:bg-rose-500/25 border border-rose-200 dark:border-rose-500/30 text-rose-700 dark:text-rose-300 font-bold cursor-pointer"
                   >

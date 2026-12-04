@@ -82,15 +82,7 @@ export default function TeacherAssignmentHub({
       courseId: unassignConfirmTarget.courseId,
       studentId: unassignConfirmTarget.studentId,
     });
-    setAssignments((prev) =>
-      prev.filter(
-        (a) =>
-          !(
-            a.courseId === unassignConfirmTarget.courseId &&
-            a.studentId === unassignConfirmTarget.studentId
-          )
-      )
-    );
+    await refreshHub();
     showToast(`Unassigned ${unassignConfirmTarget.studentName} from course.`);
     setUnassignConfirmTarget(null);
   };

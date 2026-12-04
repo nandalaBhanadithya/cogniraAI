@@ -400,6 +400,168 @@ export default async (req) => {
         return Response.json({ configured: true, user: safeUser });
       }
 
+      case 'get_enrollments':
+      case 'list_course_assignments':
+      case 'list_enrollment_requests': {
+        const enrollmentsCol = db.collection('enrollments');
+        const reqsCol = db.collection('enrollment_requests');
+        const enrollFilter = {};
+        if (body.courseId) enrollFilter.courseId = body.courseId;
+        if (body.studentId) enrollFilter.studentId = body.studentId;
+        const reqFilter = {};
+        if (body.studentId) reqFilter.studentId = body.studentId;
+        if (body.status) reqFilter.status = body.status;
+
+        const [enrollDocs, reqDocs] = await Promise.all([
+          enrollmentsCol.find(enrollFilter).sort({ assignedAt: -1 }).limit(1000).toArray(),
+          reqsCol.find(reqFilter).sort({ requestedAt: -1 }).limit(1000).toArray(),
+        ]);
+        const enrollments = enrollDocs.map(({ _id, ...rest }) => rest);
+        const requests = reqDocs.map(({ _id, ...rest }) => rest);
+        return Response.json({
+          configured: true,
+          ok: true,
+          enrollments,
+          assignments: enrollments,
+          requests,
+        });
+      }
+
+      case 'save_enrollment_request':
+      case 'request_course_enrollment': {
+        const { studentId, studentName = 'Student', studentEmail = '', courses = [] } = body;
+        if (!studentId || !Array.isArray(courses)) {
+          return Response.json({ ok: false, error: 'Invalid enrollment request payload' }, { status: 400 });
+        }
+        const reqsCol = db.collection('enrollment_requests');
+        const now = new Date().toISOString();
+        for (const c of courses) {
+          const cId = c?.id || c?._id;
+          if (!cId) continue;
+          const existing = await reqsCol.findOne({ studentId, courseId: cId, status: 'requested' });
+          if (!existing) {
+            await reqsCol.insertOne({
+              id: `enr-${studentId}-${cId}-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+              studentId,
+              studentName,
+              studentEmail,
+              courseId: cId,
+              courseTitle: c?.title || 'Course',
+              status: 'requested',
+              requestedAt: now,
+            });
+          }
+        }
+        const reqDocs = await reqsCol.find({ studentId }).sort({ requestedAt: -1 }).limit(500).toArray();
+        const requests = reqDocs.map(({ _id, ...rest }) => rest);
+        return Response.json({ configured: true, ok: true, requests });
+      }
+
+      case 'resolve_enrollment_request':
+      case 'approve_enrollment_request':
+      case 'reject_enrollment_request': {
+        const { requestId, approvedBy = 'Instructor' } = body;
+        const nextStatus =
+          body.status ||
+          (action === 'reject_enrollment_request' ? 'rejected' : 'approved');
+        if (!requestId) {
+          return Response.json({ ok: false, error: 'Missing requestId' }, { status: 400 });
+        }
+        const reqsCol = db.collection('enrollment_requests');
+        const enrollmentsCol = db.collection('enrollments');
+        const now = new Date().toISOString();
+
+        const targetReq = await reqsCol.findOne({ id: requestId });
+        if (targetReq) {
+          await reqsCol.updateOne(
+            { id: requestId },
+            { $set: { status: nextStatus, resolvedBy: approvedBy, resolvedAt: now } }
+          );
+          if (nextStatus === 'approved') {
+            await enrollmentsCol.updateOne(
+              { studentId: targetReq.studentId, courseId: targetReq.courseId },
+              {
+                $setOnInsert: {
+                  id: `asg-${targetReq.studentId}-${targetReq.courseId}-${Date.now()}`,
+                  studentId: targetReq.studentId,
+                  courseId: targetReq.courseId,
+                  courseTitle: targetReq.courseTitle || 'Course',
+                  assignedBy: approvedBy,
+                  assignedAt: now,
+                  dueDate: '',
+                },
+              },
+              { upsert: true }
+            );
+          }
+        }
+        const [reqDocs, enrollDocs] = await Promise.all([
+          reqsCol.find({}).sort({ requestedAt: -1 }).limit(1000).toArray(),
+          enrollmentsCol.find({}).sort({ assignedAt: -1 }).limit(1000).toArray(),
+        ]);
+        const requests = reqDocs.map(({ _id, ...rest }) => rest);
+        const enrollments = enrollDocs.map(({ _id, ...rest }) => rest);
+        return Response.json({
+          configured: true,
+          ok: true,
+          requests,
+          enrollments,
+          assignments: enrollments,
+        });
+      }
+
+      case 'assign_course_students': {
+        const { courseId, courseTitle = 'Course', studentIds = [], assignedBy = 'Dr. Aris Thorne', dueDate = '' } = body;
+        if (!courseId || !Array.isArray(studentIds)) {
+          return Response.json({ ok: false, error: 'Invalid course assignment payload' }, { status: 400 });
+        }
+        const enrollmentsCol = db.collection('enrollments');
+        const now = new Date().toISOString();
+        for (const sid of studentIds) {
+          if (!sid) continue;
+          await enrollmentsCol.updateOne(
+            { studentId: sid, courseId },
+            {
+              $setOnInsert: {
+                id: `asg-${sid}-${courseId}-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+                studentId: sid,
+                courseId,
+                courseTitle,
+                assignedBy,
+                assignedAt: now,
+                dueDate: dueDate || '',
+              },
+            },
+            { upsert: true }
+          );
+        }
+        const enrollDocs = await enrollmentsCol.find({ courseId }).sort({ assignedAt: -1 }).limit(1000).toArray();
+        const enrollments = enrollDocs.map(({ _id, ...rest }) => rest);
+        return Response.json({
+          configured: true,
+          ok: true,
+          enrollments,
+          assignments: enrollments,
+        });
+      }
+
+      case 'unassign_course_student': {
+        const { courseId, studentId } = body;
+        if (!courseId || !studentId) {
+          return Response.json({ ok: false, error: 'Missing courseId or studentId' }, { status: 400 });
+        }
+        const enrollmentsCol = db.collection('enrollments');
+        await enrollmentsCol.deleteOne({ courseId, studentId });
+        const enrollDocs = await enrollmentsCol.find({ courseId }).sort({ assignedAt: -1 }).limit(1000).toArray();
+        const enrollments = enrollDocs.map(({ _id, ...rest }) => rest);
+        return Response.json({
+          configured: true,
+          ok: true,
+          enrollments,
+          assignments: enrollments,
+        });
+      }
+
       default:
         return Response.json({ error: `Unknown action: ${action}` }, { status: 400 });
     }

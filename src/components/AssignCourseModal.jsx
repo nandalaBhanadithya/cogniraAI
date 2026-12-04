@@ -109,23 +109,26 @@ export default function AssignCourseModal({
     }
 
     setIsSubmitting(true);
-    const res = await assignCourseToStudents({
-      courseId: activeCourseId,
-      courseTitle: activeCourseTitle,
-      studentIds: selectedStudentIds,
-      assignedBy,
-      dueDate,
-    });
-    setIsSubmitting(false);
+    try {
+      const res = await assignCourseToStudents({
+        courseId: activeCourseId,
+        courseTitle: activeCourseTitle,
+        studentIds: selectedStudentIds,
+        assignedBy,
+        dueDate,
+      });
 
-    if (!res?.ok) {
-      setError(res?.error || 'Failed to persist assignment.');
-      return;
+      if (!res?.ok) {
+        setError(res?.error || 'Failed to persist assignment.');
+        return;
+      }
+
+      setSelectedStudentIds([]);
+      await onAssigned?.(res.assignments || [], activeCourseTitle);
+      onClose?.();
+    } finally {
+      setIsSubmitting(false);
     }
-
-    setSelectedStudentIds([]);
-    onAssigned?.(res.assignments || [], activeCourseTitle);
-    onClose?.();
   };
 
   return (

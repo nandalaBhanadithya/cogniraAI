@@ -122,55 +122,69 @@ export default function CourseManagementDrawer({
 
   const handleToggleStudent = async (stu) => {
     setSavingStudentId(stu.id);
-    if (assignedStudentIds.has(stu.id)) {
-      await unassignCourseStudent({ courseId, studentId: stu.id });
-    } else {
-      await assignCourseToStudents({
-        courseId,
-        courseTitle,
-        studentIds: [stu.id],
-        assignedBy,
-      });
+    try {
+      if (assignedStudentIds.has(stu.id)) {
+        await unassignCourseStudent({ courseId, studentId: stu.id });
+      } else {
+        await assignCourseToStudents({
+          courseId,
+          courseTitle,
+          studentIds: [stu.id],
+          assignedBy,
+        });
+      }
+      await onAssignmentsChanged?.();
+    } finally {
+      setSavingStudentId(null);
     }
-    setSavingStudentId(null);
-    onAssignmentsChanged?.();
   };
 
   const handleToggleSelectAll = async () => {
     if (filteredStudents.length === 0) return;
     setSavingStudentId('__all__');
-    if (allFilteredSelected) {
-      for (const stu of filteredStudents) {
-        if (assignedStudentIds.has(stu.id)) {
-          await unassignCourseStudent({ courseId, studentId: stu.id });
+    try {
+      if (allFilteredSelected) {
+        for (const stu of filteredStudents) {
+          if (assignedStudentIds.has(stu.id)) {
+            await unassignCourseStudent({ courseId, studentId: stu.id });
+          }
+        }
+      } else {
+        const toAssign = filteredStudents
+          .filter((s) => !assignedStudentIds.has(s.id))
+          .map((s) => s.id);
+        if (toAssign.length > 0) {
+          await assignCourseToStudents({
+            courseId,
+            courseTitle,
+            studentIds: toAssign,
+            assignedBy,
+          });
         }
       }
-    } else {
-      const toAssign = filteredStudents
-        .filter((s) => !assignedStudentIds.has(s.id))
-        .map((s) => s.id);
-      if (toAssign.length > 0) {
-        await assignCourseToStudents({
-          courseId,
-          courseTitle,
-          studentIds: toAssign,
-          assignedBy,
-        });
-      }
+      await onAssignmentsChanged?.();
+    } finally {
+      setSavingStudentId(null);
     }
-    setSavingStudentId(null);
-    onAssignmentsChanged?.();
   };
 
   const handleApproveReq = async (reqId) => {
-    await approveEnrollmentRequest({ requestId: reqId, approvedBy: assignedBy });
-    setPendingRequests((prev) => prev.filter((r) => r.id !== reqId));
-    onAssignmentsChanged?.();
+    const res = await approveEnrollmentRequest({ requestId: reqId, approvedBy: assignedBy });
+    if (Array.isArray(res?.requests)) {
+      setPendingRequests(res.requests.filter((r) => r.courseId === courseId && r.status === 'requested'));
+    } else {
+      setPendingRequests((prev) => prev.filter((r) => r.id !== reqId));
+    }
+    await onAssignmentsChanged?.();
   };
 
   const handleRejectReq = async (reqId) => {
-    await rejectEnrollmentRequest({ requestId: reqId });
-    setPendingRequests((prev) => prev.filter((r) => r.id !== reqId));
+    const res = await rejectEnrollmentRequest({ requestId: reqId });
+    if (Array.isArray(res?.requests)) {
+      setPendingRequests(res.requests.filter((r) => r.courseId === courseId && r.status === 'requested'));
+    } else {
+      setPendingRequests((prev) => prev.filter((r) => r.id !== reqId));
+    }
   };
 
   return (
