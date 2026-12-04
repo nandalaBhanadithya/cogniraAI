@@ -5,6 +5,7 @@ import { MongoClient } from 'mongodb';
 const DB_NAME = 'cogniraai_lms';
 const JWT_SECRET = process.env.JWT_SECRET || 'cogniraai-rbac-hmac-key-2026';
 let cachedClient = null;
+let seededThisInstance = false;
 
 async function getDb() {
   const uri = process.env.MONGODB_URI;
@@ -21,7 +22,74 @@ async function getDb() {
 }
 
 function hashPassword(password) {
-  return crypto.createHash('sha256').update(String(password || '')).digest('hex');
+  return crypto.createHash('sha256').update(String(password ?? '')).digest('hex');
+}
+
+function matchesPassword(user, inputPassword) {
+  if (!user) return false;
+  const raw = String(inputPassword ?? '');
+  const trimmed = raw.trim();
+  if (user.passwordHash) {
+    return (
+      user.passwordHash === hashPassword(raw) ||
+      (trimmed.length > 0 && user.passwordHash === hashPassword(trimmed))
+    );
+  }
+  if (user.password !== undefined) {
+    return user.password === raw || (trimmed.length > 0 && user.password === trimmed);
+  }
+  return false;
+}
+
+async function ensureSeededUsers(usersCol) {
+  if (seededThisInstance) return;
+  const now = new Date().toISOString();
+  const seeds = [
+    {
+      id: 'usr-admin-root',
+      name: 'Sarah Jenkins',
+      email: 'admin@cognira.ai',
+      passwordHash: hashPassword('Admin@2026!'),
+      role: 'admin',
+      status: 'active',
+      mustChangePassword: false,
+      suspensionReason: '',
+      createdAt: now,
+    },
+    {
+      id: 'usr-student-alex',
+      name: 'Alex Liu',
+      email: 'alex.liu@cognira.ai',
+      passwordHash: hashPassword('Student@2026!'),
+      role: 'student',
+      studentCode: 'STU-2026-1042',
+      status: 'active',
+      mustChangePassword: false,
+      suspensionReason: '',
+      createdAt: now,
+    },
+    {
+      id: 'usr-teacher-aris',
+      name: 'Dr. Aris Thorne',
+      email: 'aris.thorne@cognira.ai',
+      passwordHash: hashPassword('Teacher@2026!'),
+      role: 'teacher',
+      status: 'active',
+      mustChangePassword: false,
+      suspensionReason: '',
+      createdAt: now,
+    },
+  ];
+  await Promise.all(
+    seeds.map((seed) =>
+      usersCol.updateOne(
+        { email: seed.email },
+        { $setOnInsert: seed },
+        { upsert: true }
+      )
+    )
+  );
+  seededThisInstance = true;
 }
 
 const VALID_ROLES = new Set(['student', 'teacher', 'admin', 'co_admin']);
@@ -89,6 +157,7 @@ export default async (req) => {
   }
 
   const usersCol = db.collection('users');
+  await ensureSeededUsers(usersCol);
   const { action } = body || {};
 
   if (action === 'request_access') {
@@ -101,7 +170,7 @@ export default async (req) => {
       id: `usr-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       name: String(body.name || '').trim(),
       email,
-      passwordHash: hashPassword(body.password),
+      passwordHash: hashPassword(String(body.password || '').trim()),
       role,
       ...(role === 'student'
         ? { studentCode: `STU-${new Date().getFullYear()}-${1000 + Math.floor(Math.random() * 9000)}` }
@@ -117,12 +186,7 @@ export default async (req) => {
   if (action === 'login') {
     const email = String(body.email || '').trim().toLowerCase();
     const user = await usersCol.findOne({ email });
-    const passOk =
-      user &&
-      (user.passwordHash
-        ? user.passwordHash === hashPassword(body.password)
-        : user.password === String(body.password || ''));
-    if (!passOk) {
+    if (!matchesPassword(user, body.password)) {
       return Response.json({ ok: false, error: 'Invalid email or password.' }, { status: 401 });
     }
     if (user.status === 'pending') {
@@ -186,18 +250,12 @@ export default async (req) => {
 
   if (action === 'change_temp_password') {
     const email = String(body.email || '').trim().toLowerCase();
-    const currentTemp = String(body.currentTempPassword || '');
-    const newPerm = String(body.newPermanentPassword || '');
+    const newPerm = String(body.newPermanentPassword || '').trim();
     if (newPerm.length < 8) {
       return Response.json({ ok: false, error: 'Permanent password must be at least 8 characters.' }, { status: 400 });
     }
     const user = await usersCol.findOne({ email });
-    const passOk =
-      user &&
-      (user.passwordHash
-        ? user.passwordHash === hashPassword(currentTemp)
-        : user.password === currentTemp);
-    if (!passOk) {
+    if (!matchesPassword(user, body.currentTempPassword)) {
       return Response.json({ ok: false, error: 'Invalid credentials for password update.' }, { status: 401 });
     }
     const updatedFields = {
