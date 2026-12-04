@@ -1,6 +1,8 @@
 // netlify/functions/send-email.js
-// Zero-dependency production serverless email relay + server-side HMAC OTP generator/verifier
+// Production serverless email relay (Gmail SMTP primary + Resend/Brevo/Webhook fallback)
+// + server-side HMAC OTP generator/verifier
 import crypto from 'node:crypto';
+import nodemailer from 'nodemailer';
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const OTP_TTL_MS = 10 * 60 * 1000;
@@ -8,6 +10,23 @@ const MAX_OTP_ATTEMPTS = 5;
 
 // Per-warm-instance attempt counter keyed by challenge nonce
 const otpAttemptCounts = new Map();
+
+let cachedTransporter = null;
+let cachedTransporterKey = '';
+
+function getGmailTransporter(user, pass) {
+  const key = `${user}:${pass}`;
+  if (!cachedTransporter || cachedTransporterKey !== key) {
+    cachedTransporter = nodemailer.createTransport({
+      host: 'smtp.gmail.com',
+      port: 465,
+      secure: true,
+      auth: { user, pass },
+    });
+    cachedTransporterKey = key;
+  }
+  return cachedTransporter;
+}
 
 function getOtpSecret() {
   return process.env.OTP_SECRET || 'cogniraai-otp-hmac-secret-2026';
@@ -76,17 +95,46 @@ function renderOtpHtml(code) {
 }
 
 async function dispatchToProvider({ to, subject, html, text }) {
+  const gmailUser = String(process.env.GMAIL_USER || '').trim();
+  const gmailPass = String(process.env.GMAIL_APP_PASSWORD || '').replace(/\s+/g, '');
   const resendKey = process.env.RESEND_API_KEY;
   const brevoKey = process.env.BREVO_API_KEY;
   const webhookUrl = process.env.EMAIL_WEBHOOK_URL;
   const fromEmail = process.env.EMAIL_FROM || 'cogniraAI <onboarding@cognira.ai>';
 
-  if (!resendKey && !brevoKey && !webhookUrl) {
+  if (!gmailUser && !resendKey && !brevoKey && !webhookUrl) {
     return {
       ok: false,
       status: 503,
-      error: 'Email service keys are not configured on the server (RESEND_API_KEY, BREVO_API_KEY, or EMAIL_WEBHOOK_URL required).',
+      error:
+        'Email service keys are not configured on the server (GMAIL_USER + GMAIL_APP_PASSWORD, RESEND_API_KEY, BREVO_API_KEY, or EMAIL_WEBHOOK_URL required).',
     };
+  }
+
+  // Primary: Gmail SMTP (allows sending to any recipient with no custom domain required)
+  if (gmailUser && gmailPass) {
+    try {
+      const transporter = getGmailTransporter(gmailUser, gmailPass);
+      const info = await transporter.sendMail({
+        from: `"cogniraAI" <${gmailUser}>`,
+        to,
+        subject,
+        text: text || subject,
+        html: html || `<p>${text || subject}</p>`,
+      });
+      return {
+        ok: true,
+        status: 200,
+        messageId: info?.messageId || `gmail-${Date.now()}`,
+        provider: 'gmail-smtp',
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        status: 502,
+        error: err?.message || 'Gmail SMTP delivery failed',
+      };
+    }
   }
 
   if (resendKey) {
