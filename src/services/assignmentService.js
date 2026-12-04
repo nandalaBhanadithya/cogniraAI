@@ -3,6 +3,22 @@ import { getSeededUsers, getStoredToken, loadUsersStore } from './authService';
 
 const ENROLLMENTS_CACHE_KEY = 'cognira_enrollments_cache_v1';
 const ENROLLMENT_REQUESTS_CACHE_KEY = 'cognira_enrollment_requests_cache_v1';
+const PLAYLIST_STORAGE_KEY = 'cogniraai_playlists_v1';
+
+function expandStudentIds(studentId) {
+  const clean = String(studentId || '').trim();
+  const set = new Set(clean ? [clean] : []);
+  if (clean === 'usr-student-alex' || clean === 'student-alex-liu-2026') {
+    set.add('usr-student-alex');
+    set.add('student-alex-liu-2026');
+  }
+  return set;
+}
+
+function matchesStudentFilter(recordStudentId, filterStudentId) {
+  if (!filterStudentId) return true;
+  return expandStudentIds(filterStudentId).has(String(recordStudentId || '').trim());
+}
 
 function readCachedList(key) {
   try {
@@ -22,6 +38,32 @@ function writeCachedList(key, list) {
     }
   } catch {
     // ignore storage errors
+  }
+}
+
+function syncPlaylistStoreAssignments(assignmentsList) {
+  try {
+    const raw = localStorage.getItem(PLAYLIST_STORAGE_KEY);
+    if (!raw) return;
+    const store = JSON.parse(raw);
+    if (!store || typeof store !== 'object') return;
+    const now = new Date().toISOString();
+    store.assignments = (assignmentsList || []).map((a) => ({
+      _id: a.id || `${a.courseId}_${a.studentId}`,
+      id: a.id || `${a.courseId}_${a.studentId}`,
+      playlist_id: a.courseId,
+      playlistId: a.courseId,
+      student_id: a.studentId,
+      studentId: a.studentId,
+      assigned_by: a.assignedBy || 'teacher',
+      assigned_at: a.assignedAt || now,
+    }));
+    localStorage.setItem(PLAYLIST_STORAGE_KEY, JSON.stringify(store));
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('cognira-playlist-updated'));
+    }
+  } catch {
+    // ignore
   }
 }
 
@@ -66,6 +108,16 @@ let memoryAssignments = [
 
 let memoryNotifications = [];
 let memoryEnrollmentRequests = [];
+
+function getCurrentAssignmentsList() {
+  const cached = readCachedList(ENROLLMENTS_CACHE_KEY);
+  return Array.isArray(cached) ? cached : memoryAssignments;
+}
+
+function getCurrentRequestsList() {
+  const cached = readCachedList(ENROLLMENT_REQUESTS_CACHE_KEY);
+  return Array.isArray(cached) ? cached : memoryEnrollmentRequests;
+}
 
 export function resetAssignmentStoreForTests() {
   memoryAssignments = [
@@ -139,17 +191,37 @@ export async function listActiveStudents() {
 export async function listCourseAssignments({ courseId = '', studentId = '' } = {}) {
   const res = await callDbGateway({ action: 'get_enrollments', courseId, studentId });
   const serverList = res?.ok ? (res.enrollments || res.assignments) : null;
+  const localList = getCurrentAssignmentsList();
+
   if (Array.isArray(serverList)) {
-    if (!courseId && !studentId) {
-      memoryAssignments = serverList;
-      writeCachedList(ENROLLMENTS_CACHE_KEY, serverList);
-    }
-    return serverList;
+    const mergedAll =
+      !courseId && !studentId
+        ? serverList
+        : [
+            ...serverList,
+            ...localList.filter(
+              (a) =>
+                !serverList.some(
+                  (s) =>
+                    (s.id && a.id && s.id === a.id) ||
+                    (s.courseId === a.courseId && s.studentId === a.studentId)
+                )
+            ),
+          ];
+    memoryAssignments = mergedAll;
+    writeCachedList(ENROLLMENTS_CACHE_KEY, mergedAll);
+    syncPlaylistStoreAssignments(mergedAll);
+    return mergedAll.filter(
+      (a) =>
+        (!courseId || a.courseId === courseId) &&
+        matchesStudentFilter(a.studentId, studentId)
+    );
   }
-  const cached = readCachedList(ENROLLMENTS_CACHE_KEY);
-  const source = cached || memoryAssignments;
-  return source.filter(
-    (a) => (!courseId || a.courseId === courseId) && (!studentId || a.studentId === studentId)
+
+  return localList.filter(
+    (a) =>
+      (!courseId || a.courseId === courseId) &&
+      matchesStudentFilter(a.studentId, studentId)
   );
 }
 
@@ -168,55 +240,62 @@ export async function assignCourseToStudents({
     assignedBy,
     dueDate,
   });
-  if (res?.ok) {
-    const serverAssignments = res.assignments || res.enrollments || [];
-    const others = (readCachedList(ENROLLMENTS_CACHE_KEY) || memoryAssignments).filter(
-      (a) => a.courseId !== courseId
-    );
-    const merged = [...serverAssignments, ...others];
-    memoryAssignments = merged;
-    writeCachedList(ENROLLMENTS_CACHE_KEY, merged);
-    return { ...res, assignments: serverAssignments };
-  }
 
-  const cached = readCachedList(ENROLLMENTS_CACHE_KEY);
-  if (cached) memoryAssignments = cached;
-
+  const existingAll = getCurrentAssignmentsList();
   const now = new Date().toISOString();
   const createdNotifs = [];
+  const nextForCourse = [];
+
   for (const sid of studentIds) {
-    if (!memoryAssignments.some((a) => a.studentId === sid && a.courseId === courseId)) {
-      memoryAssignments.unshift({
-        id: `asg-${sid}-${courseId}-${Date.now()}`,
+    const prev = existingAll.find((a) => a.courseId === courseId && a.studentId === sid);
+    nextForCourse.push(
+      prev || {
+        id: `asg-${sid}-${courseId}-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
         studentId: sid,
         courseId,
         courseTitle,
         assignedBy,
         assignedAt: now,
         dueDate,
-      });
-      const notif = {
+      }
+    );
+    if (!prev) {
+      createdNotifs.push({
         id: `notif-${sid}-${Date.now()}`,
         recipientId: sid,
         studentId: sid,
         targetRole: 'student',
         title: `New Course Assigned: ${courseTitle}`,
-        desc: `Assigned by ${assignedBy}. Click to launch Course Theater.`,
+        desc: `Assigned by ${assignedBy}. Click to open Course Theater.`,
         time: 'Just now',
         createdAt: now,
         read: false,
         target: { type: 'course', courseId },
         targetTab: 'playlists',
         courseId,
-      };
-      createdNotifs.push(notif);
+      });
     }
   }
-  writeCachedList(ENROLLMENTS_CACHE_KEY, memoryAssignments);
-  memoryNotifications = [...createdNotifs, ...memoryNotifications];
+
+  const serverAssignments = res?.ok ? (res.assignments || res.enrollments || []) : [];
+  const effectiveCourseAssignments =
+    serverAssignments.length > 0 ? serverAssignments : nextForCourse;
+
+  const mergedAll = [
+    ...effectiveCourseAssignments,
+    ...existingAll.filter((a) => a.courseId !== courseId),
+  ];
+  memoryAssignments = mergedAll;
+  writeCachedList(ENROLLMENTS_CACHE_KEY, mergedAll);
+  syncPlaylistStoreAssignments(mergedAll);
+
+  if (createdNotifs.length > 0) {
+    memoryNotifications = [...createdNotifs, ...memoryNotifications];
+  }
+
   return {
     ok: true,
-    assignments: memoryAssignments.filter((a) => !courseId || a.courseId === courseId),
+    assignments: mergedAll.filter((a) => !courseId || a.courseId === courseId),
     notificationsCreated: createdNotifs.length,
   };
 }
@@ -227,25 +306,28 @@ export async function unassignCourseStudent({ courseId, studentId }) {
     courseId,
     studentId,
   });
-  if (res?.ok) {
-    const serverAssignments = res.assignments || res.enrollments || [];
-    const others = (readCachedList(ENROLLMENTS_CACHE_KEY) || memoryAssignments).filter(
-      (a) => a.courseId !== courseId
-    );
-    const merged = [...serverAssignments, ...others];
-    memoryAssignments = merged;
-    writeCachedList(ENROLLMENTS_CACHE_KEY, merged);
-    return { ...res, assignments: serverAssignments };
-  }
-  const cached = readCachedList(ENROLLMENTS_CACHE_KEY);
-  if (cached) memoryAssignments = cached;
-  memoryAssignments = memoryAssignments.filter(
-    (a) => !(a.courseId === courseId && a.studentId === studentId)
+  const existingAll = getCurrentAssignmentsList();
+  const filteredLocal = existingAll.filter(
+    (a) => !(a.courseId === courseId && matchesStudentFilter(a.studentId, studentId))
   );
-  writeCachedList(ENROLLMENTS_CACHE_KEY, memoryAssignments);
+
+  const serverAssignments = res?.ok ? (res.assignments || res.enrollments) : null;
+  const mergedAll = Array.isArray(serverAssignments)
+    ? [
+        ...serverAssignments.filter(
+          (a) => !(a.courseId === courseId && matchesStudentFilter(a.studentId, studentId))
+        ),
+        ...existingAll.filter((a) => a.courseId !== courseId),
+      ]
+    : filteredLocal;
+
+  memoryAssignments = mergedAll;
+  writeCachedList(ENROLLMENTS_CACHE_KEY, mergedAll);
+  syncPlaylistStoreAssignments(mergedAll);
+
   return {
     ok: true,
-    assignments: memoryAssignments.filter((a) => !courseId || a.courseId === courseId),
+    assignments: mergedAll.filter((a) => !courseId || a.courseId === courseId),
   };
 }
 
@@ -258,7 +340,7 @@ export async function listNotifications(userId, role = 'student') {
   return memoryNotifications.filter((n) => {
     const recip = n.recipientId || n.studentId;
     const nRole = n.targetRole || 'student';
-    return recip === userId && nRole === role;
+    return matchesStudentFilter(recip, userId) && nRole === role;
   });
 }
 
@@ -273,7 +355,7 @@ export async function markNotificationsRead(userId, role = 'student', notificati
   memoryNotifications = memoryNotifications.map((n) => {
     const recip = n.recipientId || n.studentId;
     const nRole = n.targetRole || 'student';
-    if (userId && recip !== userId) return n;
+    if (userId && !matchesStudentFilter(recip, userId)) return n;
     if (role && nRole !== role) return n;
     if (notificationId && n.id !== notificationId) return n;
     return { ...n, read: true };
@@ -292,7 +374,7 @@ export async function deleteNotifications(userId, role = 'student', notification
   memoryNotifications = memoryNotifications.filter((n) => {
     const recip = n.recipientId || n.studentId;
     const nRole = n.targetRole || 'student';
-    const matchesUser = !userId || recip === userId;
+    const matchesUser = !userId || matchesStudentFilter(recip, userId);
     const matchesRole = !role || nRole === role;
     if (!matchesUser || !matchesRole) return true;
     if (notificationId) return n.id !== notificationId;
@@ -322,29 +404,22 @@ export async function requestCourseEnrollment({
     studentEmail,
     courses,
   });
-  if (res?.ok && Array.isArray(res.requests)) {
-    const others = (readCachedList(ENROLLMENT_REQUESTS_CACHE_KEY) || memoryEnrollmentRequests).filter(
-      (r) => r.studentId !== studentId
-    );
-    const merged = [...res.requests, ...others];
-    memoryEnrollmentRequests = merged;
-    writeCachedList(ENROLLMENT_REQUESTS_CACHE_KEY, merged);
-    return res;
-  }
 
-  const cached = readCachedList(ENROLLMENT_REQUESTS_CACHE_KEY);
-  if (cached) memoryEnrollmentRequests = cached;
-
+  const existingAll = [...getCurrentRequestsList()];
   const now = new Date().toISOString();
+
   for (const c of courses) {
     const cId = c?.id || c?._id;
     if (!cId) continue;
-    const already = memoryEnrollmentRequests.some(
-      (r) => r.studentId === studentId && r.courseId === cId && r.status === 'requested'
+    const already = existingAll.some(
+      (r) =>
+        matchesStudentFilter(r.studentId, studentId) &&
+        r.courseId === cId &&
+        r.status === 'requested'
     );
     if (!already) {
-      memoryEnrollmentRequests.unshift({
-        id: `enr-${studentId}-${cId}-${Date.now()}`,
+      existingAll.unshift({
+        id: `enr-${studentId}-${cId}-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
         studentId,
         studentName,
         studentEmail,
@@ -355,26 +430,59 @@ export async function requestCourseEnrollment({
       });
     }
   }
-  writeCachedList(ENROLLMENT_REQUESTS_CACHE_KEY, memoryEnrollmentRequests);
+
+  const mergedAll =
+    res?.ok && Array.isArray(res.requests)
+      ? [
+          ...res.requests,
+          ...existingAll.filter(
+            (r) =>
+              !res.requests.some(
+                (sr) =>
+                  (sr.id && r.id && sr.id === r.id) ||
+                  (sr.courseId === r.courseId &&
+                    matchesStudentFilter(r.studentId, sr.studentId))
+              )
+          ),
+        ]
+      : existingAll;
+
+  memoryEnrollmentRequests = mergedAll;
+  writeCachedList(ENROLLMENT_REQUESTS_CACHE_KEY, mergedAll);
+
   return {
     ok: true,
-    requests: memoryEnrollmentRequests.filter((r) => !studentId || r.studentId === studentId),
+    requests: mergedAll.filter((r) => matchesStudentFilter(r.studentId, studentId)),
   };
 }
 
 export async function listEnrollmentRequests({ studentId = '', status = '' } = {}) {
   const res = await callDbGateway({ action: 'get_enrollments', studentId, status });
-  if (res?.ok && Array.isArray(res.requests)) {
-    if (!studentId && !status) {
-      memoryEnrollmentRequests = res.requests;
-      writeCachedList(ENROLLMENT_REQUESTS_CACHE_KEY, res.requests);
-    }
-    return res.requests;
-  }
-  const cached = readCachedList(ENROLLMENT_REQUESTS_CACHE_KEY);
-  const source = cached || memoryEnrollmentRequests;
-  return source.filter(
-    (r) => (!studentId || r.studentId === studentId) && (!status || r.status === status)
+  const localList = getCurrentRequestsList();
+
+  const mergedAll =
+    res?.ok && Array.isArray(res.requests)
+      ? [
+          ...res.requests,
+          ...localList.filter(
+            (r) =>
+              !res.requests.some(
+                (sr) =>
+                  (sr.id && r.id && sr.id === r.id) ||
+                  (sr.courseId === r.courseId &&
+                    matchesStudentFilter(r.studentId, sr.studentId))
+              )
+          ),
+        ]
+      : localList;
+
+  memoryEnrollmentRequests = mergedAll;
+  writeCachedList(ENROLLMENT_REQUESTS_CACHE_KEY, mergedAll);
+
+  return mergedAll.filter(
+    (r) =>
+      matchesStudentFilter(r.studentId, studentId) &&
+      (!status || r.status === status)
   );
 }
 
@@ -385,44 +493,37 @@ export async function approveEnrollmentRequest({ requestId, approvedBy = 'Instru
     status: 'approved',
     approvedBy,
   });
-  if (res?.ok) {
-    if (Array.isArray(res.requests)) {
-      memoryEnrollmentRequests = res.requests;
-      writeCachedList(ENROLLMENT_REQUESTS_CACHE_KEY, res.requests);
-    }
-    const serverAssignments = res.assignments || res.enrollments;
-    if (Array.isArray(serverAssignments)) {
-      memoryAssignments = serverAssignments;
-      writeCachedList(ENROLLMENTS_CACHE_KEY, serverAssignments);
-    }
-    return res;
-  }
-
-  const cachedReqs = readCachedList(ENROLLMENT_REQUESTS_CACHE_KEY);
-  if (cachedReqs) memoryEnrollmentRequests = cachedReqs;
-  const cachedAsgs = readCachedList(ENROLLMENTS_CACHE_KEY);
-  if (cachedAsgs) memoryAssignments = cachedAsgs;
 
   const now = new Date().toISOString();
   let targetReq = null;
-  memoryEnrollmentRequests = memoryEnrollmentRequests.map((r) => {
+  const nextReqs = getCurrentRequestsList().map((r) => {
     if (r.id === requestId) {
-      targetReq = { ...r, status: 'approved' };
+      targetReq = { ...r, status: 'approved', approvedBy, approvedAt: now };
       return targetReq;
     }
     return r;
   });
+
+  const mergedReqs =
+    res?.ok && Array.isArray(res.requests) ? res.requests : nextReqs;
+  memoryEnrollmentRequests = mergedReqs;
+  writeCachedList(ENROLLMENT_REQUESTS_CACHE_KEY, mergedReqs);
+
+  const existingAsgs = [...getCurrentAssignmentsList()];
   if (targetReq) {
-    if (!memoryAssignments.some((a) => a.studentId === targetReq.studentId && a.courseId === targetReq.courseId)) {
-      memoryAssignments.unshift({
-        id: `asg-${targetReq.studentId}-${targetReq.courseId}-${Date.now()}`,
-        studentId: targetReq.studentId,
-        courseId: targetReq.courseId,
-        courseTitle: targetReq.courseTitle,
-        assignedBy: approvedBy,
-        assignedAt: now,
-        dueDate: '',
-      });
+    const idsToEnroll = Array.from(expandStudentIds(targetReq.studentId));
+    for (const sid of idsToEnroll) {
+      if (!existingAsgs.some((a) => a.studentId === sid && a.courseId === targetReq.courseId)) {
+        existingAsgs.unshift({
+          id: `asg-${sid}-${targetReq.courseId}-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+          studentId: sid,
+          courseId: targetReq.courseId,
+          courseTitle: targetReq.courseTitle,
+          assignedBy: approvedBy,
+          assignedAt: now,
+          dueDate: '',
+        });
+      }
     }
     memoryNotifications = [
       {
@@ -439,9 +540,25 @@ export async function approveEnrollmentRequest({ requestId, approvedBy = 'Instru
       ...memoryNotifications,
     ];
   }
-  writeCachedList(ENROLLMENT_REQUESTS_CACHE_KEY, memoryEnrollmentRequests);
-  writeCachedList(ENROLLMENTS_CACHE_KEY, memoryAssignments);
-  return { ok: true, requests: memoryEnrollmentRequests, assignments: memoryAssignments };
+
+  const serverAssignments = res?.ok ? (res.assignments || res.enrollments) : null;
+  const mergedAsgs = Array.isArray(serverAssignments)
+    ? [
+        ...serverAssignments,
+        ...existingAsgs.filter(
+          (a) =>
+            !serverAssignments.some(
+              (sa) => sa.courseId === a.courseId && sa.studentId === a.studentId
+            )
+        ),
+      ]
+    : existingAsgs;
+
+  memoryAssignments = mergedAsgs;
+  writeCachedList(ENROLLMENTS_CACHE_KEY, mergedAsgs);
+  syncPlaylistStoreAssignments(mergedAsgs);
+
+  return { ok: true, requests: mergedReqs, assignments: mergedAsgs };
 }
 
 export async function rejectEnrollmentRequest({ requestId }) {
@@ -450,18 +567,12 @@ export async function rejectEnrollmentRequest({ requestId }) {
     requestId,
     status: 'rejected',
   });
-  if (res?.ok) {
-    if (Array.isArray(res.requests)) {
-      memoryEnrollmentRequests = res.requests;
-      writeCachedList(ENROLLMENT_REQUESTS_CACHE_KEY, res.requests);
-    }
-    return res;
-  }
-  const cachedReqs = readCachedList(ENROLLMENT_REQUESTS_CACHE_KEY);
-  if (cachedReqs) memoryEnrollmentRequests = cachedReqs;
-  memoryEnrollmentRequests = memoryEnrollmentRequests.map((r) =>
+  const nextReqs = getCurrentRequestsList().map((r) =>
     r.id === requestId ? { ...r, status: 'rejected' } : r
   );
-  writeCachedList(ENROLLMENT_REQUESTS_CACHE_KEY, memoryEnrollmentRequests);
-  return { ok: true, requests: memoryEnrollmentRequests };
+  const mergedReqs =
+    res?.ok && Array.isArray(res.requests) ? res.requests : nextReqs;
+  memoryEnrollmentRequests = mergedReqs;
+  writeCachedList(ENROLLMENT_REQUESTS_CACHE_KEY, mergedReqs);
+  return { ok: true, requests: mergedReqs };
 }
