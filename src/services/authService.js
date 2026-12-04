@@ -1,5 +1,78 @@
 // src/services/authService.js
 import { sendEmail, requestServerOtp, verifyServerOtp } from './emailService';
+import { syncUserToCloud, fetchCloudUsers, findCloudUserByEmail } from './dbClient';
+
+const USERS_STORAGE_KEY = 'cognira_users';
+
+// Pure-JS synchronous SHA-256 (FIPS 180-4) matching Node crypto.createHash('sha256').digest('hex')
+const SHA256_K = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]);
+
+export function hashPassword(password) {
+  const bytes = new TextEncoder().encode(String(password ?? ''));
+  const bitLen = bytes.length * 8;
+  const paddedLen = Math.ceil((bytes.length + 9) / 64) * 64;
+  const padded = new Uint8Array(paddedLen);
+  padded.set(bytes);
+  padded[bytes.length] = 0x80;
+  const view = new DataView(padded.buffer);
+  view.setUint32(paddedLen - 4, bitLen >>> 0, false);
+  view.setUint32(paddedLen - 8, Math.floor(bitLen / 0x100000000) >>> 0, false);
+
+  let h0 = 0x6a09e667, h1 = 0xbb67ae85, h2 = 0x3c6ef372, h3 = 0xa54ff53a;
+  let h4 = 0x510e527f, h5 = 0x9b05688c, h6 = 0x1f83d9ab, h7 = 0x5be0cd19;
+  const w = new Uint32Array(64);
+  const rotr = (x, n) => (x >>> n) | (x << (32 - n));
+
+  for (let i = 0; i < paddedLen; i += 64) {
+    for (let t = 0; t < 16; t++) w[t] = view.getUint32(i + t * 4, false);
+    for (let t = 16; t < 64; t++) {
+      const s0 = rotr(w[t - 15], 7) ^ rotr(w[t - 15], 18) ^ (w[t - 15] >>> 3);
+      const s1 = rotr(w[t - 2], 17) ^ rotr(w[t - 2], 19) ^ (w[t - 2] >>> 10);
+      w[t] = (w[t - 16] + s0 + w[t - 7] + s1) >>> 0;
+    }
+    let a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7;
+    for (let t = 0; t < 64; t++) {
+      const S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+      const ch = (e & f) ^ (~e & g);
+      const temp1 = (h + S1 + ch + SHA256_K[t] + w[t]) >>> 0;
+      const S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const temp2 = (S0 + maj) >>> 0;
+      h = g; g = f; f = e; e = (d + temp1) >>> 0;
+      d = c; c = b; b = a; a = (temp1 + temp2) >>> 0;
+    }
+    h0 = (h0 + a) >>> 0; h1 = (h1 + b) >>> 0; h2 = (h2 + c) >>> 0; h3 = (h3 + d) >>> 0;
+    h4 = (h4 + e) >>> 0; h5 = (h5 + f) >>> 0; h6 = (h6 + g) >>> 0; h7 = (h7 + h) >>> 0;
+  }
+  return [h0, h1, h2, h3, h4, h5, h6, h7]
+    .map((n) => n.toString(16).padStart(8, '0'))
+    .join('');
+}
+
+export function verifyUserPassword(user, plainPassword) {
+  if (!user) return false;
+  const candidate = String(plainPassword ?? '');
+  if (user.passwordHash) {
+    return user.passwordHash === hashPassword(candidate);
+  }
+  if (user.password !== undefined) {
+    return user.password === candidate;
+  }
+  return false;
+}
+
+export function normalizeEmail(email) {
+  return String(email || '').trim().toLowerCase();
+}
 
 const UPPER_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
 const LOWER_CHARS = 'abcdefghjkmnpqrstuvwxyz';
@@ -45,6 +118,14 @@ const JWT_SECRET = 'cogniraai-rbac-hmac-key-2026';
 export const VALID_ROLES = ['student', 'teacher', 'admin', 'co_admin'];
 export const OTP_TTL_MS = 10 * 60 * 1000; // 10 minutes
 export const INACTIVITY_TIMEOUT_MS = 60 * 60 * 1000 * 60; // 60 hours default (48-72h window)
+
+export function normalizeRole(role) {
+  const clean = String(role || 'student')
+    .trim()
+    .toLowerCase()
+    .replace(/[\s-]+/g, '_');
+  return VALID_ROLES.includes(clean) ? clean : 'student';
+}
 
 export function isAdminRole(role) {
   return role === 'admin' || role === 'co_admin';
@@ -215,7 +296,7 @@ export function getSeededUsers() {
       id: 'usr-admin-root',
       name: 'Sarah Jenkins',
       email: 'admin@cognira.ai',
-      password: 'Admin@2026!',
+      passwordHash: hashPassword('Admin@2026!'),
       role: 'admin',
       status: 'active',
       mustChangePassword: false,
@@ -226,7 +307,7 @@ export function getSeededUsers() {
       id: 'usr-student-alex',
       name: 'Alex Liu',
       email: 'alex.liu@cognira.ai',
-      password: 'Student@2026!',
+      passwordHash: hashPassword('Student@2026!'),
       role: 'student',
       studentCode: 'STU-2026-1042',
       status: 'active',
@@ -238,7 +319,7 @@ export function getSeededUsers() {
       id: 'usr-teacher-aris',
       name: 'Dr. Aris Thorne',
       email: 'aris.thorne@cognira.ai',
-      password: 'Teacher@2026!',
+      passwordHash: hashPassword('Teacher@2026!'),
       role: 'teacher',
       status: 'active',
       mustChangePassword: false,
@@ -249,12 +330,82 @@ export function getSeededUsers() {
   return backfillStudentCodes(base);
 }
 
-// In-memory store ONLY for offline/unit-test fallback (never localStorage)
+function serializeUserForStorage(user) {
+  if (!user || typeof user !== 'object') return user;
+  const { password: rawPw, ...rest } = user;
+  const email = normalizeEmail(user.email);
+  const role = normalizeRole(user.role);
+  const passwordHash = user.passwordHash || (rawPw ? hashPassword(rawPw) : undefined);
+  return {
+    ...rest,
+    email,
+    role,
+    ...(passwordHash ? { passwordHash } : {}),
+  };
+}
+
+function mergeUsersPreservingExisting(primaryList = [], fallbackList = []) {
+  const byEmail = new Map();
+  for (const item of [...primaryList, ...fallbackList]) {
+    if (!item || !item.email) continue;
+    const normalized = serializeUserForStorage(item);
+    const key = normalized.email;
+    if (!byEmail.has(key)) {
+      byEmail.set(key, normalized);
+    }
+  }
+  return Array.from(byEmail.values());
+}
+
+// Canonical users store backed by localStorage ('cognira_users') + memory cache
 let memoryUsersStore = getSeededUsers();
 let memoryOtpStore = new Map();
 let memoryResetRequests = [];
 let memoryAuditLogs = [];
 let memoryLastActiveAt = null;
+
+export function loadUsersStore() {
+  let localUsers = [];
+  let hasLocal = false;
+  try {
+    const raw = localStorage.getItem(USERS_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        localUsers = parsed;
+        hasLocal = true;
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
+
+  const seeds = getSeededUsers();
+  const merged = hasLocal
+    ? mergeUsersPreservingExisting(localUsers, seeds)
+    : mergeUsersPreservingExisting(memoryUsersStore, seeds);
+
+  memoryUsersStore = backfillStudentCodes(merged);
+  if (hasLocal) {
+    try {
+      localStorage.setItem(USERS_STORAGE_KEY, JSON.stringify(memoryUsersStore));
+    } catch {
+      // ignore
+    }
+  }
+  return memoryUsersStore;
+}
+
+export function saveUsersStore(usersList) {
+  const normalized = mergeUsersPreservingExisting(usersList, getSeededUsers());
+  memoryUsersStore = backfillStudentCodes(normalized);
+  try {
+    localStorage.setItem(USERS_STORAGE_KEY, JSON.stringify(memoryUsersStore));
+  } catch {
+    // ignore
+  }
+  return memoryUsersStore;
+}
 
 function loadResetRequests() {
   try {
@@ -397,6 +548,8 @@ export function resetAuthStoreForTests() {
   memoryAuditLogs = [];
   memoryLastActiveAt = null;
   try {
+    localStorage.removeItem(USERS_STORAGE_KEY);
+    localStorage.removeItem(STUDENT_CODES_KEY);
     localStorage.removeItem(JWT_STORAGE_KEY);
     localStorage.removeItem(LAST_ACTIVE_KEY);
     localStorage.removeItem(AUDIT_LOGS_KEY);
@@ -408,7 +561,7 @@ export function resetAuthStoreForTests() {
 
 function sanitizeUser(user) {
   if (!user) return null;
-  const { password: _pw, ...safe } = user;
+  const { password: _pw, passwordHash: _ph, ...safe } = user;
   return safe;
 }
 
@@ -457,23 +610,97 @@ async function callAuthBackend(payload) {
   }
 }
 
+function findApprovedAccessRequestByEmail(cleanEmail) {
+  for (const key of ['cognira_access_requests', 'access_requests']) {
+    try {
+      const raw = localStorage.getItem(key);
+      if (!raw) continue;
+      const parsed = JSON.parse(raw);
+      if (!Array.isArray(parsed)) continue;
+      const match = parsed.find(
+        (r) =>
+          r &&
+          normalizeEmail(r.email) === cleanEmail &&
+          String(r.status || '').toLowerCase() === 'approved'
+      );
+      if (match) {
+        return {
+          ...match,
+          email: cleanEmail,
+          role: normalizeRole(match.role),
+          status: 'active',
+        };
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return null;
+}
+
+export async function resolveAccountByEmail(email) {
+  const cleanEmail = normalizeEmail(email);
+  if (!cleanEmail) return null;
+
+  const localUsers = loadUsersStore();
+  const localMatch = localUsers.find((u) => normalizeEmail(u.email) === cleanEmail);
+  if (localMatch) return localMatch;
+
+  // 1. Check /api/auth resolve_user
+  const backendRes = await callAuthBackend({ action: 'resolve_user', email: cleanEmail });
+  if (backendRes?.ok && backendRes.user?.email) {
+    const merged = saveUsersStore([backendRes.user, ...localUsers]);
+    return merged.find((u) => normalizeEmail(u.email) === cleanEmail) || backendRes.user;
+  }
+
+  // 2. Check remote cloud users via dbClient (db-gateway)
+  const cloudUser = await findCloudUserByEmail(cleanEmail);
+  if (cloudUser && cloudUser.email) {
+    const merged = saveUsersStore([cloudUser, ...localUsers]);
+    return merged.find((u) => normalizeEmail(u.email) === cleanEmail) || cloudUser;
+  }
+
+  const cloudList = await fetchCloudUsers();
+  if (Array.isArray(cloudList) && cloudList.length > 0) {
+    const cloudMatch = cloudList.find((u) => normalizeEmail(u.email) === cleanEmail);
+    if (cloudMatch) {
+      const merged = saveUsersStore([cloudMatch, ...localUsers]);
+      return merged.find((u) => normalizeEmail(u.email) === cleanEmail) || cloudMatch;
+    }
+  }
+
+  // 3. Check approved access_requests fallback
+  const approvedReq = findApprovedAccessRequestByEmail(cleanEmail);
+  if (approvedReq) {
+    const merged = saveUsersStore([approvedReq, ...localUsers]);
+    return merged.find((u) => normalizeEmail(u.email) === cleanEmail) || approvedReq;
+  }
+
+  return null;
+}
+
 export async function signIn(email, password) {
-  const normalizedEmail = String(email || '').trim().toLowerCase();
+  const normalizedEmail = normalizeEmail(email);
   const serverRes = await callAuthBackend({ action: 'login', email: normalizedEmail, password });
-  if (serverRes) {
+  if (serverRes && (serverRes.token || serverRes.gate || serverRes.error)) {
     if (serverRes.ok && serverRes.token) {
       try {
         localStorage.setItem(JWT_STORAGE_KEY, serverRes.token);
       } catch {
         // ignore
       }
+      touchLastActive();
     }
     return serverRes;
   }
 
-  // Fallback for isolated Vitest unit tests (no HTTP server)
-  const user = memoryUsersStore.find((u) => u.email.toLowerCase() === normalizedEmail);
-  if (!user || user.password !== String(password || '')) {
+  // Check localStorage ('cognira_users') + memory, hydrating from cloud if missing locally
+  let users = loadUsersStore();
+  let user = users.find((u) => normalizeEmail(u.email) === normalizedEmail);
+  if (!user) {
+    user = await resolveAccountByEmail(normalizedEmail);
+  }
+  if (!user || !verifyUserPassword(user, password)) {
     return { ok: false, error: 'Invalid email or password.' };
   }
   if (user.status === 'pending') {
@@ -500,12 +727,14 @@ export async function signIn(email, password) {
   return { ok: true, gate: 'active', token, user: sanitizeUser(user) };
 }
 
+export const loginWithPassword = signIn;
+
 export async function requestEmailOtp(email, nowMs = Date.now()) {
-  const cleanEmail = String(email || '').trim().toLowerCase();
+  const cleanEmail = normalizeEmail(email);
   if (!cleanEmail) {
     return { ok: false, error: 'Please enter your registered email address.' };
   }
-  const user = memoryUsersStore.find((u) => u.email.toLowerCase() === cleanEmail);
+  const user = await resolveAccountByEmail(cleanEmail);
   if (!user) {
     return { ok: false, error: 'No account found with that email address.' };
   }
@@ -542,7 +771,7 @@ export async function requestEmailOtp(email, nowMs = Date.now()) {
 }
 
 export async function verifyEmailOtp(email, code, challengeTokenOrNowMs = null, nowMsOpt = Date.now()) {
-  const cleanEmail = String(email || '').trim().toLowerCase();
+  const cleanEmail = normalizeEmail(email);
   const cleanCode = String(code || '').trim();
   const nowMs = typeof challengeTokenOrNowMs === 'number' ? challengeTokenOrNowMs : nowMsOpt;
   const stored = memoryOtpStore.get(cleanEmail);
@@ -566,33 +795,35 @@ export async function verifyEmailOtp(email, code, challengeTokenOrNowMs = null, 
   }
 
   memoryOtpStore.delete(cleanEmail);
-  const user = memoryUsersStore.find((u) => u.email.toLowerCase() === cleanEmail);
+  const user = await resolveAccountByEmail(cleanEmail);
   if (!user) {
     return { ok: false, error: 'Account no longer exists.' };
+  }
+  if (user.status === 'suspended') {
+    return { ok: false, error: 'Account Suspended — Contact Administrator.' };
   }
   if (user.status !== 'active') {
     return { ok: false, error: 'Account is not active.' };
   }
-  if (user.mustChangePassword) {
-    return { ok: false, gate: 'must_change_password', user: sanitizeUser(user), otpVerified: true };
-  }
 
-  const token = signJwt(user);
+  // Allow OTP login for any active user, including users with mustChangePassword: true
+  const otpSessionUser = { ...user, mustChangePassword: false };
+  const token = signJwt(otpSessionUser);
   try {
     localStorage.setItem(JWT_STORAGE_KEY, token);
   } catch {
     // ignore
   }
   touchLastActive(nowMs);
-  return { ok: true, gate: 'active', token, user: sanitizeUser(user) };
+  return { ok: true, gate: 'active', token, user: sanitizeUser(otpSessionUser) };
 }
 
 export async function requestPasswordReset(email) {
-  const cleanEmail = String(email || '').trim().toLowerCase();
+  const cleanEmail = normalizeEmail(email);
   if (!cleanEmail) {
     return { ok: false, error: 'Please enter your email address.' };
   }
-  const user = memoryUsersStore.find((u) => u.email.toLowerCase() === cleanEmail);
+  const user = await resolveAccountByEmail(cleanEmail);
   if (!user) {
     return { ok: false, error: 'No account found with that email address.' };
   }
@@ -632,12 +863,26 @@ export async function approvePasswordReset(requestId, customTempPassword = null)
   }
 
   const tempPassword = customTempPassword || generateSecureTempPassword();
-
-  memoryUsersStore = memoryUsersStore.map((u) =>
-    u.id === targetReq.userId || u.email.toLowerCase() === targetReq.email.toLowerCase()
-      ? { ...u, password: tempPassword, mustChangePassword: true, status: 'active' }
-      : u
-  );
+  const tempHash = hashPassword(tempPassword);
+  const currentUsers = loadUsersStore();
+  let updatedTarget = null;
+  const nextUsers = currentUsers.map((u) => {
+    if (u.id === targetReq.userId || normalizeEmail(u.email) === normalizeEmail(targetReq.email)) {
+      updatedTarget = {
+        ...u,
+        passwordHash: tempHash,
+        mustChangePassword: true,
+        status: 'active',
+      };
+      delete updatedTarget.password;
+      return updatedTarget;
+    }
+    return u;
+  });
+  const savedUsers = saveUsersStore(nextUsers);
+  if (updatedTarget) {
+    await syncUserToCloud(updatedTarget).catch(() => {});
+  }
 
   const updatedRequests = current.map((r) =>
     r.id === requestId
@@ -671,7 +916,7 @@ export async function approvePasswordReset(requestId, customTempPassword = null)
     tempPassword,
     emailResult,
     requests: updatedRequests,
-    users: memoryUsersStore.map(sanitizeUser),
+    users: savedUsers.map(sanitizeUser),
   };
 }
 
@@ -697,9 +942,9 @@ export function rejectPasswordReset(requestId) {
 
 export async function requestAccess({ name, email, password, role = 'student' }) {
   const cleanName = String(name || '').trim();
-  const cleanEmail = String(email || '').trim().toLowerCase();
+  const cleanEmail = normalizeEmail(email);
   const cleanPassword = String(password || '');
-  const cleanRole = VALID_ROLES.includes(role) ? role : 'student';
+  const cleanRole = normalizeRole(role);
 
   if (!cleanName || !cleanEmail || cleanPassword.length < 6) {
     return { ok: false, error: 'Please enter full name, valid email, and a password of at least 6 characters.' };
@@ -712,32 +957,39 @@ export async function requestAccess({ name, email, password, role = 'student' })
     password: cleanPassword,
     role: cleanRole,
   });
-  if (serverRes) return serverRes;
+  if (serverRes && (serverRes.ok || serverRes.error)) {
+    if (serverRes.ok && serverRes.user) {
+      saveUsersStore([serverRes.user, ...loadUsersStore()]);
+    }
+    return serverRes;
+  }
 
-  if (memoryUsersStore.some((u) => u.email.toLowerCase() === cleanEmail)) {
+  const currentUsers = loadUsersStore();
+  if (currentUsers.some((u) => normalizeEmail(u.email) === cleanEmail)) {
     return { ok: false, error: 'An account with this email already exists.' };
   }
   const newUser = {
     id: `usr-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
     name: cleanName,
     email: cleanEmail,
-    password: cleanPassword,
+    passwordHash: hashPassword(cleanPassword),
     role: cleanRole,
     ...(cleanRole === 'student'
-      ? { studentCode: generateStudentCode(memoryUsersStore, cleanEmail) }
+      ? { studentCode: generateStudentCode(currentUsers, cleanEmail) }
       : {}),
     status: 'pending',
     mustChangePassword: false,
     suspensionReason: '',
     createdAt: new Date().toISOString(),
   };
-  memoryUsersStore = backfillStudentCodes([newUser, ...memoryUsersStore]);
-  const stored = memoryUsersStore.find((u) => u.id === newUser.id) || newUser;
+  const saved = saveUsersStore([newUser, ...currentUsers]);
+  const stored = saved.find((u) => u.id === newUser.id) || newUser;
+  await syncUserToCloud(stored).catch(() => {});
   return { ok: true, user: sanitizeUser(stored) };
 }
 
 export async function completeFirstLoginPasswordChange(email, currentTempPassword, newPermanentPassword) {
-  const cleanEmail = String(email || '').trim().toLowerCase();
+  const cleanEmail = normalizeEmail(email);
   const cleanNew = String(newPermanentPassword || '');
   if (cleanNew.length < 8) {
     return { ok: false, error: 'Permanent password must be at least 8 characters.' };
@@ -752,23 +1004,35 @@ export async function completeFirstLoginPasswordChange(email, currentTempPasswor
     currentTempPassword,
     newPermanentPassword: cleanNew,
   });
-  if (serverRes) {
+  if (serverRes && (serverRes.token || serverRes.error)) {
     if (serverRes.ok && serverRes.token) {
       try {
         localStorage.setItem(JWT_STORAGE_KEY, serverRes.token);
       } catch {
         // ignore
       }
+      touchLastActive();
     }
     return serverRes;
   }
 
-  const idx = memoryUsersStore.findIndex((u) => u.email.toLowerCase() === cleanEmail);
-  if (idx === -1 || memoryUsersStore[idx].password !== currentTempPassword) {
+  const currentUsers = loadUsersStore();
+  const idx = currentUsers.findIndex((u) => normalizeEmail(u.email) === cleanEmail);
+  if (idx === -1 || !verifyUserPassword(currentUsers[idx], currentTempPassword)) {
     return { ok: false, error: 'Invalid credentials for password update.' };
   }
-  const updated = { ...memoryUsersStore[idx], password: cleanNew, mustChangePassword: false, status: 'active' };
-  memoryUsersStore[idx] = updated;
+  const updated = {
+    ...currentUsers[idx],
+    passwordHash: hashPassword(cleanNew),
+    mustChangePassword: false,
+    status: 'active',
+  };
+  delete updated.password;
+  const nextList = [...currentUsers];
+  nextList[idx] = updated;
+  saveUsersStore(nextList);
+  await syncUserToCloud(updated).catch(() => {});
+
   const token = signJwt(updated);
   try {
     localStorage.setItem(JWT_STORAGE_KEY, token);
@@ -789,41 +1053,42 @@ function assertAdminCaller() {
 
 export async function fetchAllUsers() {
   assertAdminCaller();
+  const localUsers = loadUsersStore();
   const serverRes = await callAuthBackend({ action: 'list_users' });
   if (serverRes?.ok && Array.isArray(serverRes.users)) {
-    memoryUsersStore = backfillStudentCodes(serverRes.users);
-    return memoryUsersStore.map(sanitizeUser);
+    const merged = saveUsersStore(mergeUsersPreservingExisting(localUsers, serverRes.users));
+    return merged.map(sanitizeUser);
   }
-  memoryUsersStore = backfillStudentCodes(memoryUsersStore);
-  return memoryUsersStore.map(sanitizeUser);
+  const cloudUsers = await fetchCloudUsers();
+  if (Array.isArray(cloudUsers) && cloudUsers.length > 0) {
+    const merged = saveUsersStore(mergeUsersPreservingExisting(localUsers, cloudUsers));
+    return merged.map(sanitizeUser);
+  }
+  return localUsers.map(sanitizeUser);
 }
 
 export function listAllUsers() {
   assertAdminCaller();
-  memoryUsersStore = backfillStudentCodes(memoryUsersStore);
-  return memoryUsersStore.map(sanitizeUser);
+  return loadUsersStore().map(sanitizeUser);
 }
 
 export async function approveUser(userId) {
   const admin = assertAdminCaller();
-  const serverRes = await callAuthBackend({ action: 'approve_user', userId });
-  if (serverRes?.ok && Array.isArray(serverRes.users)) {
-    memoryUsersStore = serverRes.users;
-    appendAdminAuditLog({
-      actorId: admin.sub,
-      actorName: admin.name,
-      actorRole: admin.role,
-      action: 'APPROVE_USER',
-      targetType: 'user',
-      targetId: userId,
-      details: `Approved pending user ${userId}.`,
-    });
-    return serverRes.users;
+  const currentUsers = loadUsersStore();
+  const target = currentUsers.find((u) => u.id === userId);
+  let updatedTarget = null;
+  const nextUsers = currentUsers.map((u) => {
+    if (u.id === userId) {
+      updatedTarget = { ...u, status: 'active', suspensionReason: '' };
+      return updatedTarget;
+    }
+    return u;
+  });
+  const saved = saveUsersStore(nextUsers);
+  if (updatedTarget) {
+    await syncUserToCloud(updatedTarget).catch(() => {});
   }
-  const target = memoryUsersStore.find((u) => u.id === userId);
-  memoryUsersStore = memoryUsersStore.map((u) =>
-    u.id === userId ? { ...u, status: 'active', suspensionReason: '' } : u
-  );
+  await callAuthBackend({ action: 'approve_user', userId }).catch(() => null);
   appendAdminAuditLog({
     actorId: admin.sub,
     actorName: admin.name,
@@ -833,27 +1098,15 @@ export async function approveUser(userId) {
     targetId: userId,
     details: `Approved access for ${target?.email || userId}.`,
   });
-  return memoryUsersStore.map(sanitizeUser);
+  return saved.map(sanitizeUser);
 }
 
 export async function rejectUser(userId) {
   const admin = assertAdminCaller();
-  const target = memoryUsersStore.find((u) => u.id === userId);
-  const serverRes = await callAuthBackend({ action: 'reject_user', userId });
-  if (serverRes?.ok && Array.isArray(serverRes.users)) {
-    memoryUsersStore = serverRes.users;
-    appendAdminAuditLog({
-      actorId: admin.sub,
-      actorName: admin.name,
-      actorRole: admin.role,
-      action: 'REJECT_USER',
-      targetType: 'user',
-      targetId: userId,
-      details: `Rejected pending user ${target?.email || userId}.`,
-    });
-    return serverRes.users;
-  }
-  memoryUsersStore = memoryUsersStore.filter((u) => u.id !== userId);
+  const currentUsers = loadUsersStore();
+  const target = currentUsers.find((u) => u.id === userId);
+  const saved = saveUsersStore(currentUsers.filter((u) => u.id !== userId));
+  await callAuthBackend({ action: 'reject_user', userId }).catch(() => null);
   appendAdminAuditLog({
     actorId: admin.sub,
     actorName: admin.name,
@@ -863,74 +1116,99 @@ export async function rejectUser(userId) {
     targetId: userId,
     details: `Rejected pending user ${target?.email || userId}.`,
   });
-  return memoryUsersStore.map(sanitizeUser);
+  return saved.map(sanitizeUser);
 }
 
-export async function createUserWithTempPassword({ name, email, role = 'student', tempPassword = null }) {
-  const admin = assertAdminCaller();
+export async function provisionUserAccount({
+  name,
+  email,
+  role = 'student',
+  courseCode = '',
+  plainPassword = null,
+}) {
   const cleanName = String(name || '').trim();
-  const cleanEmail = String(email || '').trim().toLowerCase();
-  const cleanRole = ['student', 'teacher', 'co_admin'].includes(role) ? role : 'student';
-  const cleanPass = String(tempPassword || '').trim() || generateSecureTempPassword();
+  const normalizedEmail = normalizeEmail(email);
+  const normalizedRole = normalizeRole(role);
+  const cleanPass = String(plainPassword || '').trim() || generateSecureTempPassword();
 
-  if (!cleanName || !cleanEmail || cleanPass.length < 6) {
+  if (!cleanName || !normalizedEmail || cleanPass.length < 6) {
     return { ok: false, error: 'Name, email, and temporary password (min 6 chars) are required.' };
   }
 
-  const serverRes = await callAuthBackend({
-    action: 'create_user_temp',
-    name: cleanName,
-    email: cleanEmail,
-    role: cleanRole,
-    tempPassword: cleanPass,
-  });
-  if (serverRes) {
-    if (serverRes.ok && Array.isArray(serverRes.users)) memoryUsersStore = serverRes.users;
-    let emailResult = { ok: false, error: 'User creation failed.' };
-    if (serverRes.ok) {
-      emailResult = await sendEmail({
-        to: cleanEmail,
-        template: 'welcome_credentials',
-        templateData: {
-          name: cleanName,
-          email: cleanEmail,
-          role: cleanRole,
-          tempPassword: cleanPass,
-        },
-        category: 'onboarding',
-      });
-      appendAdminAuditLog({
-        actorId: admin.sub,
-        actorName: admin.name,
-        actorRole: admin.role,
-        action: 'CREATE_USER',
-        targetType: 'user',
-        targetId: serverRes.user?.id || cleanEmail,
-        details: `Provisioned ${cleanRole} account for ${cleanEmail}.`,
-      });
-    }
-    return { ...serverRes, tempPassword: cleanPass, emailResult };
-  }
-
-  if (memoryUsersStore.some((u) => u.email.toLowerCase() === cleanEmail)) {
+  const currentUsers = loadUsersStore();
+  if (currentUsers.some((u) => normalizeEmail(u.email) === normalizedEmail)) {
     return { ok: false, error: 'A user with this email already exists.' };
   }
+
+  const studentCode =
+    normalizedRole === 'student'
+      ? generateStudentCode(currentUsers, normalizedEmail)
+      : undefined;
+
   const provisioned = {
     id: `usr-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
     name: cleanName,
-    email: cleanEmail,
-    password: cleanPass,
-    role: cleanRole,
-    ...(cleanRole === 'student'
-      ? { studentCode: generateStudentCode(memoryUsersStore, cleanEmail) }
-      : {}),
+    email: normalizedEmail,
+    passwordHash: hashPassword(cleanPass),
+    role: normalizedRole,
+    ...(studentCode ? { studentCode } : {}),
+    ...(courseCode ? { courseCode: String(courseCode).trim() } : {}),
     status: 'active',
     mustChangePassword: true,
     suspensionReason: '',
     createdAt: new Date().toISOString(),
   };
-  memoryUsersStore = backfillStudentCodes([provisioned, ...memoryUsersStore]);
-  const storedProvisioned = memoryUsersStore.find((u) => u.id === provisioned.id) || provisioned;
+
+  // Persist immediately to localStorage ('cognira_users') + memory cache
+  const savedUsers = saveUsersStore([provisioned, ...currentUsers]);
+  const storedProvisioned = savedUsers.find((u) => u.id === provisioned.id) || provisioned;
+
+  // Sync to remote cloud users (Auth backend + DB Gateway) without blocking or wiping local
+  await callAuthBackend({
+    action: 'create_user_temp',
+    id: storedProvisioned.id,
+    name: cleanName,
+    email: normalizedEmail,
+    role: normalizedRole,
+    studentCode: storedProvisioned.studentCode,
+    courseCode: storedProvisioned.courseCode,
+    tempPassword: cleanPass,
+  }).catch(() => null);
+  await syncUserToCloud(storedProvisioned).catch(() => null);
+
+  return {
+    ok: true,
+    user: sanitizeUser(storedProvisioned),
+    plainPassword: cleanPass,
+    tempPassword: cleanPass,
+    users: savedUsers.map(sanitizeUser),
+  };
+}
+
+export async function createUserWithTempPassword({
+  name,
+  email,
+  role = 'student',
+  courseCode = '',
+  tempPassword = null,
+}) {
+  const admin = assertAdminCaller();
+  const provisionRes = await provisionUserAccount({
+    name,
+    email,
+    role,
+    courseCode,
+    plainPassword: tempPassword,
+  });
+
+  if (!provisionRes.ok) {
+    return provisionRes;
+  }
+
+  const cleanPass = provisionRes.plainPassword;
+  const cleanEmail = provisionRes.user.email;
+  const cleanRole = provisionRes.user.role;
+  const cleanName = provisionRes.user.name;
 
   const emailResult = await sendEmail({
     to: cleanEmail,
@@ -950,35 +1228,43 @@ export async function createUserWithTempPassword({ name, email, role = 'student'
     actorRole: admin.role,
     action: 'CREATE_USER',
     targetType: 'user',
-    targetId: provisioned.id,
+    targetId: provisionRes.user.id,
     details: `Provisioned ${cleanRole} account for ${cleanEmail}.`,
   });
 
   return {
-    ok: true,
-    user: sanitizeUser(storedProvisioned),
+    ...provisionRes,
     tempPassword: cleanPass,
     emailResult,
-    users: memoryUsersStore.map(sanitizeUser),
   };
 }
 
 export async function promoteUserRole(userId, nextRole) {
   const admin = assertAdminCaller();
-  if (!VALID_ROLES.includes(nextRole)) {
+  const cleanNextRole = normalizeRole(nextRole);
+  if (!VALID_ROLES.includes(cleanNextRole)) {
     return { ok: false, error: 'Invalid role specified.' };
   }
-  if (admin.sub === userId && !isAdminRole(nextRole)) {
+  if (admin.sub === userId && !isAdminRole(cleanNextRole)) {
     return { ok: false, error: 'Cannot demote your own active Admin account.' };
   }
-  const target = memoryUsersStore.find((u) => u.id === userId);
+  const currentUsers = loadUsersStore();
+  const target = currentUsers.find((u) => u.id === userId);
   if (!target) {
     return { ok: false, error: 'User not found.' };
   }
   const prevRole = target.role;
-  memoryUsersStore = memoryUsersStore.map((u) =>
-    u.id === userId ? { ...u, role: nextRole } : u
+  let updatedTarget = null;
+  const saved = saveUsersStore(
+    currentUsers.map((u) => {
+      if (u.id === userId) {
+        updatedTarget = { ...u, role: cleanNextRole };
+        return updatedTarget;
+      }
+      return u;
+    })
   );
+  if (updatedTarget) await syncUserToCloud(updatedTarget).catch(() => {});
   appendAdminAuditLog({
     actorId: admin.sub,
     actorName: admin.name,
@@ -986,9 +1272,9 @@ export async function promoteUserRole(userId, nextRole) {
     action: 'CHANGE_USER_ROLE',
     targetType: 'user',
     targetId: userId,
-    details: `Changed ${target.email} role from ${prevRole} to ${nextRole}.`,
+    details: `Changed ${target.email} role from ${prevRole} to ${cleanNextRole}.`,
   });
-  return { ok: true, users: memoryUsersStore.map(sanitizeUser) };
+  return { ok: true, users: saved.map(sanitizeUser) };
 }
 
 export async function suspendUser(userId, reason) {
@@ -1001,27 +1287,20 @@ export async function suspendUser(userId, reason) {
     return { ok: false, error: 'A suspension reason is required.' };
   }
 
-  const target = memoryUsersStore.find((u) => u.id === userId);
-  const serverRes = await callAuthBackend({ action: 'suspend_user', userId, reason: cleanReason });
-  if (serverRes) {
-    if (serverRes.ok && Array.isArray(serverRes.users)) memoryUsersStore = serverRes.users;
-    if (serverRes.ok) {
-      appendAdminAuditLog({
-        actorId: admin.sub,
-        actorName: admin.name,
-        actorRole: admin.role,
-        action: 'SUSPEND_USER',
-        targetType: 'user',
-        targetId: userId,
-        details: `Suspended ${target?.email || userId}: ${cleanReason}`,
-      });
-    }
-    return serverRes;
-  }
-
-  memoryUsersStore = memoryUsersStore.map((u) =>
-    u.id === userId ? { ...u, status: 'suspended', suspensionReason: cleanReason } : u
+  const currentUsers = loadUsersStore();
+  const target = currentUsers.find((u) => u.id === userId);
+  let updatedTarget = null;
+  const saved = saveUsersStore(
+    currentUsers.map((u) => {
+      if (u.id === userId) {
+        updatedTarget = { ...u, status: 'suspended', suspensionReason: cleanReason };
+        return updatedTarget;
+      }
+      return u;
+    })
   );
+  await callAuthBackend({ action: 'suspend_user', userId, reason: cleanReason }).catch(() => null);
+  if (updatedTarget) await syncUserToCloud(updatedTarget).catch(() => {});
   appendAdminAuditLog({
     actorId: admin.sub,
     actorName: admin.name,
@@ -1031,32 +1310,25 @@ export async function suspendUser(userId, reason) {
     targetId: userId,
     details: `Suspended ${target?.email || userId}: ${cleanReason}`,
   });
-  return { ok: true, users: memoryUsersStore.map(sanitizeUser) };
+  return { ok: true, users: saved.map(sanitizeUser) };
 }
 
 export async function reactivateUser(userId) {
   const admin = assertAdminCaller();
-  const target = memoryUsersStore.find((u) => u.id === userId);
-  const serverRes = await callAuthBackend({ action: 'reactivate_user', userId });
-  if (serverRes) {
-    if (serverRes.ok && Array.isArray(serverRes.users)) memoryUsersStore = serverRes.users;
-    if (serverRes.ok) {
-      appendAdminAuditLog({
-        actorId: admin.sub,
-        actorName: admin.name,
-        actorRole: admin.role,
-        action: 'REACTIVATE_USER',
-        targetType: 'user',
-        targetId: userId,
-        details: `Reactivated ${target?.email || userId}.`,
-      });
-    }
-    return serverRes;
-  }
-
-  memoryUsersStore = memoryUsersStore.map((u) =>
-    u.id === userId ? { ...u, status: 'active', suspensionReason: '' } : u
+  const currentUsers = loadUsersStore();
+  const target = currentUsers.find((u) => u.id === userId);
+  let updatedTarget = null;
+  const saved = saveUsersStore(
+    currentUsers.map((u) => {
+      if (u.id === userId) {
+        updatedTarget = { ...u, status: 'active', suspensionReason: '' };
+        return updatedTarget;
+      }
+      return u;
+    })
   );
+  await callAuthBackend({ action: 'reactivate_user', userId }).catch(() => null);
+  if (updatedTarget) await syncUserToCloud(updatedTarget).catch(() => {});
   appendAdminAuditLog({
     actorId: admin.sub,
     actorName: admin.name,
@@ -1066,5 +1338,5 @@ export async function reactivateUser(userId) {
     targetId: userId,
     details: `Reactivated ${target?.email || userId}.`,
   });
-  return { ok: true, users: memoryUsersStore.map(sanitizeUser) };
+  return { ok: true, users: saved.map(sanitizeUser) };
 }

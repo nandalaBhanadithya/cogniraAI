@@ -1871,3 +1871,62 @@ export function cleanStoredDoubtKeys(
     }
   }
 }
+
+export const USERS_STORAGE_KEY = 'cognira_users';
+
+export async function syncUserToCloud(userRecord) {
+  if (!userRecord || !userRecord.email) return { ok: false, error: 'Invalid user record.' };
+  try {
+    const res = await fetch(DB_GATEWAY_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        action: 'upsert_user',
+        user: {
+          ...userRecord,
+          email: String(userRecord.email).trim().toLowerCase(),
+        },
+      }),
+    });
+    const contentType = res.headers?.get?.('content-type') || '';
+    if (!contentType.includes('application/json')) return { ok: false, fallback: true };
+    const data = await res.json();
+    return { ok: Boolean(data?.saved || data?.ok), ...data };
+  } catch {
+    return { ok: false, fallback: true };
+  }
+}
+
+export async function fetchCloudUsers() {
+  try {
+    const res = await fetch(DB_GATEWAY_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'get_users' }),
+    });
+    const contentType = res.headers?.get?.('content-type') || '';
+    if (!contentType.includes('application/json')) return [];
+    const data = await res.json();
+    return Array.isArray(data?.users) ? data.users : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function findCloudUserByEmail(email) {
+  const cleanEmail = String(email || '').trim().toLowerCase();
+  if (!cleanEmail) return null;
+  try {
+    const res = await fetch(DB_GATEWAY_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'find_user_by_email', email: cleanEmail }),
+    });
+    const contentType = res.headers?.get?.('content-type') || '';
+    if (!contentType.includes('application/json')) return null;
+    const data = await res.json();
+    return data?.user || null;
+  } catch {
+    return null;
+  }
+}

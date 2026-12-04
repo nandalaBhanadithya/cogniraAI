@@ -131,8 +131,10 @@ export default function AuthGateway({
       return;
     }
     if (!res.ok) {
-      setOtpDeliveryFailed(true);
-      setError(`Email delivery failed: ${res.error || 'Could not send OTP.'}`);
+      const errMsg = res.error || 'Could not send OTP.';
+      const isAccountNotFound = /no account found/i.test(errMsg);
+      setOtpDeliveryFailed(!isAccountNotFound);
+      setError(isAccountNotFound ? errMsg : `Email delivery failed: ${errMsg}`);
       return;
     }
     setOtpSentTo(res.email);

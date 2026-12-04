@@ -18,13 +18,18 @@ import {
   getLectureById,
   updateLectureItem,
 } from '../services/playlistClient';
-import {
+import * as dbClient from '../services/dbClient';
+
+const {
   getCachedMaterials,
   getQuestionBank,
   saveQuestionBank,
   saveQuiz,
   updatePublishedQuizAndMaterial,
-} from '../services/dbClient';
+} = dbClient;
+
+const getPdfFromVault =
+  dbClient.getPdfFromVault || dbClient.idbGetPdfVault || (async () => null);
 import { generateKnowledgeFromChunks } from '../services/mcqGenerator';
 import { chunkPdfPages } from '../services/quizEngine';
 import { computeQuestionsPerQuiz, MAX_QUIZ_ATTEMPTS } from '../services/quizSampler';
@@ -94,6 +99,67 @@ function parseBulkLines(rawText = '') {
   return { parsed, errors };
 }
 
+function buildLocalSentenceMcqs(sourceText = '', topic = 'Course Concepts', maxCount = 5) {
+  const cleanText = String(sourceText || '').replace(/\s+/g, ' ').trim();
+  if (!cleanText) return [];
+
+  const sentences = cleanText
+    .split(/(?<=[.!?])\s+|\n+/)
+    .map((s) => s.trim())
+    .filter((s) => s.length >= 25);
+
+  const pool = sentences.length > 0 ? sentences : [cleanText];
+  const fallbackTerms = [
+    'Invariant Preservation',
+    'Boundary Condition',
+    'Asymptotic Complexity',
+    'State Synchronization',
+    'Deterministic Hashing',
+    'Indexed Lookup',
+  ];
+
+  const extractedTerms = pool
+    .map((s) => {
+      const words = s
+        .replace(/[^a-zA-Z0-9\s-]/g, ' ')
+        .split(/\s+/)
+        .filter((w) => w.length >= 5);
+      return words.sort((a, b) => b.length - a.length)[0] || '';
+    })
+    .filter(Boolean);
+
+  return pool.slice(0, maxCount).map((sentence, idx) => {
+    const answerTerm =
+      extractedTerms[idx] || fallbackTerms[idx % fallbackTerms.length];
+    const distractors = [...extractedTerms, ...fallbackTerms]
+      .filter((t) => t.toLowerCase() !== answerTerm.toLowerCase())
+      .filter((t, i, arr) => arr.indexOf(t) === i)
+      .slice(0, 3);
+    while (distractors.length < 3) {
+      distractors.push(`Concept Option ${distractors.length + 1}`);
+    }
+
+    const maskedSentence = sentence.includes(answerTerm)
+      ? sentence.replace(new RegExp(`\\b${answerTerm}\\b`, 'i'), '______')
+      : `Which key concept best completes this statement from ${topic}: "${sentence.slice(0, 120)}${sentence.length > 120 ? '...' : ''}"?`;
+
+    const correctIndex = idx % 4;
+    const options = [...distractors];
+    options.splice(correctIndex, 0, answerTerm);
+
+    return normalizeMcqRecord(
+      {
+        question: maskedSentence,
+        options: options.slice(0, 4),
+        correctIndex,
+        conceptTag: topic || 'Study Material',
+        explanation: `Derived from source material: "${sentence.slice(0, 160)}"`,
+      },
+      idx
+    );
+  });
+}
+
 export default function MCQStudioModal({
   isOpen = false,
   onClose,
@@ -147,7 +213,15 @@ export default function MCQStudioModal({
           : [];
       setQuizTitle(liveLec.quizTitle || liveLec.title || target.title || 'Lecture Quiz');
       setQuestions(bank.map(normalizeMcqRecord));
-      setAiSourceText(liveLec.lectureNotes || liveLec.transcriptText || liveLec.summary || '');
+      setAiSourceText(
+        liveLec.attached_notes ||
+          liveLec.notes ||
+          liveLec.lectureNotes ||
+          liveLec.transcriptText ||
+          liveLec.transcript ||
+          liveLec.summary ||
+          ''
+      );
     } else if (target.kind === 'pdf') {
       const matId = target.materialId || target.id || '';
       const mats = getCachedMaterials();
@@ -164,8 +238,39 @@ export default function MCQStudioModal({
   }, [isOpen, target, initialTab]);
 
   useEffect(() => {
-    if (!isOpen || !target) return;
+    if (!isOpen || !target) return undefined;
     loadTargetBank();
+
+    let cancelled = false;
+    const hasTargetChunks = Array.isArray(target.chunks) && target.chunks.length > 0;
+    const matId =
+      target.materialId ||
+      (target.kind === 'pdf' ? target.id : '') ||
+      target.lecture?.attached_pdf_id ||
+      target.lecture?.materialId ||
+      '';
+
+    if (!hasTargetChunks && matId) {
+      getPdfFromVault(matId)
+        .then((vault) => {
+          if (cancelled || !vault) return;
+          const pagesText = Array.isArray(vault.pages)
+            ? vault.pages
+                .map((p) => (typeof p === 'string' ? p : p?.text || ''))
+                .filter(Boolean)
+                .join('\n\n')
+            : '';
+          const hydrated = pagesText || vault.rawText || '';
+          if (hydrated.trim()) {
+            setAiSourceText((prev) => (prev.trim() ? prev : hydrated));
+          }
+        })
+        .catch(() => {});
+    }
+
+    return () => {
+      cancelled = true;
+    };
   }, [isOpen, target, loadTargetBank]);
 
   const bulkPreview = useMemo(() => {
@@ -291,24 +396,90 @@ export default function MCQStudioModal({
     setFormError('');
     try {
       let generated = [];
-      if (target.kind === 'lecture') {
-        const lecId = target.id || target.lecture?.id || target.lecture?._id;
-        if (lecId) {
-          const res = await generateLectureMcqBank({
-            itemId: lecId,
-            notesText: aiSourceText || target.lecture?.title || quizTitle,
-            userRole,
-          });
-          generated = res?.mcqs || [];
+      let usedFallback = false;
+
+      // 1. Hydrate chunks/pages via getPdfFromVault() when target.chunks is empty
+      let resolvedChunks = Array.isArray(target.chunks) && target.chunks.length > 0
+        ? target.chunks
+        : [];
+      let fallbackSourceText =
+        aiSourceText ||
+        target.lecture?.attached_notes ||
+        target.lecture?.notes ||
+        target.lecture?.lectureNotes ||
+        target.lecture?.transcriptText ||
+        target.lecture?.transcript ||
+        target.lecture?.summary ||
+        '';
+
+      const matId =
+        target.materialId ||
+        (target.kind === 'pdf' ? target.id : '') ||
+        target.lecture?.attached_pdf_id ||
+        target.lecture?.materialId ||
+        '';
+
+      if (resolvedChunks.length === 0 && matId) {
+        try {
+          const vault = await getPdfFromVault(matId);
+          if (vault) {
+            if (Array.isArray(vault.chunks) && vault.chunks.length > 0) {
+              resolvedChunks = vault.chunks;
+            } else if (Array.isArray(vault.pages) && vault.pages.length > 0) {
+              const normalizedPages = vault.pages.map((p, idx) =>
+                typeof p === 'string'
+                  ? { pageNumber: idx + 1, text: p }
+                  : { pageNumber: p?.pageNumber || idx + 1, text: p?.text || '' }
+              );
+              resolvedChunks = chunkPdfPages(normalizedPages, 800);
+              const pageText = normalizedPages.map((p) => p.text).filter(Boolean).join('\n\n');
+              if (pageText.trim()) fallbackSourceText = pageText;
+            } else if (vault.rawText) {
+              fallbackSourceText = vault.rawText;
+            }
+          }
+        } catch {
+          // ignore vault read error and continue with lesson notes/transcript fallback
         }
-      } else {
-        const chunks = chunkPdfPages(
-          [{ pageNumber: 1, text: aiSourceText || quizTitle || 'Course study guide concepts.' }],
+      }
+
+      if (resolvedChunks.length === 0) {
+        resolvedChunks = chunkPdfPages(
+          [{ pageNumber: 1, text: fallbackSourceText || quizTitle || 'Course study guide concepts.' }],
           800
         );
-        const res = await generateKnowledgeFromChunks(chunks, { topic: quizTitle });
-        generated = res?.mcqs || [];
       }
+
+      const effectiveText =
+        fallbackSourceText ||
+        resolvedChunks.map((c) => c?.text || c?.content || '').filter(Boolean).join(' ') ||
+        quizTitle;
+
+      try {
+        if (target.kind === 'lecture') {
+          const lecId = target.id || target.lecture?.id || target.lecture?._id;
+          if (lecId) {
+            const res = await generateLectureMcqBank({
+              itemId: lecId,
+              notesText: effectiveText,
+              userRole,
+            });
+            generated = res?.mcqs || [];
+          }
+        } else {
+          const res = await generateKnowledgeFromChunks(resolvedChunks, { topic: quizTitle });
+          generated = res?.mcqs || [];
+        }
+      } catch {
+        generated = [];
+      }
+
+      // 2. Local sentence-based MCQ fallback if Gemini/Ollama API fails or returns empty
+      if (!Array.isArray(generated) || generated.length === 0) {
+        generated = buildLocalSentenceMcqs(effectiveText, quizTitle, 5);
+        usedFallback = generated.length > 0;
+      }
+
       if (generated.length > 0) {
         const existingPrompts = new Set(questions.map((q) => q.question.toLowerCase()));
         const uniqueNew = generated
@@ -316,7 +487,13 @@ export default function MCQStudioModal({
           .filter((g) => g.question && !existingPrompts.has(g.question.toLowerCase()));
         const nextBank = [...questions, ...uniqueNew];
         await persistBank(nextBank, quizTitle);
-        setStatusNotice(`Generated ${uniqueNew.length} unique AI MCQs (${nextBank.length} total).`);
+        setStatusNotice(
+          usedFallback
+            ? `Generated ${uniqueNew.length} local sentence-based fallback MCQs (${nextBank.length} total).`
+            : `Generated ${uniqueNew.length} unique AI MCQs (${nextBank.length} total).`
+        );
+      } else {
+        setFormError('No source text available to generate MCQs. Add notes, transcript, or attach a PDF first.');
       }
     } finally {
       setAiGenerating(false);

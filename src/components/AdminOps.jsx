@@ -326,6 +326,7 @@ export default function AdminOps() {
             name: row.name,
             email: row.email,
             role: row.role,
+            courseCode: row.courseCode,
             tempPassword: tempPass,
           });
           if (res.ok) {

@@ -358,6 +358,48 @@ export default async (req) => {
         return Response.json({ configured: true, saved: true, note: doc });
       }
 
+      case 'upsert_user': {
+        const rawUser = body.user;
+        if (!rawUser || !rawUser.email) {
+          return Response.json({ error: 'Invalid user payload' }, { status: 400 });
+        }
+        const usersCol = db.collection('users');
+        const email = String(rawUser.email).trim().toLowerCase();
+        const role = String(rawUser.role || 'student').trim().toLowerCase().replace(/[\s-]+/g, '_');
+        const { password: _dropPw, _id: _dropId, ...rest } = rawUser;
+        const doc = {
+          ...rest,
+          email,
+          role: ['student', 'teacher', 'admin', 'co_admin'].includes(role) ? role : 'student',
+          updatedAt: new Date().toISOString(),
+        };
+        await usersCol.updateOne({ email }, { $set: doc }, { upsert: true });
+        const saved = await usersCol.findOne({ email });
+        const { password: _p, passwordHash: _ph, _id: _mid, ...safeUser } = saved || doc;
+        return Response.json({ configured: true, saved: true, user: safeUser });
+      }
+
+      case 'get_users': {
+        const usersCol = db.collection('users');
+        const docs = await usersCol.find({}).sort({ createdAt: -1 }).limit(500).toArray();
+        const users = docs.map(({ _id, password, ...rest }) => rest);
+        return Response.json({ configured: true, users });
+      }
+
+      case 'find_user_by_email': {
+        const email = String(body.email || '').trim().toLowerCase();
+        if (!email) {
+          return Response.json({ configured: true, user: null });
+        }
+        const usersCol = db.collection('users');
+        const found = await usersCol.findOne({ email });
+        if (!found) {
+          return Response.json({ configured: true, user: null });
+        }
+        const { _id, password, ...safeUser } = found;
+        return Response.json({ configured: true, user: safeUser });
+      }
+
       default:
         return Response.json({ error: `Unknown action: ${action}` }, { status: 400 });
     }
