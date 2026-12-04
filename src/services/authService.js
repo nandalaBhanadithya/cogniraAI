@@ -881,6 +881,15 @@ export async function approvePasswordReset(requestId, customTempPassword = null)
   });
   const savedUsers = saveUsersStore(nextUsers);
   if (updatedTarget) {
+    await callAuthBackend({
+      action: 'admin_reset_temp_password',
+      id: updatedTarget.id,
+      name: updatedTarget.name,
+      email: updatedTarget.email,
+      role: updatedTarget.role,
+      studentCode: updatedTarget.studentCode,
+      tempPassword,
+    }).catch(() => null);
     await syncUserToCloud(updatedTarget).catch(() => {});
   }
 
@@ -1056,8 +1065,8 @@ export async function fetchAllUsers() {
   const localUsers = loadUsersStore();
   const serverRes = await callAuthBackend({ action: 'list_users' });
   if (serverRes?.ok && Array.isArray(serverRes.users)) {
-    const merged = saveUsersStore(mergeUsersPreservingExisting(localUsers, serverRes.users));
-    return merged.map(sanitizeUser);
+    const saved = saveUsersStore(serverRes.users);
+    return saved.map(sanitizeUser);
   }
   const cloudUsers = await fetchCloudUsers();
   if (Array.isArray(cloudUsers) && cloudUsers.length > 0) {
@@ -1164,7 +1173,7 @@ export async function provisionUserAccount({
   const storedProvisioned = savedUsers.find((u) => u.id === provisioned.id) || provisioned;
 
   // Sync to remote cloud users (Auth backend + DB Gateway) without blocking or wiping local
-  await callAuthBackend({
+  const authBackendRes = await callAuthBackend({
     action: 'create_user_temp',
     id: storedProvisioned.id,
     name: cleanName,
@@ -1174,6 +1183,10 @@ export async function provisionUserAccount({
     courseCode: storedProvisioned.courseCode,
     tempPassword: cleanPass,
   }).catch(() => null);
+  if (authBackendRes && authBackendRes.ok === false) {
+    saveUsersStore(currentUsers);
+    return { ok: false, error: authBackendRes.error || 'Database rejected user creation.' };
+  }
   await syncUserToCloud(storedProvisioned).catch(() => null);
 
   return {
@@ -1183,6 +1196,72 @@ export async function provisionUserAccount({
     tempPassword: cleanPass,
     users: savedUsers.map(sanitizeUser),
   };
+}
+
+export async function syncTempPasswordForResend({
+  email,
+  name,
+  role = 'student',
+  tempPassword,
+}) {
+  const cleanEmail = normalizeEmail(email);
+  const cleanRole = normalizeRole(role);
+  const cleanName = String(name || cleanEmail.split('@')[0] || '').trim();
+  const cleanPass = String(tempPassword || '').trim() || generateSecureTempPassword();
+  if (!cleanEmail || cleanPass.length < 6) {
+    return { ok: false, error: 'Email and temporary password (min 6 chars) are required.' };
+  }
+
+  const currentUsers = loadUsersStore();
+  const tempHash = hashPassword(cleanPass);
+  let targetUser = currentUsers.find((u) => normalizeEmail(u.email) === cleanEmail);
+  if (targetUser) {
+    targetUser = {
+      ...targetUser,
+      passwordHash: tempHash,
+      mustChangePassword: true,
+      status: 'active',
+    };
+    delete targetUser.password;
+  } else {
+    targetUser = {
+      id: `usr-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      name: cleanName,
+      email: cleanEmail,
+      passwordHash: tempHash,
+      role: cleanRole,
+      ...(cleanRole === 'student'
+        ? { studentCode: generateStudentCode(currentUsers, cleanEmail) }
+        : {}),
+      status: 'active',
+      mustChangePassword: true,
+      suspensionReason: '',
+      createdAt: new Date().toISOString(),
+    };
+  }
+
+  const nextUsers = [
+    targetUser,
+    ...currentUsers.filter((u) => normalizeEmail(u.email) !== cleanEmail),
+  ];
+  saveUsersStore(nextUsers);
+
+  const serverRes = await callAuthBackend({
+    action: 'admin_reset_temp_password',
+    id: targetUser.id,
+    name: targetUser.name,
+    email: targetUser.email,
+    role: targetUser.role,
+    studentCode: targetUser.studentCode,
+    tempPassword: cleanPass,
+  }).catch(() => null);
+
+  if (serverRes?.ok === false) {
+    return { ok: false, error: serverRes.error || 'Failed to sync temporary password with backend.' };
+  }
+
+  await syncUserToCloud(targetUser).catch(() => null);
+  return { ok: true, tempPassword: cleanPass };
 }
 
 export async function createUserWithTempPassword({

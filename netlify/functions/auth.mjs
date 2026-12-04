@@ -248,6 +248,42 @@ export default async (req) => {
     return Response.json({ ok: true, user: sanitizeServerUser(doc), users: allUsers }, { status: 201 });
   }
 
+  if (action === 'admin_reset_temp_password') {
+    const email = String(body.email || '').trim().toLowerCase();
+    const plainPassword = String(body.tempPassword || body.plainPassword || '').trim();
+    if (!email || plainPassword.length < 6) {
+      return Response.json({ ok: false, error: 'Email and temporary password (min 6 chars) are required.' }, { status: 400 });
+    }
+    const role = normalizeRole(body.role);
+    const now = new Date().toISOString();
+    await usersCol.updateOne(
+      { email },
+      {
+        $set: {
+          passwordHash: hashPassword(plainPassword),
+          mustChangePassword: true,
+          status: 'active',
+          updatedAt: now,
+        },
+        $setOnInsert: {
+          id: body.id || `usr-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          name: String(body.name || email.split('@')[0]).trim(),
+          email,
+          role,
+          ...(role === 'student'
+            ? { studentCode: body.studentCode || `STU-${new Date().getFullYear()}-${1000 + Math.floor(Math.random() * 9000)}` }
+            : {}),
+          suspensionReason: '',
+          createdAt: now,
+        },
+        $unset: { password: '' },
+      },
+      { upsert: true }
+    );
+    const users = (await usersCol.find({}).sort({ createdAt: -1 }).limit(500).toArray()).map(sanitizeServerUser);
+    return Response.json({ ok: true, users }, { status: 200 });
+  }
+
   if (action === 'change_temp_password') {
     const email = String(body.email || '').trim().toLowerCase();
     const newPerm = String(body.newPermanentPassword || '').trim();

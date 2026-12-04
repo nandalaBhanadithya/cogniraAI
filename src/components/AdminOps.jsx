@@ -26,6 +26,7 @@ import {
   approveUser,
   rejectUser,
   createUserWithTempPassword,
+  syncTempPasswordForResend,
   promoteUserRole,
   suspendUser,
   reactivateUser,
@@ -391,6 +392,27 @@ export default function AdminOps() {
         r.rowNumber === row.rowNumber ? { ...r, deliveryStatus: 'sending', deliveryError: '' } : r
       )
     );
+    const nextTempPass = row.tempPassword || generateSecureTempPassword(12);
+    const syncRes = await syncTempPasswordForResend({
+      email: row.email,
+      name: row.name,
+      role: row.role,
+      tempPassword: nextTempPass,
+    });
+    if (!syncRes.ok) {
+      setBulkRows((prev) =>
+        prev.map((r) =>
+          r.rowNumber === row.rowNumber
+            ? {
+                ...r,
+                deliveryStatus: 'failed',
+                deliveryError: syncRes.error || 'Failed to sync temporary password',
+              }
+            : r
+        )
+      );
+      return;
+    }
     const res = await sendEmail({
       to: row.email,
       template: 'welcome_credentials',
@@ -398,7 +420,7 @@ export default function AdminOps() {
         name: row.name,
         email: row.email,
         role: row.role,
-        tempPassword: row.tempPassword || generateSecureTempPassword(12),
+        tempPassword: syncRes.tempPassword,
       },
       category: 'onboarding',
     });
@@ -407,6 +429,7 @@ export default function AdminOps() {
         r.rowNumber === row.rowNumber
           ? {
               ...r,
+              tempPassword: syncRes.tempPassword,
               deliveryStatus: res.ok ? 'delivered' : 'failed',
               deliveryError: res.ok ? '' : res.error || 'Delivery failed',
             }
