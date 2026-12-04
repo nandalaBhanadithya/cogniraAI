@@ -1,0 +1,421 @@
+// src/components/CourseStructureTree.jsx
+import React, { useState, useRef } from 'react';
+import {
+  Folder,
+  FolderPlus,
+  Plus,
+  Eye,
+  Pencil,
+  Video,
+  FileText,
+  ClipboardCheck,
+  Settings,
+  Trash2,
+  Link2,
+  UploadCloud,
+  BrainCircuit,
+  Award,
+} from 'lucide-react';
+import ActionOverflowMenu from './ActionOverflowMenu';
+import { resolveVideoLink } from '../utils/videoLinkResolver';
+import { getCourseExamConfig } from '../services/courseExamSampler';
+
+export default function CourseStructureTree({
+  course,
+  modules = [],
+  courseItems = [],
+  isTeacher = true,
+  onRenameModule,
+  onUpdateUnlockRule,
+  onDeleteModule,
+  onOpenAddVideo,
+  onOpenAddSubLecture,
+  onOpenAddAssignment,
+  onOpenUploadPdf,
+  onOpenPreviewLesson,
+  onOpenEditLesson,
+  onOpenLessonNotes,
+  onOpenLessonMcqs,
+  onOpenPreviewMcqs,
+  onOpenCreateModuleQuiz,
+  onOpenCourseExam,
+  onDeleteLesson,
+  onAddModule,
+}) {
+  // 100% of hooks unconditionally at the top
+  const [renamingModuleId, setRenamingModuleId] = useState(null);
+  const [renameModuleTitle, setRenameModuleTitle] = useState('');
+  const [showAddModuleForm, setShowAddModuleForm] = useState(false);
+  const [newModuleTitle, setNewModuleTitle] = useState('');
+  const unlockSelectRefs = useRef({});
+
+  const cid = course?.id || course?._id || '';
+
+  const handleCreateModule = async (e) => {
+    e.preventDefault();
+    if (!newModuleTitle.trim()) return;
+    await onAddModule?.(cid, newModuleTitle.trim());
+    setNewModuleTitle('');
+    setShowAddModuleForm(false);
+  };
+
+  return (
+    <div className="space-y-4">
+      {/* Course Header */}
+      <div className="pb-3 border-b border-slate-200 dark:border-slate-800">
+        <div className="flex items-start justify-between gap-3">
+          <div className="min-w-0">
+            <h3 className="text-base font-extrabold text-slate-900 dark:text-slate-100 truncate">
+              {course?.title || 'Course'}
+            </h3>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 line-clamp-2">
+              {course?.description || 'Structured video modules & grounded PDF quizzes'}
+            </p>
+          </div>
+          <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-indigo-500/10 text-indigo-600 dark:text-indigo-400 border border-indigo-500/25 shrink-0">
+            {courseItems.length} {courseItems.length === 1 ? 'Lecture' : 'Lectures'}
+          </span>
+        </div>
+      </div>
+
+      {/* Indented Module -> Lesson Tree */}
+      {modules.length === 0 && courseItems.length === 0 ? (
+        <p className="text-xs text-slate-500 dark:text-slate-400 italic">
+          No modules or lectures added yet.
+        </p>
+      ) : (
+        <div className="space-y-4">
+          {modules.map((mod) => {
+            const lectures = mod.lectures || [];
+            return (
+              <div
+                key={mod.id}
+                data-testid={`main-module-folder-${mod.id}`}
+                data-crush-source
+                className="space-y-1.5"
+              >
+                {/* Module Header Row */}
+                <div className="flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                  {renamingModuleId === mod.id ? (
+                    <div className="flex items-center gap-1.5 flex-1 min-w-0">
+                      <input
+                        type="text"
+                        value={renameModuleTitle}
+                        onChange={(e) => setRenameModuleTitle(e.target.value)}
+                        aria-label="Rename main module"
+                        className="flex-1 px-2 py-1 rounded-lg bg-slate-50 dark:bg-slate-950 border border-indigo-500 text-xs font-bold"
+                      />
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          if (!renameModuleTitle.trim()) return;
+                          await onRenameModule?.(mod.id, renameModuleTitle.trim());
+                          setRenamingModuleId(null);
+                        }}
+                        className="px-2.5 py-1 rounded-lg bg-indigo-600 text-white text-[11px] font-bold cursor-pointer"
+                      >
+                        Save
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="flex items-center gap-2 min-w-0 flex-1">
+                      <Folder className="w-4 h-4 text-amber-500 shrink-0" />
+                      <span className="text-xs sm:text-sm font-extrabold text-slate-900 dark:text-slate-100 truncate">
+                        {mod.number}. {mod.title}
+                      </span>
+                    </div>
+                  )}
+
+                  {isTeacher && (
+                    <div className="flex items-center gap-2 shrink-0">
+                      <select
+                        ref={(el) => {
+                          unlockSelectRefs.current[mod.id] = el;
+                        }}
+                        aria-label={`Unlock rule for ${mod.title}`}
+                        value={mod.unlockRule?.type || 'none'}
+                        onChange={(e) => onUpdateUnlockRule?.(mod.id, e.target.value)}
+                        className="px-2.5 py-1 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-[11px] font-semibold text-slate-700 dark:text-slate-200 cursor-pointer"
+                      >
+                        <option value="none">Always Open</option>
+                        <option value="mastery">&gt;60% Prior Mastery</option>
+                        <option value="date">Scheduled Drip Date</option>
+                      </select>
+
+                      {mod.unlockRule?.type === 'date' && (
+                        <input
+                          type="datetime-local"
+                          aria-label={`Drip unlock date for ${mod.title}`}
+                          value={String(mod.unlockRule.unlockAt || '').slice(0, 16)}
+                          onChange={(e) =>
+                            onUpdateUnlockRule?.(mod.id, 'date_value', e.target.value)
+                          }
+                          className="px-2 py-1 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-[11px]"
+                        />
+                      )}
+
+                      <ActionOverflowMenu
+                        ariaLabel={`Module actions for ${mod.title}`}
+                        menuTestId={`module-menu-${mod.id}`}
+                        alwaysVisible={true}
+                        items={[
+                          {
+                            label: 'Edit Module',
+                            icon: Pencil,
+                            onClick: () => {
+                              setRenamingModuleId(mod.id);
+                              setRenameModuleTitle(mod.title);
+                            },
+                          },
+                          {
+                            label: 'Add Video',
+                            icon: Video,
+                            onClick: () => onOpenAddVideo?.(mod),
+                          },
+                          {
+                            label: 'Add Sub-Lecture',
+                            icon: Plus,
+                            onClick: () => onOpenAddSubLecture?.(mod),
+                          },
+                          {
+                            label: '+ Create Manual Quiz',
+                            icon: BrainCircuit,
+                            onClick: () => onOpenCreateModuleQuiz?.(mod),
+                          },
+                          {
+                            label: 'Add Assignment',
+                            icon: ClipboardCheck,
+                            onClick: () => onOpenAddAssignment?.(mod),
+                          },
+                          {
+                            label: 'Upload PDF to Module',
+                            icon: FileText,
+                            onClick: () => onOpenUploadPdf?.(mod),
+                          },
+                          {
+                            label: 'Module Settings',
+                            icon: Settings,
+                            onClick: () => unlockSelectRefs.current[mod.id]?.focus(),
+                          },
+                          {
+                            label: 'Delete Module',
+                            icon: Trash2,
+                            destructive: true,
+                            crushPreviewTitle: mod.title,
+                            onClick: () => onDeleteModule?.(mod),
+                          },
+                        ]}
+                      />
+                    </div>
+                  )}
+                </div>
+
+                {/* Indented Tree Connector & Lesson Rows */}
+                <div className="ml-3 pl-4 border-l-2 border-slate-200 dark:border-slate-800 space-y-1.5">
+                  {lectures.map((it) => {
+                    const iid = it.id || it._id;
+                    const mcqLen = (it.cached_mcqs || []).length;
+                    const resolvedVid = resolveVideoLink(it.embedUrl || it.video_url || '');
+                    const providerLabel =
+                      it.providerType || (resolvedVid.valid ? resolvedVid.providerLabel : '');
+                    const durLabel = it.duration || it.video_metadata?.duration || '10:00';
+                    const metaParts = [
+                      providerLabel || null,
+                      durLabel,
+                      `${mcqLen} MCQs`,
+                    ].filter(Boolean);
+
+                    return (
+                      <div
+                        key={iid}
+                        data-testid={`lecture-row-${iid}`}
+                        data-crush-source
+                        className="group relative pl-3 pr-2.5 py-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-indigo-300 dark:hover:border-slate-700 flex items-center justify-between gap-3 transition-colors"
+                      >
+                        {/* Horizontal branch connector tick */}
+                        <span
+                          aria-hidden="true"
+                          className="absolute -left-4 top-1/2 w-3.5 h-0.5 bg-slate-200 dark:bg-slate-800"
+                        />
+
+                        <div className="min-w-0 flex-1 space-y-0.5">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span className="text-xs font-bold text-slate-900 dark:text-slate-100 truncate">
+                              <span className="font-mono text-indigo-600 dark:text-indigo-400 mr-1.5">
+                                {it.code || `${mod.number}.1`}
+                              </span>
+                              {it.title}
+                            </span>
+                            {it.isFreePreview && (
+                              <span className="px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-[10px] font-bold shrink-0">
+                                Free Preview
+                              </span>
+                            )}
+                          </div>
+                          <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                            {metaParts.join(' • ')}
+                          </p>
+                        </div>
+
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => onOpenPreviewLesson?.(it)}
+                            aria-label={`Preview ${it.title}`}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-[11px] font-semibold cursor-pointer"
+                          >
+                            <Eye className="w-3 h-3 text-indigo-500 dark:text-indigo-400" />
+                            <span>Preview</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onOpenEditLesson?.(it, mod, 'link')}
+                            aria-label={`Edit & Notes ${it.title}`}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-[11px] font-semibold cursor-pointer"
+                          >
+                            <Pencil className="w-3 h-3 text-amber-500 dark:text-amber-400" />
+                            <span>Edit</span>
+                          </button>
+
+                          {isTeacher && (
+                            <ActionOverflowMenu
+                              ariaLabel={`Lesson actions for ${it.title}`}
+                              menuTestId={`lesson-menu-${iid}`}
+                              items={[
+                                {
+                                  label: 'Change Video Link',
+                                  icon: Link2,
+                                  onClick: () => onOpenEditLesson?.(it, mod, 'link'),
+                                },
+                                {
+                                  label: 'Replace Video',
+                                  icon: UploadCloud,
+                                  onClick: () => onOpenEditLesson?.(it, mod, 'upload'),
+                                },
+                                {
+                                  label: 'Add Notes / Attach PDF',
+                                  icon: FileText,
+                                  onClick: () => onOpenLessonNotes?.(it),
+                                },
+                                {
+                                  label: 'Manage MCQs',
+                                  icon: BrainCircuit,
+                                  onClick: () => onOpenLessonMcqs?.(it),
+                                },
+                                {
+                                  label: 'Preview MCQs',
+                                  icon: Eye,
+                                  onClick: () => onOpenPreviewMcqs?.(it),
+                                },
+                                {
+                                  label: 'Delete Lesson',
+                                  icon: Trash2,
+                                  destructive: true,
+                                  crushPreviewTitle: it.title,
+                                  onClick: () => onDeleteLesson?.(it),
+                                },
+                              ]}
+                            />
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+
+                  {/* Terminal Branch Action: + Add Lesson */}
+                  {isTeacher && (
+                    <div className="relative pl-3 pt-0.5">
+                      <span
+                        aria-hidden="true"
+                        className="absolute -left-4 top-1/2 w-3.5 h-0.5 bg-slate-200 dark:bg-slate-800"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => onOpenAddSubLecture?.(mod)}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-bold text-indigo-600 dark:text-indigo-400 hover:bg-indigo-500/10 transition-colors cursor-pointer"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                        <span>Add Lesson</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Single Structural Bottom Action: + Add Module */}
+      {isTeacher &&
+        (showAddModuleForm ? (
+          <form
+            onSubmit={handleCreateModule}
+            className="p-3 rounded-xl bg-white dark:bg-slate-900 border border-amber-500/40 flex items-center gap-2"
+          >
+            <input
+              type="text"
+              required
+              value={newModuleTitle}
+              onChange={(e) => setNewModuleTitle(e.target.value)}
+              placeholder="Main Module Title (e.g. 2 Data Structures)"
+              className="flex-1 px-2.5 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs"
+            />
+            <button
+              type="button"
+              onClick={() => setShowAddModuleForm(false)}
+              className="px-2 py-1 text-xs text-slate-500 cursor-pointer"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              className="px-3 py-1 rounded-lg bg-amber-600 text-white text-xs font-bold cursor-pointer"
+            >
+              Create Module
+            </button>
+          </form>
+        ) : (
+          <button
+            type="button"
+            onClick={() => setShowAddModuleForm(true)}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold text-amber-600 dark:text-amber-400 hover:bg-amber-500/10 transition-colors cursor-pointer"
+          >
+            <FolderPlus className="w-3.5 h-3.5" />
+            <span>+ Add Module</span>
+          </button>
+        ))}
+
+      {/* Pinned Terminal Module Slot: Final Course Exam */}
+      {(() => {
+        const examCfg = getCourseExamConfig(cid);
+        return (
+          <div
+            data-testid={`final-course-exam-card-${cid}`}
+            className="p-4 rounded-2xl bg-gradient-to-r from-indigo-500/10 via-purple-500/10 to-transparent border border-indigo-500/30 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+          >
+            <div className="space-y-0.5 min-w-0">
+              <p className="text-xs sm:text-sm font-extrabold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
+                <span aria-hidden="true">🎓</span>
+                <span>Final Course Exam</span>
+              </p>
+              <p className="text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                All Modules (Proportional) • {examCfg.targetCount} MCQs • {examCfg.timeLimitMinutes} Mins • &gt;60% Pass
+              </p>
+            </div>
+            {isTeacher && (
+              <button
+                type="button"
+                onClick={() => onOpenCourseExam?.(course)}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold cursor-pointer shrink-0 transition-colors"
+              >
+                <Award className="w-3.5 h-3.5" />
+                <span>Configure / Generate Course Exam</span>
+              </button>
+            )}
+          </div>
+        );
+      })()}
+    </div>
+  );
+}

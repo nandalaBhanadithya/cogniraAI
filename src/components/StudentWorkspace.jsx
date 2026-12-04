@@ -7,33 +7,22 @@ import {
   RotateCw,
   Sparkles,
   Award,
-  Flame,
   Layers,
-  Check,
   FileText,
-  Activity,
-  Loader2,
-  BrainCircuit,
   ShieldAlert,
   Maximize2,
   Minimize2,
   BookOpen,
   LayoutDashboard,
   Video,
-  ClipboardCheck,
   CheckCircle2,
-  ArrowRight,
-  BellRing,
-  FastForward,
-  ExternalLink,
   ListVideo,
-  Home,
-  Search,
-  User,
-  PenTool,
   BarChart3,
 } from 'lucide-react';
 import { executeAiAction } from '../services/aiClient';
+import { listCertificatesForStudent } from '../services/governanceService';
+import CertificateQrCode from './CertificateQrCode';
+import FullViewQuizArena from './student/FullViewQuizArena';
 import {
   initHydrateFromDb,
   saveQuizAttempt,
@@ -66,7 +55,9 @@ import CourseEnrollmentCard from './student/CourseEnrollmentCard';
 import QuizAnalytics from './student/QuizAnalytics';
 import FlashcardsView from './student/FlashcardsView';
 import PDFReferenceReader from './student/PDFReferenceReader';
-import { sanitizeFlashcard, sanitizeStudyText } from '../utils/sanitizeStudyText';
+import { listUserCertificates } from '../services/certificateService';
+import { downloadCertificatePdf } from '../utils/certificatePdfGenerator';
+import CourseCompletionModal from './CourseCompletionModal';
 import { listCourseAssignments } from '../services/assignmentService';
 import { listTeacherPlaylists } from '../services/playlistClient';
 import {
@@ -120,7 +111,9 @@ export default function StudentWorkspace({
   const [selectedMaterialId, setSelectedMaterialId] = useState(() => getCachedMaterials()[0]?.id || null);
   const [persistedQuizzes, setPersistedQuizzes] = useState(() => getCachedQuizzesWithMaterials());
   const [selectedQuizId, setSelectedQuizId] = useState(() => getCachedQuizzesWithMaterials()[0]?.id || null);
-  const [pastAttempts, setPastAttempts] = useState(() => getCachedQuizAttempts(DEFAULT_STUDENT_ID));
+  const [pastAttempts, setPastAttempts] = useState(() =>
+    getCachedQuizAttempts(studentId || DEFAULT_STUDENT_ID)
+  );
   const [flashcards, setFlashcards] = useState(() => getCachedFlashcards(DEFAULT_STUDENT_ID));
   const [flippedCardIds, setFlippedCardIds] = useState({});
 
@@ -131,6 +124,7 @@ export default function StudentWorkspace({
   const [drawerPage, setDrawerPage] = useState(1);
   const [searchQuery, setSearchQuery] = useState('');
   const [sidebarHovered, setSidebarHovered] = useState(false);
+  const [previewCertificate, setPreviewCertificate] = useState(null);
   const [assignedPlaylistData, setAssignedPlaylistData] = useState({ playlists: [], items: [], itemChunks: [] });
   const [selectedPlaylistId, setSelectedPlaylistId] = useState('');
   const [lessonProgress, setLessonProgress] = useState({});
@@ -870,7 +864,7 @@ export default function StudentWorkspace({
       if (outcome === 'got_it') {
         const days = res.data.srsStage === 1 ? 4 : res.data.srsStage === 2 ? 7 : 30;
         setNotificationToast(`Scheduled "${card.concept_tag}" for review in +${days} days`);
-        setTimeout(() => setNotificationToast(null), 3000);
+        setTimeout(() => setNotificationToast(null), 4000);
       }
     }
   };
@@ -879,7 +873,7 @@ export default function StudentWorkspace({
     const updated = simulateSrsTimeJump(days, DEFAULT_STUDENT_ID);
     setFlashcards(updated);
     setNotificationToast(`Simulated +${days} days — matured flashcards are now due for review.`);
-    setTimeout(() => setNotificationToast(null), 3500);
+    setTimeout(() => setNotificationToast(null), 4000);
   };
 
   const handleOpenSourcePdfFromFlashcard = (card) => {
@@ -925,15 +919,19 @@ export default function StudentWorkspace({
     { id: 'playlists', label: 'Courses Enrolled', icon: ListVideo },
     { id: 'flashcards', label: 'Flashcards', icon: BookOpen },
     { id: 'analytics', label: 'Quiz Analytics', icon: BarChart3 },
+    { id: 'certificates', label: 'Certificates', icon: Award },
   ];
 
   return (
     <div className="min-h-[calc(100vh-3.5rem)] bg-slate-50 dark:bg-[#090d16] text-slate-900 dark:text-slate-100 flex animate-in fade-in duration-200 transition-colors">
       {/* Toast Alert */}
       {notificationToast && (
-        <div className="fixed top-16 right-6 z-50 bg-slate-900 text-white px-4 py-3 rounded-2xl shadow-xl flex items-center space-x-3 border border-slate-700">
-          <Sparkles className="w-4 h-4 text-indigo-400" />
-          <span className="text-xs font-semibold">{notificationToast}</span>
+        <div
+          role="status"
+          className="fixed bottom-5 right-5 z-[100] max-w-sm w-auto break-words bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 px-4 py-3 rounded-2xl shadow-xl flex items-center space-x-3 border border-slate-200 dark:border-slate-700"
+        >
+          <Sparkles className="w-4 h-4 text-indigo-500 dark:text-indigo-400 shrink-0" />
+          <span className="text-xs font-semibold break-words">{notificationToast}</span>
         </div>
       )}
 
@@ -975,7 +973,7 @@ export default function StudentWorkspace({
       )}
 
       {/* Main Content Container */}
-      <div className="flex-1 min-w-0 max-w-7xl mx-auto px-4 sm:px-6 pt-6 pb-10 space-y-6">
+      <div className="flex-1 min-w-0 max-w-7xl mx-auto px-4 sm:px-6 pr-12 sm:pr-14 pt-6 pb-10 space-y-6">
 
         {/* TAB 1: OVERVIEW (12-Column Bento Grid, Strictly Course-Scoped) */}
         {studentTab === 'overview' && (
@@ -1382,6 +1380,9 @@ export default function StudentWorkspace({
             <div className={studentTab === 'analytics' ? 'lg:col-span-12' : 'lg:col-span-7'}>
               <QuizAnalytics
                 attempts={courseScopedAttempts}
+                allAttempts={pastAttempts}
+                activeCourseTitle={selectedPlaylist?.title || ''}
+                studentId={studentId || DEFAULT_STUDENT_ID}
                 onPracticeDrill={() => {
                   if (activeQuiz) handleStartExam(activeQuiz);
                   else setStudentTab('assessments');
@@ -1405,247 +1406,165 @@ export default function StudentWorkspace({
           )}
         </div>
       )}
+
+      {/* TAB 5: CERTIFICATES */}
+      {studentTab === 'certificates' && (() => {
+        const myCerts = listUserCertificates(studentId || DEFAULT_STUDENT_ID);
+        return (
+          <div data-testid="student-certificates-view" className="space-y-6">
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-6 space-y-4 shadow-sm">
+              <div className="flex items-center gap-2">
+                <Award className="w-5 h-5 text-indigo-600 dark:text-indigo-400" />
+                <h2 className="text-base sm:text-lg font-extrabold text-slate-900 dark:text-slate-100">
+                  My Course Certificates ({myCerts.length})
+                </h2>
+              </div>
+              {myCerts.length === 0 ? (
+                <p className="text-xs text-slate-500 dark:text-slate-400 py-4">
+                  Complete 100% of Passive (Videos &amp; PDFs) and 100% of Active (Quizzes ≥80% &amp; Assignments) requirements to unlock your official certificate.
+                </p>
+              ) : (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  {myCerts.map((cert) => {
+                    const isIssued = cert.status === 'issued' || cert.status === 'published';
+                    return (
+                      <div
+                        key={cert.id}
+                        className="p-5 rounded-2xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-3"
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div>
+                            <p className="text-sm font-extrabold text-slate-900 dark:text-slate-100">
+                              {cert.course_name || cert.courseTitle}
+                            </p>
+                            <p className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                              ID: {cert.certificate_number || cert.verificationId}
+                            </p>
+                          </div>
+                          <span
+                            className={`px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase ${
+                              isIssued
+                                ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-300 border border-emerald-500/30'
+                                : cert.status === 'revoked'
+                                ? 'bg-rose-500/15 text-rose-600 dark:text-rose-300 border border-rose-500/30'
+                                : 'bg-amber-500/15 text-amber-600 dark:text-amber-300 border border-amber-500/30'
+                            }`}
+                          >
+                            {isIssued
+                              ? 'Verified'
+                              : cert.status === 'revoked'
+                              ? 'Revoked'
+                              : cert.status === 'pending_teacher_signature'
+                              ? 'Pending Teacher Signature'
+                              : 'Pending Admin Validation'}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => setPreviewCertificate(cert)}
+                            className="flex-1 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold cursor-pointer"
+                          >
+                            View Certificate
+                          </button>
+                          {isIssued && (
+                            <button
+                              type="button"
+                              onClick={() => downloadCertificatePdf(cert, null, studentId)}
+                              className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold cursor-pointer"
+                            >
+                              Download PDF
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
+        );
+      })()}
       </div>
 
-      {/* Cheat-Resistant Distraction-Free Fullscreen Exam Overlay (Questions + In-Fullscreen Results Report) */}
-      {isExamOpen && activeQuiz && (
+      {/* Full-Screen Certificate Preview Modal */}
+      {previewCertificate && (
         <div
-          onCopy={(e) => e.preventDefault()}
-          onCut={(e) => e.preventDefault()}
-          onPaste={(e) => e.preventDefault()}
-          onContextMenu={(e) => e.preventDefault()}
-          className="fixed inset-0 z-50 bg-slate-50 dark:bg-slate-950 overflow-y-auto select-none"
+          data-testid="certificate-preview-modal"
+          className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-sm flex items-center justify-center p-4"
         >
-          {examStage === 'questions' ? (
-            <div className="max-w-3xl mx-auto px-4 sm:px-6 py-8 space-y-6">
-              <div className="flex flex-wrap items-center justify-between gap-2 pb-4 border-b border-slate-200 dark:border-slate-800">
+          <div className="bg-white dark:bg-slate-900 border-4 border-indigo-500/40 rounded-3xl max-w-2xl w-full p-8 space-y-6 text-center shadow-2xl">
+            <p className="text-xs font-bold uppercase tracking-widest text-indigo-600 dark:text-indigo-400">
+              {previewCertificate.issuerName || 'cogniraAI Academic Board'}
+            </p>
+            <h2 className="text-2xl sm:text-3xl font-extrabold text-slate-900 dark:text-white">
+              Certificate of Completion
+            </h2>
+            <p className="text-sm text-slate-600 dark:text-slate-300">
+              Presented to <span className="font-extrabold text-slate-900 dark:text-white">{previewCertificate.studentName}</span> for completing
+            </p>
+            <p className="text-xl font-bold text-indigo-600 dark:text-indigo-300">
+              {previewCertificate.courseTitle}
+            </p>
+            <div className="flex items-center justify-center gap-8 pt-4 border-t border-slate-200 dark:border-slate-800 text-xs">
+              <div>
+                <p className="font-mono text-slate-500 dark:text-slate-400">Verification ID</p>
+                <p className="font-bold text-slate-900 dark:text-slate-100">{previewCertificate.verificationId}</p>
+              </div>
+              {previewCertificate.teacherSignature && (
                 <div>
-                  <div className="flex items-center space-x-2">
-                    <p className="text-xs font-semibold text-indigo-600 dark:text-indigo-400">
-                      Focus-Protected 6-Question Assessment
-                    </p>
-                    {examBankRecycled && (
-                      <span className="text-[11px] font-bold px-2 py-0.5 rounded-full bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800">
-                        Full Bank Completed — Reviewing Priority Weak Concepts
-                      </span>
-                    )}
-                  </div>
-                  <h2 className="text-lg sm:text-xl font-extrabold text-slate-900 dark:text-slate-100 mt-0.5">
-                    {activeQuiz.courses_materials?.title || activeQuiz.title || 'Course Assessment'}
-                  </h2>
+                  <p className="font-mono text-slate-500 dark:text-slate-400">Instructor Signature</p>
+                  <p className="font-bold italic text-slate-900 dark:text-slate-100">{previewCertificate.teacherSignature}</p>
                 </div>
-                <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">
-                  {Object.keys(quizAnswers).length} / {activeExamQuestions.length} answered
-                </span>
-              </div>
-
-              <div className="space-y-5">
-                {activeExamQuestions.map((q, qIdx) => {
-                  const qId = q._id || q.id;
-                  const selected = quizAnswers[qId];
-                  return (
-                    <div
-                      key={qId}
-                      className="p-6 rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-4"
-                    >
-                      <p className="text-sm font-bold text-slate-900 dark:text-slate-100 leading-relaxed">
-                        <span className="text-indigo-600 dark:text-indigo-400 mr-2">Q{qIdx + 1}.</span>
-                        {stripQuizMetadata(q.question)}
-                      </p>
-
-                      <div className="space-y-2">
-                        {(q.options || []).map((opt, optIdx) => {
-                          const isPicked = selected === optIdx;
-                          return (
-                            <button
-                              key={optIdx}
-                              type="button"
-                              onClick={() => handleSelectOption(qId, optIdx)}
-                              className={`w-full text-left px-4 py-3 rounded-2xl border text-xs sm:text-sm transition-all cursor-pointer ${
-                                isPicked
-                                  ? 'bg-indigo-50 dark:bg-indigo-950/60 border-indigo-500 text-indigo-950 dark:text-indigo-100 font-semibold'
-                                  : 'bg-slate-50 dark:bg-slate-800/50 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:border-indigo-300'
-                              }`}
-                            >
-                              <span className="font-mono font-bold mr-2.5">
-                                {String.fromCharCode(65 + optIdx)}.
-                              </span>
-                              {stripQuizMetadata(opt)}
-                            </button>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-
-              <div className="pt-2 pb-10">
-                <button
-                  type="button"
-                  onClick={() => finalizeQuizSubmission(null)}
-                  className="w-full py-3.5 rounded-2xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-sm shadow-md cursor-pointer"
-                >
-                  Submit Assessment
-                </button>
-              </div>
+              )}
+              {previewCertificate.stampDataUrl && (
+                <img
+                  src={previewCertificate.stampDataUrl}
+                  alt="Official Institutional Stamp"
+                  className="h-12 w-12 object-contain rounded-lg bg-white p-1 border border-slate-200"
+                />
+              )}
+              <CertificateQrCode certificateId={previewCertificate.id} size={84} />
             </div>
-          ) : (
-            /* In-Fullscreen Performance & Improvement Report */
-            activeExamReport && (
-              <div className="max-w-3xl mx-auto px-4 sm:px-6 py-10 space-y-6">
-                <div className="bg-white dark:bg-slate-900 rounded-3xl p-6 sm:p-8 border border-slate-200 dark:border-slate-800 space-y-6">
-                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-5 border-b border-slate-100 dark:border-slate-800">
-                    <div>
-                      <p className="text-xs font-semibold text-indigo-600 dark:text-indigo-400">
-                        Performance & Improvement Report
-                      </p>
-                      <h2 className="text-xl sm:text-2xl font-extrabold text-slate-900 dark:text-slate-100">
-                        {activeExamReport.analysisReport?.quizTitle}
-                      </h2>
-                    </div>
-
-                    <span
-                      className={`inline-flex items-center space-x-1.5 px-3 py-1 rounded-full text-xs font-bold ${
-                        activeExamReport.analysisReport?.integrityStatus === 'Verified Clean'
-                          ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800'
-                          : 'bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800'
-                      }`}
-                    >
-                      <CheckCircle2 className="w-3.5 h-3.5" />
-                      <span>{activeExamReport.analysisReport?.integrityStatus}</span>
-                    </span>
-                  </div>
-
-                  {/* Overall Score & Accuracy */}
-                  <div className="grid grid-cols-2 gap-4">
-                    <div className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-800">
-                      <span className="text-xs text-slate-500 dark:text-slate-400">Overall Score</span>
-                      <p className="text-3xl font-extrabold text-indigo-600 dark:text-indigo-400 mt-1">
-                        {activeExamReport.scorePct}%
-                      </p>
-                    </div>
-                    <div className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-800">
-                      <span className="text-xs text-slate-500 dark:text-slate-400">Accuracy</span>
-                      <p className="text-3xl font-extrabold text-slate-900 dark:text-slate-100 mt-1">
-                        {activeExamReport.analysisReport?.correctCount} /{' '}
-                        {activeExamReport.analysisReport?.totalQuestions}
-                      </p>
-                    </div>
-                  </div>
-
-                  {/* Behavioural Insight Summary */}
-                  <div className="space-y-3">
-                    <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">
-                      Behavioural Insight Summary
-                    </h3>
-                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
-                      <div className="p-3 rounded-2xl bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800">
-                        <span className="font-semibold text-emerald-800 dark:text-emerald-300 block">
-                          Solid Mastery
-                        </span>
-                        <span className="text-lg font-extrabold text-emerald-900 dark:text-emerald-200">
-                          {activeExamReport.analysisReport?.behavioralCounts?.solidMastery || 0}
-                        </span>
-                      </div>
-                      <div className="p-3 rounded-2xl bg-amber-50/70 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800">
-                        <span className="font-semibold text-amber-800 dark:text-amber-300 block">
-                          Conceptual Confusion
-                        </span>
-                        <span className="text-lg font-extrabold text-amber-900 dark:text-amber-200">
-                          {activeExamReport.analysisReport?.behavioralCounts?.conceptualConfusion || 0}
-                        </span>
-                      </div>
-                      <div className="p-3 rounded-2xl bg-rose-50/70 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-800">
-                        <span className="font-semibold text-rose-800 dark:text-rose-300 block">
-                          Rushed Guess
-                        </span>
-                        <span className="text-lg font-extrabold text-rose-900 dark:text-rose-200">
-                          {activeExamReport.analysisReport?.behavioralCounts?.rushedGuess || 0}
-                        </span>
-                      </div>
-                      <div className="p-3 rounded-2xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
-                        <span className="font-semibold text-slate-700 dark:text-slate-300 block">
-                          Lucky Guess
-                        </span>
-                        <span className="text-lg font-extrabold text-slate-900 dark:text-slate-100">
-                          {activeExamReport.analysisReport?.behavioralCounts?.luckyGuess || 0}
-                        </span>
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* Priority Areas of Improvement */}
-                  {activeExamReport.analysisReport?.missedDiagnoses?.length > 0 && (
-                    <div className="space-y-3">
-                      <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">
-                        Priority Areas of Improvement
-                      </h3>
-                      <div className="space-y-2.5">
-                        {activeExamReport.analysisReport.missedDiagnoses.map((m, idx) => (
-                          <div
-                            key={idx}
-                            className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-800 text-xs space-y-1"
-                          >
-                            <p className="font-bold text-slate-900 dark:text-slate-100">
-                              Q{m.questionNum} • {m.conceptTag}
-                            </p>
-                            <p className="text-rose-700 dark:text-rose-300">{m.diagnosis}</p>
-                            {m.remediationHint && (
-                              <p className="text-indigo-700 dark:text-indigo-300 font-medium">
-                                Tip: {m.remediationHint}
-                              </p>
-                            )}
-                          </div>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-
-                  {/* Exit Fullscreen Actions */}
-                  <div className="flex flex-col sm:flex-row items-center gap-3 pt-2">
-                    <button
-                      type="button"
-                      onClick={handleExitExamToRevision}
-                      className="w-full sm:w-auto flex-1 py-3 px-4 rounded-2xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs sm:text-sm cursor-pointer"
-                    >
-                      Practice Flashcards for Weak Topics
-                    </button>
-                    <button
-                      type="button"
-                      onClick={handleExitExamToRevision}
-                      className="w-full sm:w-auto py-3 px-5 rounded-2xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 font-bold text-xs sm:text-sm cursor-pointer"
-                    >
-                      Exit Fullscreen to Revision Hub
-                    </button>
-                  </div>
-                </div>
-              </div>
-            )
-          )}
-
-          {/* 1st Violation Warning Modal */}
-          {showViolationModal && (
-            <div className="fixed inset-0 z-[60] bg-slate-950/75 backdrop-blur-xs flex items-center justify-center p-4">
-              <div className="bg-white dark:bg-slate-900 rounded-3xl max-w-md w-full p-6 border border-rose-300 dark:border-rose-800 shadow-2xl space-y-4">
-                <div className="flex items-center space-x-3 text-rose-600 dark:text-rose-400">
-                  <ShieldAlert className="w-6 h-6 shrink-0" />
-                  <h3 className="font-extrabold text-base">Focus Alert ({violationCount}/2)</h3>
-                </div>
-                <p className="text-xs sm:text-sm text-slate-700 dark:text-slate-300 leading-relaxed">
-                  Focus Alert (1/2): Leaving the exam screen is logged. One more violation will auto-submit your quiz.
-                </p>
-                <button
-                  type="button"
-                  onClick={handleReturnToFullscreen}
-                  className="w-full py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs sm:text-sm cursor-pointer"
-                >
-                  Return to Fullscreen
-                </button>
-              </div>
+            <div className="flex items-center justify-center gap-3 pt-2">
+              <button
+                type="button"
+                onClick={() => downloadCertificatePdf(previewCertificate, null, studentId)}
+                className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold cursor-pointer"
+              >
+                Download PDF
+              </button>
+              <button
+                type="button"
+                onClick={() => setPreviewCertificate(null)}
+                className="px-4 py-2 rounded-xl bg-slate-200 dark:bg-slate-800 text-slate-800 dark:text-slate-200 text-xs font-bold cursor-pointer"
+              >
+                Close
+              </button>
             </div>
-          )}
+          </div>
         </div>
+      )}
+
+      {/* Universal Full-Screen Quiz Arena + Quiz Result Report */}
+      {isExamOpen && activeQuiz && (
+        <FullViewQuizArena
+          userId={studentId || DEFAULT_STUDENT_ID}
+          courseId={activeQuiz.linkedCourseId || activeQuiz.courseId || 'general'}
+          lectureId={activeQuiz._id || activeQuiz.id}
+          materialId={activeQuiz.materialId || activeQuiz.material_id || null}
+          topicTitle={activeQuiz.courses_materials?.title || activeQuiz.title || 'Course Assessment'}
+          questions={activeExamQuestions}
+          fullScreen={true}
+          isPreviewMode={false}
+          onBack={handleExitExamToRevision}
+          onRetake={() => handleStartExam(activeQuiz)}
+          onCompleted={() => {
+            setAttempts(getCachedQuizAttempts(studentId || DEFAULT_STUDENT_ID));
+            setFlashcards(getCachedFlashcards(studentId || DEFAULT_STUDENT_ID));
+          }}
+        />
       )}
 
       {/* Right-Side Slide-In Study Drawer (Saved Notes + Annotated Lecture Cheatsheets) */}

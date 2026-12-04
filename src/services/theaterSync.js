@@ -1,5 +1,6 @@
 // src/services/theaterSync.js
 import { DEFAULT_STUDENT_ID } from './dbClient';
+import { enqueueOfflineMutation } from './offlineSyncQueue';
 
 const PDF_PROGRESS_LS_KEY = 'cognira_pdf_progress_v1';
 let memoryVideoNotes = [];
@@ -132,8 +133,16 @@ export async function saveLectureNote({
     strokesJson,
     timestampLabel,
   };
-  const res = await callGateway(payload);
+  const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
+  const res = isOffline ? null : await callGateway(payload);
   if (res?.ok && res.note) return res.note;
+
+  enqueueOfflineMutation({
+    type: 'lecture_note',
+    dedupeKey: `note:${userId}:${courseId}:${lectureId}`,
+    payload,
+    endpoint: '/.netlify/functions/db-gateway',
+  });
 
   const id = `lnote-${noteKey}`;
   const record = {
@@ -231,13 +240,105 @@ export async function markPdfPageRead(pdfId, pageNumber, totalPages = 1, student
     );
   }
 
-  const res = await callGateway({
+  const progressPayload = {
     action: 'save_pdf_page_progress',
     studentId,
     pdfId,
     pageNumber: safePage,
     totalPages,
-  });
+  };
+  const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
+  const res = isOffline ? null : await callGateway(progressPayload);
   if (res?.ok && res.progress) return res.progress;
+
+  enqueueOfflineMutation({
+    type: 'pdf_progress',
+    dedupeKey: `pdf_progress:${studentId}:${pdfId}`,
+    payload: progressPayload,
+    endpoint: '/.netlify/functions/db-gateway',
+  });
   return updated;
+}
+
+const VIDEO_RESUME_KEY = 'cognira_video_resume_v1';
+const PLAYBACK_SPEED_KEY = 'cognira_playback_speed_v1';
+
+export function getVideoResumeState({
+  userId = DEFAULT_STUDENT_ID,
+  courseId = 'general',
+  lectureId = 'default-video',
+}) {
+  try {
+    const raw = localStorage.getItem(VIDEO_RESUME_KEY);
+    const map = raw ? JSON.parse(raw) : {};
+    const key = `${userId}::${courseId}::${lectureId}`;
+    return map[key] || { lastWatchedSeconds: 0, durationSeconds: 0 };
+  } catch {
+    return { lastWatchedSeconds: 0, durationSeconds: 0 };
+  }
+}
+
+export function saveVideoResumeState({
+  userId = DEFAULT_STUDENT_ID,
+  courseId = 'general',
+  lectureId = 'default-video',
+  lastWatchedSeconds = 0,
+  durationSeconds = 0,
+}) {
+  const safeDuration = Math.max(0, Number(durationSeconds || 0));
+  let safePos = Math.max(0, Math.floor(Number(lastWatchedSeconds || 0)));
+  if (safeDuration > 5 && safeDuration - safePos <= 5) {
+    safePos = 0; // Reset to 0 if within 5s of duration
+  }
+  const entry = {
+    userId,
+    courseId,
+    lectureId,
+    lastWatchedSeconds: safePos,
+    durationSeconds: safeDuration,
+    updatedAt: new Date().toISOString(),
+  };
+  try {
+    const raw = localStorage.getItem(VIDEO_RESUME_KEY);
+    const map = raw ? JSON.parse(raw) : {};
+    const key = `${userId}::${courseId}::${lectureId}`;
+    localStorage.setItem(VIDEO_RESUME_KEY, JSON.stringify({ ...map, [key]: entry }));
+  } catch {
+    // ignore
+  }
+
+  enqueueOfflineMutation({
+    type: 'video_progress',
+    dedupeKey: `video_resume:${userId}:${courseId}:${lectureId}`,
+    payload: {
+      action: 'save_video_resume',
+      ...entry,
+    },
+    endpoint: '/.netlify/functions/db-gateway',
+  });
+
+  return entry;
+}
+
+export function getPreferredPlaybackSpeed(userId = DEFAULT_STUDENT_ID) {
+  try {
+    const raw = localStorage.getItem(PLAYBACK_SPEED_KEY);
+    const map = raw ? JSON.parse(raw) : {};
+    const val = Number(map[userId] || 1);
+    return [1, 1.25, 1.5, 2].includes(val) ? val : 1;
+  } catch {
+    return 1;
+  }
+}
+
+export function savePreferredPlaybackSpeed(userId = DEFAULT_STUDENT_ID, speed = 1) {
+  const val = [1, 1.25, 1.5, 2].includes(Number(speed)) ? Number(speed) : 1;
+  try {
+    const raw = localStorage.getItem(PLAYBACK_SPEED_KEY);
+    const map = raw ? JSON.parse(raw) : {};
+    localStorage.setItem(PLAYBACK_SPEED_KEY, JSON.stringify({ ...map, [userId]: val }));
+  } catch {
+    // ignore
+  }
+  return val;
 }

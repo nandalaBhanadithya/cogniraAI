@@ -6,20 +6,21 @@ import FloatingNotepad from './components/FloatingNotepad';
 import AuthGateway from './components/AuthGateway';
 import ProtectedRoute from './components/ProtectedRoute';
 import PlaylistTheater from './components/PlaylistTheater';
+import CertificateVerifier from './components/CertificateVerifier';
 import { PaperCrushProvider } from './components/PaperCrushProvider';
 import {
   getCurrentSession,
   getStoredToken,
   signOut as authSignOut,
+  touchLastActive,
+  checkInactivityExpired,
+  isAdminRole,
 } from './services/authService';
 
 const TeacherStudio = lazy(() => import('./components/TeacherStudio'));
 const AdminOps = lazy(() => import('./components/AdminOps'));
 import { 
-  initialVideos, 
-  initialStudentProgress, 
   initialTestScorecard, 
-  initialAiRecommendations, 
   initialScheduledClasses, 
   initialTeacherUploads, 
   initialAdminKpis, 
@@ -47,12 +48,16 @@ import {
   listCourseAssignments,
   listNotifications,
   markNotificationsRead,
+  deleteNotifications,
 } from './services/assignmentService';
+import { getBroadcastBanner } from './services/governanceService';
+import { initOfflineSyncListeners } from './services/offlineSyncQueue';
 
 export default function App() {
   // Strict RBAC Session & URL Route State
   const [token, setToken] = useState(() => getStoredToken());
   const [session, setSession] = useState(() => getCurrentSession());
+  const [sessionExpiredMessage, setSessionExpiredMessage] = useState('');
   const [currentPath, setCurrentPath] = useState(() =>
     typeof window !== 'undefined' ? window.location.pathname || '/' : '/'
   );
@@ -66,6 +71,45 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    return initOfflineSyncListeners();
+  }, []);
+
+  // Usage-based auto-logout (60h inactivity) & throttled activity tracking
+  useEffect(() => {
+    if (!session) return;
+    const checkExpiry = () => {
+      const res = checkInactivityExpired();
+      if (res.expired) {
+        setToken('');
+        setSession(null);
+        setSessionExpiredMessage(res.message);
+        navigate('/');
+      }
+    };
+    checkExpiry();
+
+    let lastPing = 0;
+    const handleActivity = () => {
+      const now = Date.now();
+      if (now - lastPing > 30_000) {
+        lastPing = now;
+        touchLastActive(now);
+      }
+    };
+    window.addEventListener('click', handleActivity, { passive: true });
+    window.addEventListener('keydown', handleActivity, { passive: true });
+    window.addEventListener('mousemove', handleActivity, { passive: true });
+    const intervalId = setInterval(checkExpiry, 60_000);
+
+    return () => {
+      window.removeEventListener('click', handleActivity);
+      window.removeEventListener('keydown', handleActivity);
+      window.removeEventListener('mousemove', handleActivity);
+      clearInterval(intervalId);
+    };
+  }, [session, navigate]);
+
+  useEffect(() => {
     const onPopState = () => {
       setCurrentPath(window.location.pathname || '/');
     };
@@ -74,9 +118,10 @@ export default function App() {
   }, []);
 
   const handleAuthSuccess = (user, nextToken) => {
+    setSessionExpiredMessage('');
     setToken(nextToken);
     setSession(getCurrentSession() || user);
-    navigate(`/${user.role}`);
+    navigate(isAdminRole(user.role) ? '/admin' : `/${user.role}`);
   };
 
   const handleSignOut = () => {
@@ -120,6 +165,12 @@ export default function App() {
   const [serverNotifications, setServerNotifications] = useState([]);
   const [requestedView, setRequestedView] = useState(null);
   const [navToast, setNavToast] = useState('');
+
+  useEffect(() => {
+    if (!navToast) return undefined;
+    const timer = setTimeout(() => setNavToast(''), 4000);
+    return () => clearTimeout(timer);
+  }, [navToast]);
 
   useEffect(() => {
     setServerNotifications([]);
@@ -223,20 +274,17 @@ export default function App() {
           ? 'Opened Teacher Enrollment Requests.'
           : 'Opened Teacher Course Roster.'
       );
-      setTimeout(() => setNavToast(''), 2500);
       return;
     }
     if (session?.role === 'admin') {
       navigate('/admin');
       setNavToast('Opened Admin Pending Approvals Queue.');
-      setTimeout(() => setNavToast(''), 2500);
       return;
     }
     if (!target || !target.type) {
       navigate('/student');
       setRequestedView({ tab: 'overview', nonce: Date.now() });
       setNavToast(`Opened "${item?.title || 'Notification'}" in Dashboard Overview.`);
-      setTimeout(() => setNavToast(''), 2500);
       return;
     }
     if (target.courseId) {
@@ -420,14 +468,45 @@ export default function App() {
     ]);
   };
 
+  // Public Unauthenticated Certificate Verification Route (/verify/:certificateId, ?verify=, #verify=)
+  const publicVerifyId = (() => {
+    if (currentPath === '/verify' || currentPath.startsWith('/verify/')) {
+      return decodeURIComponent(currentPath.replace(/^\/verify\/?/, '').split(/[?#]/)[0] || '');
+    }
+    if (typeof window !== 'undefined') {
+      const qs = new URLSearchParams(window.location.search || '').get('verify');
+      if (qs !== null) return qs;
+      const hash = window.location.hash || '';
+      if (hash.startsWith('#verify=')) return decodeURIComponent(hash.slice('#verify='.length));
+      if (hash.startsWith('#/verify/')) return decodeURIComponent(hash.slice('#/verify/'.length));
+    }
+    return null;
+  })();
+
+  if (publicVerifyId !== null) {
+    return (
+      <CertificateVerifier
+        certificateId={publicVerifyId}
+        onNavigate={navigate}
+        onBackToLogin={() => navigate('/')}
+      />
+    );
+  }
+
   // Unauthenticated or Auth Gateway Route
   if (!session) {
-    return <AuthGateway onAuthSuccess={handleAuthSuccess} />;
+    return (
+      <AuthGateway
+        onAuthSuccess={handleAuthSuccess}
+        sessionExpiredMessage={sessionExpiredMessage}
+      />
+    );
   }
 
   const activeRole = session.role;
+  const defaultRolePath = isAdminRole(activeRole) ? '/admin' : `/${activeRole}`;
   const resolvedPath =
-    currentPath === '/' || currentPath === '/login' ? `/${activeRole}` : currentPath;
+    currentPath === '/' || currentPath === '/login' ? defaultRolePath : currentPath;
   const isTheaterRoute = resolvedPath.startsWith('/student/theater');
   const isStudentRoute = resolvedPath.startsWith('/student') && !isTheaterRoute;
   const isTeacherRoute = resolvedPath.startsWith('/teacher');
@@ -440,6 +519,7 @@ export default function App() {
           <PlaylistTheater
             playlistId={theaterPlaylistId || selectedCourseId}
             studentId={session.sub}
+            theme={theme}
             onBackToDashboard={() => navigate('/student')}
           />
         </ProtectedRoute>
@@ -473,16 +553,64 @@ export default function App() {
           theme={theme}
           onToggleTheme={toggleTheme}
           serverNotifications={serverNotifications}
-          onMarkNotificationsRead={(notifId) =>
-            session?.sub && markNotificationsRead(session.sub, session.role, notifId)
-          }
+          onMarkNotificationsRead={(notifId) => {
+            if (!session?.sub) return;
+            markNotificationsRead(session.sub, session.role, notifId);
+            setServerNotifications((prev) =>
+              prev.map((n) => (!notifId || n.id === notifId ? { ...n, read: true } : n))
+            );
+          }}
+          onDeleteNotification={(notifId) => {
+            if (!session?.sub) return;
+            deleteNotifications(session.sub, session.role, notifId);
+            setServerNotifications((prev) => prev.filter((n) => n.id !== notifId));
+          }}
+          onClearReadNotifications={() => {
+            if (!session?.sub) return;
+            deleteNotifications(session.sub, session.role, null);
+            setServerNotifications((prev) => prev.filter((n) => !n.read));
+          }}
+          onSelectSearchResult={(res) => {
+            if (res.courseId) {
+              setSelectedCourseId(res.courseId);
+              setTheaterPlaylistId(res.courseId);
+            }
+            if (res.type === 'PDF') {
+              navigate('/student');
+              setRequestedView({ tab: 'study', studyMode: 'pdf', nonce: Date.now() });
+              return;
+            }
+            if (activeRole === 'student' && (res.type === 'Lecture' || res.type === 'Module' || res.type === 'Course')) {
+              navigate('/student/theater');
+              return;
+            }
+            setNavToast(`Jumped to ${res.type}: "${res.title}"`);
+          }}
         />
       )}
 
       {/* Main Workspace Body (pt-14 clears fixed top-0 Navbar) */}
       <main className="flex-1 w-full pt-14">
+        {(() => {
+          const banner = getBroadcastBanner();
+          if (!banner?.active || !banner?.message) return null;
+          const toneCls =
+            banner.tone === 'warning'
+              ? 'bg-amber-500/15 border-amber-500/30 text-amber-800 dark:text-amber-200'
+              : banner.tone === 'success'
+              ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-800 dark:text-emerald-200'
+              : 'bg-indigo-500/15 border-indigo-500/30 text-indigo-800 dark:text-indigo-200';
+          return (
+            <div role="status" className={`w-full border-b px-4 py-2 text-center text-xs font-semibold ${toneCls}`}>
+              {banner.message}
+            </div>
+          );
+        })()}
         {navToast && (
-          <div className="fixed top-16 right-6 z-50 bg-slate-900 text-slate-100 border border-indigo-500/40 px-4 py-2 rounded-xl text-xs font-semibold shadow-xl">
+          <div
+            role="status"
+            className="fixed bottom-5 right-5 z-[100] max-w-sm w-auto break-words bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-indigo-500/40 px-4 py-2.5 rounded-xl text-xs font-semibold shadow-xl"
+          >
             {navToast}
           </div>
         )}
@@ -545,9 +673,9 @@ export default function App() {
           </ProtectedRoute>
         )}
 
-        {/* Role 3: Admin User Governance Console */}
+        {/* Role 3: Admin & Co-Admin User Governance Console */}
         {isAdminRoute && (
-          <ProtectedRoute allowedRoles={['admin']} token={token} onRedirect={navigate}>
+          <ProtectedRoute allowedRoles={['admin', 'co_admin']} token={token} onRedirect={navigate}>
             <Suspense fallback={<div className="p-6 text-slate-400">Loading workspace...</div>}>
               <AdminOps />
             </Suspense>

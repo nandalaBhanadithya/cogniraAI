@@ -59,25 +59,34 @@ describe('Unified Quiz Telemetry Pipeline & Sanitized MCQ Generation', () => {
       )
     );
 
-    // Answer 5 correctly and miss 1 -> 83% (>60% Mastered)
-    const optionButtons = screen.getAllByRole('button', { name: /^[A-D]\./ });
-    for (let q = 0; q < 6; q++) {
-      const group = optionButtons.slice(q * 4, q * 4 + 4);
+    // Answer all but 1 correctly across the one-by-one card arena (>60% Mastered)
+    const counterText = screen.getByTestId('quiz-question-counter').textContent || '';
+    const totalMatch = counterText.match(/of\s+(\d+)/i);
+    const totalQuestions = totalMatch ? Number(totalMatch[1]) : 6;
+
+    for (let q = 0; q < totalQuestions; q++) {
+      const group = screen.getAllByRole('button', { name: /^[A-D]\./ });
       const isMatch = (btn) =>
         Array.from(correctTexts).some((txt) => btn.textContent.includes(txt));
       const targetBtn =
-        q < 5 ? group.find(isMatch) || group[0] : group.find((b) => !isMatch(b)) || group[0];
+        q < totalQuestions - 1
+          ? group.find(isMatch) || group[0]
+          : group.find((b) => !isMatch(b)) || group[0];
       fireEvent.click(targetBtn);
+      if (q < totalQuestions - 1) {
+        fireEvent.click(screen.getByRole('button', { name: /Next Question/i }));
+      }
     }
 
-    fireEvent.click(screen.getByRole('button', { name: /Submit Topic Quiz/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Finish & View Report/i }));
 
     await waitFor(() => {
-      expect(screen.getByText(/Score: 83% — Mastered \(>60%\)/i)).toBeInTheDocument();
+      expect(screen.getByTestId('quiz-result-report')).toBeInTheDocument();
+      expect(screen.getByTestId('quiz-result-status-pill')).toHaveTextContent('Passed');
     });
 
     // Return to lecture -> Curriculum Accordion updates to Mastered (>60%)
-    fireEvent.click(screen.getAllByRole('button', { name: /Back to Lecture/i })[0]);
+    fireEvent.click(screen.getByRole('button', { name: /Continue Learning/i }));
     await waitFor(() => {
       expect(screen.getByText(/Mastered \(>60%\)/i)).toBeInTheDocument();
     });
@@ -155,10 +164,10 @@ describe('Unified Quiz Telemetry Pipeline & Sanitized MCQ Generation', () => {
     expect(screen.getByText(/Teacher Quiz Preview/i)).toBeInTheDocument();
     const optionButtons = screen.getAllByRole('button', { name: /^[A-D]\./ });
     fireEvent.click(optionButtons[1]);
-    fireEvent.click(screen.getByRole('button', { name: /Check Preview Answers/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Finish & View Report/i }));
 
     await waitFor(() => {
-      expect(screen.getByText(/Preview Score:/i)).toBeInTheDocument();
+      expect(screen.getByText(/Preview Mode \(Not Recorded\)/i)).toBeInTheDocument();
     });
     expect(dbClient.getCachedQuizAttempts('teacher-preview-readonly')).toEqual(attemptsBefore);
     expect(dbClient.getCachedFlashcards('teacher-preview-readonly')).toEqual(cardsBefore);

@@ -16,18 +16,27 @@ import {
   signIn,
   requestAccess,
   completeFirstLoginPasswordChange,
+  requestEmailOtp,
+  verifyEmailOtp,
+  requestPasswordReset,
 } from '../services/authService';
 import PasswordInput from './PasswordInput';
 
 export default function AuthGateway({
   onAuthSuccess,
+  sessionExpiredMessage = '',
   enableDemoAutofill = typeof import.meta !== 'undefined' &&
     (import.meta.env?.VITE_ENABLE_DEMO_AUTOFILL === 'true' || Boolean(import.meta.env?.DEV)),
 }) {
-  const [mode, setMode] = useState('signin'); // 'signin' | 'signup'
+  const [mode, setMode] = useState('signin'); // 'signin' | 'signup' | 'otp' | 'reset_request'
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [fullName, setFullName] = useState('');
+  const [otpCode, setOtpCode] = useState('');
+  const [otpSentTo, setOtpSentTo] = useState('');
+  const [otpChallengeToken, setOtpChallengeToken] = useState('');
+  const [otpDeliveryFailed, setOtpDeliveryFailed] = useState(false);
+  const [resetSubmittedMsg, setResetSubmittedMsg] = useState('');
   const [error, setError] = useState('');
   const [accountGate, setAccountGate] = useState(null); // null | 'pending' | 'suspended' | 'must_change_password' | 'signup_submitted'
   const [gateDetails, setGateDetails] = useState('');
@@ -103,6 +112,62 @@ export default function AuthGateway({
       return;
     }
     onAuthSuccess?.(res.user, res.token);
+  };
+
+  const handleRequestOtpSubmit = async (e) => {
+    e?.preventDefault?.();
+    setError('');
+    setOtpDeliveryFailed(false);
+    setAccountGate(null);
+    const res = await requestEmailOtp(email);
+    if (res.gate === 'pending') {
+      setAccountGate('pending');
+      setGateDetails(email);
+      return;
+    }
+    if (res.gate === 'suspended') {
+      setAccountGate('suspended');
+      setGateDetails(res.error);
+      return;
+    }
+    if (!res.ok) {
+      setOtpDeliveryFailed(true);
+      setError(`Email delivery failed: ${res.error || 'Could not send OTP.'}`);
+      return;
+    }
+    setOtpSentTo(res.email);
+    setOtpChallengeToken(res.challengeToken || '');
+  };
+
+  const handleVerifyOtpSubmit = async (e) => {
+    e.preventDefault();
+    setError('');
+    const res = await verifyEmailOtp(otpSentTo || email, otpCode, otpChallengeToken);
+    if (res.gate === 'must_change_password') {
+      setPendingTempUserEmail(res.user?.email || email);
+      setPendingTempPass('');
+      setAccountGate('must_change_password');
+      return;
+    }
+    if (!res.ok) {
+      setError(res.error || 'OTP verification failed.');
+      return;
+    }
+    onAuthSuccess?.(res.user, res.token);
+  };
+
+  const handleResetRequestSubmit = async (e) => {
+    e.preventDefault();
+    setError('');
+    setResetSubmittedMsg('');
+    const res = await requestPasswordReset(email);
+    if (!res.ok) {
+      setError(res.error || 'Unable to submit password reset request.');
+      return;
+    }
+    setResetSubmittedMsg(
+      res.message || `Password reset request submitted for ${email}. An Admin will approve and email your temporary password.`
+    );
   };
 
   const applyDemoCredentials = (role) => {
@@ -277,6 +342,16 @@ export default function AuthGateway({
             </div>
           )}
 
+          {sessionExpiredMessage && (
+            <div
+              role="alert"
+              className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-xs text-amber-300 font-semibold flex items-center gap-2"
+            >
+              <Clock className="w-4 h-4 shrink-0" />
+              <span>{sessionExpiredMessage}</span>
+            </div>
+          )}
+
           {error && (
             <div
               role="alert"
@@ -370,6 +445,32 @@ export default function AuthGateway({
                 <ArrowRight className="w-4 h-4" />
               </button>
 
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs pt-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMode('otp');
+                    setError('');
+                    setOtpSentTo('');
+                    setOtpCode('');
+                  }}
+                  className="text-indigo-400 hover:text-indigo-300 font-semibold cursor-pointer"
+                >
+                  Login via Email OTP
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMode('reset_request');
+                    setError('');
+                    setResetSubmittedMsg('');
+                  }}
+                  className="text-slate-400 hover:text-slate-200 font-semibold cursor-pointer"
+                >
+                  Request Admin Password Reset
+                </button>
+              </div>
+
               {enableDemoAutofill && (
                 <div className="pt-3 border-t border-slate-800/80 space-y-2">
                   <p className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
@@ -400,6 +501,114 @@ export default function AuthGateway({
                   </div>
                 </div>
               )}
+            </form>
+          ) : mode === 'otp' ? (
+            <div className="space-y-4">
+              <div className="flex items-center justify-between">
+                <h3 className="text-sm font-bold text-indigo-400">Login via Email OTP</h3>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMode('signin');
+                    setError('');
+                  }}
+                  className="text-xs text-slate-400 hover:text-slate-200 cursor-pointer"
+                >
+                  Back to Password Sign In
+                </button>
+              </div>
+              {!otpSentTo ? (
+                <form onSubmit={handleRequestOtpSubmit} className="space-y-3">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-300 mb-1">Registered Email</label>
+                    <input
+                      type="email"
+                      required
+                      value={email}
+                      onChange={(e) => setEmail(e.target.value)}
+                      placeholder="you@cognira.ai"
+                      className="w-full px-3 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-xs text-slate-100 focus:outline-none focus:border-indigo-500"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    className="w-full py-2.5 rounded-xl bg-indigo-500 hover:bg-indigo-600 text-white font-bold text-xs sm:text-sm cursor-pointer"
+                  >
+                    Send 6-Digit OTP
+                  </button>
+                </form>
+              ) : (
+                <form onSubmit={handleVerifyOtpSubmit} className="space-y-3">
+                  <p className="text-xs text-slate-300">
+                    6-digit OTP dispatched to <span className="font-bold text-indigo-300">{otpSentTo}</span> (valid 10 min).
+                  </p>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-300 mb-1">6-Digit OTP Code</label>
+                    <input
+                      type="text"
+                      required
+                      maxLength={6}
+                      value={otpCode}
+                      onChange={(e) => setOtpCode(e.target.value)}
+                      placeholder="123456"
+                      className="w-full px-3 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-sm font-mono tracking-widest text-slate-100 focus:outline-none focus:border-indigo-500"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    className="w-full py-2.5 rounded-xl bg-indigo-500 hover:bg-indigo-600 text-white font-bold text-xs sm:text-sm cursor-pointer"
+                  >
+                    Verify OTP &amp; Sign In
+                  </button>
+                </form>
+              )}
+              {otpDeliveryFailed && error && (
+                <button
+                  type="button"
+                  onClick={handleRequestOtpSubmit}
+                  className="w-full py-2 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-rose-300 text-xs font-bold cursor-pointer"
+                >
+                  Retry Sending OTP Email
+                </button>
+              )}
+            </div>
+          ) : mode === 'reset_request' ? (
+            <form onSubmit={handleResetRequestSubmit} className="space-y-4">
+              <div className="flex items-center justify-between">
+                <h3 className="text-sm font-bold text-indigo-400">Request Admin Password Reset</h3>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMode('signin');
+                    setError('');
+                  }}
+                  className="text-xs text-slate-400 hover:text-slate-200 cursor-pointer"
+                >
+                  Back
+                </button>
+              </div>
+              {resetSubmittedMsg && (
+                <div role="status" className="p-3 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-xs text-emerald-300 font-semibold">
+                  {resetSubmittedMsg}
+                </div>
+              )}
+              <div>
+                <label className="block text-xs font-semibold text-slate-300 mb-1">Account Email</label>
+                <input
+                  type="email"
+                  required
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  placeholder="you@cognira.ai"
+                  className="w-full px-3 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-xs text-slate-100 focus:outline-none focus:border-indigo-500"
+                />
+              </div>
+              <button
+                type="submit"
+                className="w-full py-2.5 rounded-xl bg-indigo-500 hover:bg-indigo-600 text-white font-bold text-xs sm:text-sm cursor-pointer"
+              >
+                Submit Reset Request to Admin
+              </button>
             </form>
           ) : (
             <form onSubmit={handleRequestAccessSubmit} className="space-y-4">

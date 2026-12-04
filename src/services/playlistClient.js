@@ -2,6 +2,8 @@
 import { recordActivityEvent } from './streakEngine';
 import { stripQuizMetadata } from './quizEngine';
 import { executeAiAction } from './aiClient';
+import { enqueueOfflineMutation } from './offlineSyncQueue';
+import { resolveVideoLink } from '../utils/videoLinkResolver';
 import {
   saveQuestionBank,
   getQuestionBank,
@@ -25,48 +27,16 @@ export const DEMO_STUDENTS = [
  * Returns { type: 'iframe' | 'video' | 'none', embedUrl: string, provider: 'gdrive' | 'youtube' | 'direct' | 'none' }.
  */
 export function getEmbedVideoUrl(rawUrl) {
-  const trimmed = String(rawUrl || '').trim();
-  if (!trimmed) {
+  const resolved = resolveVideoLink(rawUrl);
+  if (!resolved.valid) {
     return { type: 'none', embedUrl: '', provider: 'none' };
   }
-
-  // Google Drive formats: /file/d/<ID>/view, /open?id=<ID>, /uc?id=<ID>
-  const driveFileMatch = trimmed.match(/drive\.google\.com\/file\/d\/([a-zA-Z0-9_-]+)/i);
-  if (driveFileMatch) {
-    return {
-      type: 'iframe',
-      embedUrl: `https://drive.google.com/file/d/${driveFileMatch[1]}/preview`,
-      provider: 'gdrive',
-    };
-  }
-  const driveParamMatch = trimmed.match(
-    /drive\.google\.com\/(?:open|uc)\?(?:[^#]*&)?id=([a-zA-Z0-9_-]+)/i
-  );
-  if (driveParamMatch) {
-    return {
-      type: 'iframe',
-      embedUrl: `https://drive.google.com/file/d/${driveParamMatch[1]}/preview`,
-      provider: 'gdrive',
-    };
-  }
-
-  // YouTube formats
-  const ytMatch = trimmed.match(
-    /(?:youtube\.com\/(?:watch\?v=|embed\/)|youtu\.be\/)([a-zA-Z0-9_-]{6,})/i
-  );
-  if (ytMatch) {
-    return {
-      type: 'iframe',
-      embedUrl: `https://www.youtube.com/embed/${ytMatch[1]}`,
-      provider: 'youtube',
-    };
-  }
-
-  // Direct HTML5 video or other URL
   return {
-    type: 'video',
-    embedUrl: trimmed,
-    provider: 'direct',
+    type: resolved.embedType,
+    embedUrl: resolved.embedUrl,
+    provider: resolved.provider,
+    providerLabel: resolved.providerLabel,
+    thumbnailUrl: resolved.thumbnailUrl,
   };
 }
 
@@ -558,6 +528,7 @@ export function normalizeCourseModules(courseId, storeOverride = null) {
         number: String(m.number || idx + 1),
         title: String(m.title || 'Introduction').trim(),
         orderIndex: Number(m.orderIndex ?? idx + 1),
+        unlockRule: m.unlockRule || { type: 'none' },
         lectures: [],
       });
     }
@@ -640,7 +611,7 @@ export async function createMainModule({
   const store = readPlaylistStore();
   const existing = normalizeCourseModules(playlistId, store);
   const nextNum = String(number || existing.length + 1);
-  const id = `mod_${playlistId}_${Date.now()}`;
+  const id = `mod_${playlistId}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
   const mod = {
     id,
     playlistId,
@@ -679,16 +650,45 @@ export async function renameMainModule({
   return { module: updated };
 }
 
-export async function createPlaylist({ title, description, userRole = 'teacher' }) {
+export async function deleteMainModule({ moduleId, userRole = 'teacher' }) {
+  if (userRole !== 'teacher') {
+    return { error: 'Forbidden: Teacher role required.', status: 403 };
+  }
+  const store = readPlaylistStore();
+  store.modules = (store.modules || []).filter((m) => m.id !== moduleId);
+  store.items = (store.items || []).filter((it) => it.moduleId !== moduleId);
+  writePlaylistStore(store);
+  return { ok: true, deletedModuleId: moduleId };
+}
+
+export async function createPlaylist({
+  title,
+  description,
+  courseCode = '',
+  coverImageUrl = '',
+  userRole = 'teacher',
+}) {
   if (userRole !== 'teacher') {
     return { error: 'Forbidden: Teacher role required.', status: 403 };
   }
   const id = `pl_${Date.now()}`;
+  const cleanTitle = String(title || 'Untitled Playlist').trim();
+  const derivedCode =
+    String(courseCode || '').trim() ||
+    cleanTitle
+      .split(/\s+/)
+      .filter(Boolean)
+      .slice(0, 3)
+      .map((w) => w[0]?.toUpperCase() || '')
+      .join('') ||
+    'COURSE';
   const playlist = {
     _id: id,
     id,
-    title: String(title || 'Untitled Playlist').trim(),
+    title: cleanTitle,
     description: String(description || '').trim(),
+    courseCode: derivedCode,
+    coverImageUrl: String(coverImageUrl || '').trim(),
     created_by: 'teacher',
     created_at: new Date().toISOString(),
   };
@@ -711,7 +711,15 @@ export async function addPlaylistItem({
   moduleId = null,
   code,
   title,
-  videoUrl,
+  videoUrl = '',
+  embedUrl = '',
+  providerType = '',
+  thumbnailUrl = '',
+  duration = '10:00',
+  isFreePreview = false,
+  subtitlesVtt = '',
+  transcriptText = '',
+  transcriptSegments = [],
   videoMetadata,
   selectedChunks = [],
   userRole = 'teacher',
@@ -736,8 +744,9 @@ export async function addPlaylistItem({
       },
     ];
   }
-  const id = `item_${Date.now()}`;
-  const normalizedUrl = getEmbedVideoUrl(videoUrl).embedUrl;
+  const id = `item_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+  const resolved = resolveVideoLink(embedUrl || videoUrl);
+  const normalizedUrl = resolved.valid ? resolved.embedUrl : getEmbedVideoUrl(videoUrl).embedUrl;
   const item = {
     _id: id,
     id,
@@ -748,11 +757,19 @@ export async function addPlaylistItem({
     code: String(code || `${targetMod.number || '1'}.${(targetMod.lectures?.length || 0) + 1}`),
     title: String(title || 'Untitled Lesson'),
     video_url: normalizedUrl,
+    embedUrl: normalizedUrl,
+    providerType: providerType || resolved.providerLabel || resolved.provider || 'direct',
+    thumbnailUrl: thumbnailUrl || resolved.thumbnailUrl || '',
+    duration: duration || videoMetadata?.duration || '10:00',
+    isFreePreview: Boolean(isFreePreview),
+    ...(subtitlesVtt ? { subtitlesVtt, transcriptionStatus: 'ready' } : {}),
+    ...(transcriptText ? { transcriptText } : {}),
+    ...(Array.isArray(transcriptSegments) && transcriptSegments.length ? { transcriptSegments } : {}),
     video_metadata: videoMetadata || {
       title: title || 'Lesson Video',
       description: '',
       tags: [],
-      duration: '10:00',
+      duration: duration || '10:00',
     },
     cached_mcqs: [],
     created_at: new Date().toISOString(),
@@ -891,16 +908,18 @@ export function getStudentLessonProgress(studentId) {
   return map;
 }
 
-export async function markLessonVideoCompleted({ itemId, studentId }) {
+export async function markLessonVideoCompleted({ itemId, studentId, watchedPct = 100 }) {
   const store = readPlaylistStore();
   const key = `${studentId}_${itemId}`;
   const existing = store.progress?.[key] || {
     student_id: studentId,
     playlist_item_id: itemId,
   };
+  const pct = Math.min(100, Math.max(0, Number(watchedPct)));
   const updated = {
     ...existing,
-    video_completed: true,
+    watched_pct: pct,
+    video_completed: pct >= 90,
     passive_learning_completed_at: new Date().toISOString(),
   };
   store.progress = { ...(store.progress || {}), [key]: updated };
@@ -908,11 +927,28 @@ export async function markLessonVideoCompleted({ itemId, studentId }) {
   recordActivityEvent(studentId);
   recordActivityEvent(studentId, updated.passive_learning_completed_at);
 
-  fetch(`/api/progress/${encodeURIComponent(itemId)}/video-complete`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ student_id: studentId }),
-  }).catch(() => {});
+  const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
+  if (isOffline) {
+    enqueueOfflineMutation({
+      type: 'video_progress',
+      dedupeKey: `video_progress:${studentId}:${itemId}`,
+      payload: { student_id: studentId, itemId, video_completed: true },
+      endpoint: `/api/progress/${encodeURIComponent(itemId)}/video-complete`,
+    });
+  } else {
+    fetch(`/api/progress/${encodeURIComponent(itemId)}/video-complete`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ student_id: studentId }),
+    }).catch(() => {
+      enqueueOfflineMutation({
+        type: 'video_progress',
+        dedupeKey: `video_progress:${studentId}:${itemId}`,
+        payload: { student_id: studentId, itemId, video_completed: true },
+        endpoint: `/api/progress/${encodeURIComponent(itemId)}/video-complete`,
+      });
+    });
+  }
 
   return { progress: updated };
 }
@@ -962,6 +998,8 @@ export async function updatePlaylistDetails({
   playlistId,
   title,
   description = '',
+  courseCode = null,
+  coverImageUrl = null,
   items = null,
   linkedMaterialIds = null,
 }) {
@@ -973,6 +1011,8 @@ export async function updatePlaylistDetails({
       ...p,
       title: String(title || p.title).trim() || p.title,
       description: description ?? p.description,
+      ...(courseCode !== null ? { courseCode: String(courseCode || '').trim() } : {}),
+      ...(coverImageUrl !== null ? { coverImageUrl: String(coverImageUrl || '').trim() } : {}),
       ...(Array.isArray(linkedMaterialIds) ? { linkedMaterialIds } : {}),
     };
   });
@@ -992,6 +1032,22 @@ export async function updatePlaylistDetails({
 
   writePlaylistStore(store);
   return { ok: true, store };
+}
+
+export async function deletePlaylist({ playlistId, userRole = 'teacher' }) {
+  if (userRole !== 'teacher') {
+    return { ok: false, error: 'Forbidden: Teacher role required.', status: 403 };
+  }
+  const store = readPlaylistStore();
+  store.playlists = (store.playlists || []).filter((p) => (p.id || p._id) !== playlistId);
+  store.modules = (store.modules || []).filter(
+    (m) => (m.playlist_id || m.playlistId) !== playlistId
+  );
+  store.items = (store.items || []).filter(
+    (it) => (it.playlist_id || it.playlistId) !== playlistId
+  );
+  writePlaylistStore(store);
+  return { ok: true, deletedPlaylistId: playlistId };
 }
 
 export function getStudentCourseCompletionMetrics({ studentId, courseId }) {
@@ -1055,9 +1111,15 @@ export function getStudentCourseCompletionMetrics({ studentId, courseId }) {
 
 export async function updateLectureItem({
   itemId,
+  moduleId,
   code,
   title,
   videoUrl,
+  embedUrl,
+  providerType,
+  thumbnailUrl,
+  duration,
+  isFreePreview,
   summary,
   attachedNotes,
   attachedPdfId,
@@ -1067,6 +1129,9 @@ export async function updateLectureItem({
   subtitlesVtt,
   transcriptSegments,
   transcriptionStatus,
+  cached_mcqs,
+  mcqBank,
+  quizTitle,
   userRole = 'teacher',
 }) {
   if (userRole !== 'teacher') {
@@ -1074,25 +1139,38 @@ export async function updateLectureItem({
   }
   const store = readPlaylistStore();
   const normalizedUrl =
-    videoUrl !== undefined ? getEmbedVideoUrl(videoUrl).embedUrl : undefined;
+    embedUrl !== undefined
+      ? embedUrl
+      : videoUrl !== undefined
+      ? getEmbedVideoUrl(videoUrl).embedUrl
+      : undefined;
 
   let updatedItem = null;
   store.items = (store.items || []).map((it) => {
     if ((it.id || it._id) !== itemId) return it;
     updatedItem = {
       ...it,
+      ...(moduleId !== undefined ? { moduleId } : {}),
       ...(code !== undefined ? { code: String(code).trim() || it.code } : {}),
       ...(title !== undefined ? { title: String(title).trim() || it.title } : {}),
-      ...(normalizedUrl !== undefined ? { video_url: normalizedUrl } : {}),
-      ...(summary !== undefined
+      ...(normalizedUrl !== undefined ? { video_url: normalizedUrl, embedUrl: normalizedUrl } : {}),
+      ...(providerType !== undefined ? { providerType } : {}),
+      ...(thumbnailUrl !== undefined ? { thumbnailUrl } : {}),
+      ...(duration !== undefined ? { duration } : {}),
+      ...(isFreePreview !== undefined ? { isFreePreview: Boolean(isFreePreview) } : {}),
+      ...(summary !== undefined || duration !== undefined
         ? {
             video_metadata: {
               ...(it.video_metadata || {}),
-              description: summary,
+              ...(summary !== undefined ? { description: summary } : {}),
+              ...(duration !== undefined ? { duration } : {}),
             },
           }
         : {}),
       ...(attachedNotes !== undefined ? { attached_notes: attachedNotes } : {}),
+      ...(Array.isArray(cached_mcqs) ? { cached_mcqs } : {}),
+      ...(Array.isArray(mcqBank) ? { mcqBank, cached_mcqs: mcqBank } : {}),
+      ...(quizTitle !== undefined ? { quizTitle: String(quizTitle).trim() } : {}),
       ...(attachedPdfId !== undefined ? { attached_pdf_id: attachedPdfId } : {}),
       ...(attachedPdfTitle !== undefined ? { attached_pdf_title: attachedPdfTitle } : {}),
       ...(transcriptText !== undefined ? { transcriptText } : {}),
@@ -1448,4 +1526,88 @@ export async function detachPdfFromLecture({ itemId, pdfId, userRole = 'teacher'
   });
   writePlaylistStore(store);
   return { ok: true, lecture: getLectureById(itemId) };
+}
+
+export async function updateModuleUnlockRule({
+  moduleId,
+  unlockRule = { type: 'none' },
+  userRole = 'teacher',
+}) {
+  if (userRole !== 'teacher' && userRole !== 'admin' && userRole !== 'co_admin') {
+    return { error: 'Forbidden: Teacher or Admin role required.' };
+  }
+  const store = readPlaylistStore();
+  const normalizedRule = {
+    type: ['none', 'mastery', 'date'].includes(unlockRule?.type) ? unlockRule.type : 'none',
+    ...(unlockRule?.type === 'mastery'
+      ? { minScorePercent: Math.max(1, Number(unlockRule.minScorePercent ?? 60)) }
+      : {}),
+    ...(unlockRule?.type === 'date' && unlockRule?.unlockAt
+      ? { unlockAt: String(unlockRule.unlockAt) }
+      : {}),
+  };
+
+  store.modules = (store.modules || []).map((m) =>
+    (m.id || m._id) === moduleId ? { ...m, unlockRule: normalizedRule } : m
+  );
+  writePlaylistStore(store);
+  return { ok: true, unlockRule: normalizedRule };
+}
+
+export function evaluateModuleUnlock({
+  module,
+  prevModule = null,
+  prevModuleItems = [],
+  progressMap = {},
+  attempts = [],
+  isPreviewMode = false,
+  now = new Date(),
+}) {
+  if (isPreviewMode || !module?.unlockRule || module.unlockRule.type === 'none') {
+    return { unlocked: true, reason: '' };
+  }
+
+  const rule = module.unlockRule;
+  if (rule.type === 'date' && rule.unlockAt) {
+    const unlockMs = new Date(rule.unlockAt).getTime();
+    const nowMs = now instanceof Date ? now.getTime() : Number(now);
+    if (!Number.isNaN(unlockMs) && nowMs < unlockMs) {
+      return {
+        unlocked: false,
+        reason: `Drip-locked until ${new Date(rule.unlockAt).toLocaleString()}`,
+      };
+    }
+    return { unlocked: true, reason: '' };
+  }
+
+  if (rule.type === 'mastery' && prevModule) {
+    const minScore = Number(rule.minScorePercent ?? 60);
+    const prevIds = new Set((prevModuleItems || []).map((it) => it.id || it._id));
+    let bestScore = 0;
+
+    for (const id of prevIds) {
+      const p = progressMap[id];
+      const s = Number(p?.best_quiz_score ?? p?.quiz_score ?? 0);
+      if (s > bestScore) bestScore = s;
+    }
+
+    for (const att of Array.isArray(attempts) ? attempts : []) {
+      const qid = att?.quizId || att?.lectureId;
+      if (prevIds.has(qid)) {
+        const s = Number(
+          att?.scorePercentage ?? att?.score_percentage ?? att?.score_pct ?? 0
+        );
+        if (s > bestScore) bestScore = s;
+      }
+    }
+
+    if (bestScore <= minScore) {
+      return {
+        unlocked: false,
+        reason: `Requires >${minScore}% mastery on "${prevModule.title}"`,
+      };
+    }
+  }
+
+  return { unlocked: true, reason: '' };
 }

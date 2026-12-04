@@ -33,6 +33,8 @@ export default function PublishedContentEditor({
 }) {
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
+  const [courseCode, setCourseCode] = useState('');
+  const [coverImageUrl, setCoverImageUrl] = useState('');
   const [linkedCourseId, setLinkedCourseId] = useState('');
   const [editableItems, setEditableItems] = useState([]);
   const [linkedMaterialIds, setLinkedMaterialIds] = useState([]);
@@ -54,6 +56,8 @@ export default function PublishedContentEditor({
     if (mode === 'course' && course) {
       setTitle(course.title || '');
       setDescription(course.description || '');
+      setCourseCode(course.courseCode || '');
+      setCoverImageUrl(course.coverImageUrl || '');
       setEditableItems(
         (courseItems || []).map((it) => ({ ...it }))
       );
@@ -144,6 +148,8 @@ export default function PublishedContentEditor({
         playlistId: course.id || course._id,
         title,
         description,
+        courseCode,
+        coverImageUrl,
         items: editableItems,
         linkedMaterialIds,
       });
@@ -226,6 +232,64 @@ export default function PublishedContentEditor({
                 className="w-full px-3.5 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:border-indigo-500"
               />
             </div>
+
+            {mode === 'course' && (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                <div>
+                  <label
+                    htmlFor="editor-course-code"
+                    className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1"
+                  >
+                    Course Code
+                  </label>
+                  <input
+                    id="editor-course-code"
+                    type="text"
+                    value={courseCode}
+                    onChange={(e) => setCourseCode(e.target.value)}
+                    placeholder="e.g., DSA"
+                    className="w-full px-3.5 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:border-indigo-500"
+                  />
+                </div>
+                <div>
+                  <label
+                    htmlFor="editor-cover-url"
+                    className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1"
+                  >
+                    Cover Image URL
+                  </label>
+                  <div className="flex items-center gap-2">
+                    <input
+                      id="editor-cover-url"
+                      type="text"
+                      value={coverImageUrl}
+                      onChange={(e) => setCoverImageUrl(e.target.value)}
+                      placeholder="https://... or upload image"
+                      className="flex-1 px-3.5 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:border-indigo-500"
+                    />
+                    <label className="px-2.5 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 border border-slate-200 dark:border-slate-700 text-[11px] font-bold text-slate-700 dark:text-slate-200 cursor-pointer shrink-0">
+                      Upload
+                      <input
+                        type="file"
+                        accept="image/*"
+                        className="sr-only"
+                        onChange={(e) => {
+                          const file = e.target.files?.[0];
+                          if (!file) return;
+                          const reader = new FileReader();
+                          reader.onload = () => {
+                            if (typeof reader.result === 'string') {
+                              setCoverImageUrl(reader.result);
+                            }
+                          };
+                          reader.readAsDataURL(file);
+                        }}
+                      />
+                    </label>
+                  </div>
+                </div>
+              </div>
+            )}
 
             {mode === 'quiz' && courses.length > 0 && (
               <div>

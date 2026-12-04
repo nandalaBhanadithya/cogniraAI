@@ -3,6 +3,7 @@ import {
   deduplicateQuestionBank,
   drawStratifiedSixQuestions,
 } from './quizEngine';
+import { enqueueOfflineMutation } from './offlineSyncQueue';
 
 const DB_GATEWAY_URL = '/.netlify/functions/db-gateway';
 const FALLBACK_STORAGE_KEY = 'cogniraai_db_fallback_v2';
@@ -663,10 +664,49 @@ export function getCachedQuizzesWithMaterials() {
   return (db.quizzes || []).map((q) => normalizeQuiz(q, materialsById));
 }
 
+const QUIZ_ATTEMPTS_KEY = 'cognira_quiz_attempts';
+
+function readDedicatedQuizAttempts() {
+  if (typeof window === 'undefined' || !window.localStorage) return [];
+  try {
+    const raw = window.localStorage.getItem(QUIZ_ATTEMPTS_KEY);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeDedicatedQuizAttempts(attempts = []) {
+  if (typeof window === 'undefined' || !window.localStorage) return;
+  try {
+    window.localStorage.setItem(QUIZ_ATTEMPTS_KEY, JSON.stringify(attempts));
+  } catch {
+    // ignore quota errors
+  }
+}
+
+function mergeDedupeAttempts(...lists) {
+  const map = new Map();
+  for (const list of lists) {
+    for (const item of list || []) {
+      if (!item) continue;
+      const key = item.id || item._id || `${item.quizId || 'q'}_${item.createdAt || ''}`;
+      if (!map.has(key)) {
+        map.set(key, item);
+      }
+    }
+  }
+  return Array.from(map.values()).sort(
+    (a, b) => new Date(b?.createdAt || 0).getTime() - new Date(a?.createdAt || 0).getTime()
+  );
+}
+
 export function getCachedQuizAttempts(studentId = DEFAULT_STUDENT_ID) {
   const db = readFallbackDb();
-  return (db.attempts || [])
-    .filter((a) => (a.studentId || a.student_id) === studentId)
+  const merged = mergeDedupeAttempts(db.attempts || [], readDedicatedQuizAttempts());
+  return merged
+    .filter((a) => (a.studentId || a.student_id || DEFAULT_STUDENT_ID) === studentId)
     .map(normalizeAttempt);
 }
 
@@ -699,7 +739,10 @@ export async function initHydrateFromDb(studentId = DEFAULT_STUDENT_ID) {
   const db = readFallbackDb();
   if (remote.materials?.length) db.materials = remote.materials;
   if (remote.quizzes?.length) db.quizzes = remote.quizzes;
-  if (remote.attempts?.length) db.attempts = remote.attempts;
+  if (remote.attempts?.length) {
+    db.attempts = mergeDedupeAttempts(db.attempts || [], readDedicatedQuizAttempts(), remote.attempts);
+    writeDedicatedQuizAttempts(db.attempts);
+  }
   if (remote.flashcards?.length) db.flashcards = remote.flashcards;
   if (remote.savedNotes?.length) db.savedNotes = remote.savedNotes;
   writeFallbackDb(db);
@@ -730,6 +773,7 @@ export async function saveCourseMaterial({
   mimeType = 'application/pdf',
   fileSize = 0,
   uploadedBy = 'teacher',
+  pages = [],
   chunks = [],
   userRole = 'teacher',
   courseId = null,
@@ -743,6 +787,8 @@ export async function saveCourseMaterial({
 
   const id = documentId || generateId('mat');
   const resolvedCourseId = courseId || playlistId || null;
+  const normalizedPages = Array.isArray(pages) ? pages : [];
+  const resolvedPageCount = Math.max(1, Number(pageCount || normalizedPages.length || 1));
   const record = {
     _id: id,
     id,
@@ -752,7 +798,9 @@ export async function saveCourseMaterial({
     title,
     subject: subject || 'Course Curriculum',
     sourceType,
-    pageCount,
+    pageCount: resolvedPageCount,
+    totalPages: resolvedPageCount,
+    storedPageCount: normalizedPages.length,
     fileSize: Number(fileSize || 0),
     chunkCount: chunks.length || 1,
     mimeType,
@@ -760,8 +808,9 @@ export async function saveCourseMaterial({
     playlistId: resolvedCourseId,
     moduleId: moduleId || null,
     lectureId: lectureId || null,
-    hasBinary: Boolean(pdfBuffer || pdfBase64 || htmlContent),
-    extractedText: String(extractedText || '').slice(0, 12000),
+    hasBinary: Boolean(pdfBuffer || pdfBase64 || htmlContent || normalizedPages.length > 0),
+    isValid: true,
+    extractedText: String(extractedText || '').slice(0, 6000),
     topicIndex,
     createdAt: new Date().toISOString(),
   };
@@ -788,24 +837,63 @@ export async function saveCourseMaterial({
   }
   writeFallbackDb(db);
 
+  let resolvedPdfUrl = null;
+  if (pdfBuffer) {
+    const cloudRes = await uploadPdfBinaryToCloud(id, pdfBuffer, {
+      fileName: record.filename,
+      mimeType,
+    });
+    resolvedPdfUrl = cloudRes?.pdfUrl || null;
+    if (resolvedPdfUrl) {
+      record.pdfUrl = resolvedPdfUrl;
+      const latestDb = readFallbackDb();
+      latestDb.materials = latestDb.materials.map((m) =>
+        m.id === id ? { ...m, pdfUrl: resolvedPdfUrl } : m
+      );
+      writeFallbackDb(latestDb);
+    }
+  }
+
   let pdfVaultDoc = null;
-  if (pdfBuffer || pdfBase64 || htmlContent) {
+  if (pdfBuffer || pdfBase64 || htmlContent || normalizedPages.length > 0) {
     pdfVaultDoc = await savePdfBinaryToVault(id, pdfBuffer, {
       title,
       fileName: record.filename,
       mimeType,
-      totalPages: pageCount,
+      totalPages: resolvedPageCount,
+      storedPageCount: normalizedPages.length,
+      pages: normalizedPages,
+      chunks: Array.isArray(chunks) ? chunks : [],
       courseId: resolvedCourseId,
       moduleId,
       lectureId,
+      pdfUrl: resolvedPdfUrl,
       pdfBase64,
       htmlContent,
       annotationsJson: [],
+      isValid: true,
     });
-    // Only mirror small entries (< 1.5MB) to localStorage to avoid QuotaExceededError
+    if (normalizedPages.length > 0) {
+      const verified = await idbGetPdfVault(id);
+      if (
+        !verified ||
+        !Array.isArray(verified.pages) ||
+        verified.pages.length !== normalizedPages.length ||
+        !verified.pages.every((p) => typeof p.text === 'string')
+      ) {
+        throw new Error(`Post-write IndexedDB verification failed for "${title}".`);
+      }
+    }
+    // Only mirror small entries (< 1.5MB) without full pages[] to localStorage to avoid QuotaExceededError
     if (!pdfBase64 || pdfBase64.length < 1_500_000) {
       const vault = readPdfVaultFallback();
-      vault[id] = { ...pdfVaultDoc, pdfBuffer: undefined, arrayBuffer: undefined };
+      vault[id] = {
+        ...pdfVaultDoc,
+        pdfBuffer: undefined,
+        arrayBuffer: undefined,
+        pages: undefined,
+        chunks: undefined,
+      };
       writePdfVaultFallback(vault);
     }
   }
@@ -955,6 +1043,64 @@ export async function deleteDocumentCascade({ documentId, userRole = 'teacher' }
   };
 }
 
+export async function uploadPdfBinaryToCloud(pdfId, arrayBuffer, meta = {}) {
+  if (!pdfId || !arrayBuffer) return { pdfUrl: meta.pdfUrl || null };
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return { pdfUrl: meta.pdfUrl || null };
+  }
+
+  const r2Endpoint =
+    meta.cloudUploadUrl ||
+    (typeof import.meta !== 'undefined' && import.meta.env?.VITE_R2_UPLOAD_URL) ||
+    '';
+  const supaUrl =
+    (typeof import.meta !== 'undefined' && import.meta.env?.VITE_SUPABASE_URL) || '';
+  const supaKey =
+    (typeof import.meta !== 'undefined' && import.meta.env?.VITE_SUPABASE_ANON_KEY) || '';
+
+  if (r2Endpoint) {
+    try {
+      const res = await fetch(`${r2Endpoint.replace(/\/$/, '')}/${encodeURIComponent(pdfId)}.pdf`, {
+        method: 'PUT',
+        headers: { 'Content-Type': meta.mimeType || 'application/pdf' },
+        body: arrayBuffer,
+      });
+      if (res.ok) {
+        const data = await res.json().catch(() => null);
+        return { pdfUrl: data?.pdfUrl || data?.url || res.url };
+      }
+    } catch {
+      // ignore and fall through
+    }
+  }
+
+  if (supaUrl && supaKey) {
+    try {
+      const cleanBase = supaUrl.replace(/\/$/, '');
+      const objectPath = `${encodeURIComponent(pdfId)}.pdf`;
+      const res = await fetch(`${cleanBase}/storage/v1/object/course-pdfs/${objectPath}`, {
+        method: 'POST',
+        headers: {
+          apikey: supaKey,
+          Authorization: `Bearer ${supaKey}`,
+          'Content-Type': meta.mimeType || 'application/pdf',
+          'x-upsert': 'true',
+        },
+        body: arrayBuffer,
+      });
+      if (res.ok) {
+        return {
+          pdfUrl: `${cleanBase}/storage/v1/object/public/course-pdfs/${objectPath}`,
+        };
+      }
+    } catch {
+      // ignore and fall through
+    }
+  }
+
+  return { pdfUrl: meta.pdfUrl || null };
+}
+
 /**
  * Canonical IndexedDB PDF binary writer keyed strictly by pdfId.
  */
@@ -971,9 +1117,13 @@ export async function savePdfBinaryToVault(pdfId, arrayBuffer, meta = {}) {
     courseId: meta.courseId || null,
     moduleId: meta.moduleId || null,
     lectureId: meta.lectureId || null,
+    ...(meta.pdfUrl ? { pdfUrl: meta.pdfUrl } : {}),
     ...(arrayBuffer ? { arrayBuffer, pdfBuffer: arrayBuffer } : {}),
     ...(meta.pdfBase64 ? { pdfBase64: meta.pdfBase64 } : {}),
     ...(meta.htmlContent ? { htmlContent: meta.htmlContent } : {}),
+    ...(Array.isArray(meta.pages) ? { pages: meta.pages, storedPageCount: meta.pages.length } : {}),
+    ...(Array.isArray(meta.chunks) ? { chunks: meta.chunks } : {}),
+    ...(meta.isValid !== undefined ? { isValid: meta.isValid } : {}),
     annotationsJson: Array.isArray(meta.annotationsJson) ? meta.annotationsJson : [],
     createdAt: meta.createdAt || new Date().toISOString(),
   };
@@ -992,6 +1142,38 @@ export async function getPdfBinaryFromVault(pdfId) {
   }
   const vault = readPdfVaultFallback();
   return vault[pdfId] || idbDoc || null;
+}
+
+/**
+ * Hybrid PDF loader:
+ * 1. Checks local IndexedDB vault first (O(1) instant load).
+ * 2. On cache miss, fetches PDF binary over HTTPS from pdfUrl, caches it in IndexedDB, and returns it.
+ */
+export async function getOrFetchPdfBinary(pdfId, pdfUrlFallback = null, meta = {}) {
+  if (!pdfId) return null;
+  const local = await getPdfBinaryFromVault(pdfId);
+  if (local && (local.arrayBuffer || local.pdfBuffer || local.pdfBase64 || local.htmlContent)) {
+    return { record: local, source: 'indexeddb' };
+  }
+
+  const mat = getCachedMaterials().find((m) => (m.id || m._id) === pdfId);
+  const remoteUrl = pdfUrlFallback || local?.pdfUrl || mat?.pdfUrl || null;
+  if (!remoteUrl) {
+    return { record: local || null, source: 'none' };
+  }
+
+  const res = await fetch(remoteUrl);
+  if (!res.ok) {
+    throw new Error(`Failed to download PDF (${res.status})`);
+  }
+  const arrayBuffer = await res.arrayBuffer();
+  const cached = await savePdfBinaryToVault(pdfId, arrayBuffer, {
+    ...meta,
+    title: meta.title || local?.title || mat?.title || 'Course PDF',
+    totalPages: meta.totalPages || local?.totalPages || mat?.pageCount || 1,
+    pdfUrl: remoteUrl,
+  });
+  return { record: cached, source: 'cloud_cached' };
 }
 
 export async function getPdfByMaterial(materialId) {
@@ -1082,10 +1264,23 @@ export async function saveQuizAttempt({
   };
 
   const db = readFallbackDb();
-  db.attempts = [record, ...(db.attempts || [])];
+  db.attempts = mergeDedupeAttempts([record], db.attempts || [], readDedicatedQuizAttempts());
   writeFallbackDb(db);
+  writeDedicatedQuizAttempts(db.attempts);
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('cognira-quiz-telemetry-updated'));
+  }
 
-  const remote = await postDbGateway({ action: 'save_attempt', attempt: record });
+  const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
+  const remote = isOffline ? null : await postDbGateway({ action: 'save_attempt', attempt: record });
+  if (!remote) {
+    enqueueOfflineMutation({
+      type: 'quiz_attempt',
+      dedupeKey: `quiz_attempt:${id}`,
+      payload: { action: 'save_attempt', attempt: record },
+      endpoint: DB_GATEWAY_URL,
+    });
+  }
   return { data: normalizeAttempt(record), source: remote ? 'mongodb' : 'localStorage' };
 }
 
@@ -1547,4 +1742,132 @@ export async function saveLinkedNote({
 
   const remote = await postDbGateway({ action: 'save_saved_note', note: record });
   return { data: record, source: remote ? 'mongodb' : 'localStorage' };
+}
+
+function mergeUniqueReplies(existingReplies = [], incomingReplies = []) {
+  const map = new Map();
+  const addReply = (rep) => {
+    if (!rep || typeof rep !== 'object') return;
+    const key =
+      rep.id ||
+      `${String(rep.senderRole || 'teacher')}::${String(rep.text || '').trim()}::${String(rep.createdAt || '')}`;
+    if (!map.has(key)) {
+      map.set(key, rep);
+    }
+  };
+  (Array.isArray(existingReplies) ? existingReplies : []).forEach(addReply);
+  (Array.isArray(incomingReplies) ? incomingReplies : []).forEach(addReply);
+  return Array.from(map.values()).sort(
+    (a, b) => new Date(a.createdAt || 0).getTime() - new Date(b.createdAt || 0).getTime()
+  );
+}
+
+const DOUBT_STATUS_RANK = { open: 1, answered: 2, resolved: 3 };
+
+function mergeDoubtRecords(primary, duplicate) {
+  const pTime = new Date(primary.createdAt || 0).getTime();
+  const dTime = new Date(duplicate.createdAt || 0).getTime();
+  const earliest = dTime > 0 && (pTime === 0 || dTime < pTime) ? duplicate : primary;
+  const other = earliest === primary ? duplicate : primary;
+
+  const mergedReplies = mergeUniqueReplies(earliest.replies, other.replies);
+  const pRank = DOUBT_STATUS_RANK[earliest.status] || 1;
+  const oRank = DOUBT_STATUS_RANK[other.status] || 1;
+  let status = oRank > pRank ? other.status : earliest.status || 'open';
+  if (mergedReplies.length > 0 && status === 'open') {
+    status = 'answered';
+  }
+
+  const eUpdated = new Date(earliest.updatedAt || earliest.createdAt || 0).getTime();
+  const oUpdated = new Date(other.updatedAt || other.createdAt || 0).getTime();
+
+  return {
+    ...other,
+    ...earliest,
+    studentCode: earliest.studentCode || other.studentCode || '',
+    studentName: earliest.studentName || other.studentName || 'Student',
+    lectureId: earliest.lectureId || other.lectureId || '',
+    lectureTitle: earliest.lectureTitle || other.lectureTitle || '',
+    status,
+    replies: mergedReplies,
+    updatedAt: oUpdated > eUpdated ? other.updatedAt : earliest.updatedAt || earliest.createdAt,
+  };
+}
+
+/**
+ * Deterministically deduplicates doubts/threads in two passes:
+ * 1) By doubt.id (merging replies[])
+ * 2) By content fingerprint `${actor}::${courseId}::${lectureId}::${question}`
+ *    retaining the earliest createdAt record and merged unique replies[].
+ */
+export function dedupeDoubts(doubtsList) {
+  if (!Array.isArray(doubtsList) || doubtsList.length === 0) return [];
+
+  // Pass 1: Deduplicate by doubt.id
+  const byId = new Map();
+  const withoutId = [];
+  for (const item of doubtsList) {
+    if (!item || typeof item !== 'object') continue;
+    const id = item.id || item._id;
+    if (!id) {
+      withoutId.push(item);
+      continue;
+    }
+    if (byId.has(id)) {
+      byId.set(id, mergeDoubtRecords(byId.get(id), item));
+    } else {
+      byId.set(id, {
+        ...item,
+        replies: mergeUniqueReplies(item.replies, []),
+      });
+    }
+  }
+
+  // Pass 2: Collapse compounded duplicates by content fingerprint
+  const byFingerprint = new Map();
+  for (const item of [...byId.values(), ...withoutId]) {
+    const role = String(item.senderRole || 'student').trim().toLowerCase();
+    const actor = String(item.studentId || item.studentCode || item.senderName || 'anon')
+      .trim()
+      .toLowerCase();
+    const cid = String(item.courseId || 'general').trim().toLowerCase();
+    const lid = String(item.lectureId || '').trim().toLowerCase();
+    const body = String(item.questionText ?? item.question ?? item.text ?? '')
+      .trim()
+      .toLowerCase()
+      .replace(/\s+/g, ' ');
+    const fingerprint = `${role}::${actor}::${cid}::${lid}::${body}`;
+
+    if (byFingerprint.has(fingerprint)) {
+      byFingerprint.set(fingerprint, mergeDoubtRecords(byFingerprint.get(fingerprint), item));
+    } else {
+      byFingerprint.set(fingerprint, item);
+    }
+  }
+
+  return Array.from(byFingerprint.values());
+}
+
+export function cleanStoredDoubtKeys(
+  keys = [
+    'cognira_doubts',
+    'cognira_course_doubts',
+    'cogniraai_doubt_threads',
+    'cogniraai_doubt_messages',
+  ]
+) {
+  for (const key of keys) {
+    try {
+      const raw = localStorage.getItem(key);
+      if (!raw) continue;
+      const parsed = JSON.parse(raw);
+      if (!Array.isArray(parsed)) continue;
+      const cleaned = dedupeDoubts(parsed);
+      if (cleaned.length !== parsed.length) {
+        localStorage.setItem(key, JSON.stringify(cleaned));
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }
 }

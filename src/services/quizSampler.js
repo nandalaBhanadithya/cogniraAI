@@ -2,6 +2,48 @@
 import { getQuestionBank, DEFAULT_STUDENT_ID } from './dbClient';
 import { listTeacherPlaylists } from './playlistClient';
 
+export const MAX_QUIZ_ATTEMPTS = 4;
+
+const memoryAttemptCounts = new Map();
+
+export function computeQuestionsPerQuiz(availableCount, divisor = 4) {
+  const safeDiv = divisor === 5 ? 5 : 4;
+  const total = Math.max(0, Number(availableCount) || 0);
+  if (total === 0) return 0;
+  return Math.min(21, Math.max(1, Math.floor(total / safeDiv)));
+}
+
+function getAttemptCountKey(userId, quizKey) {
+  return `cognira_quiz_attempts_${userId || DEFAULT_STUDENT_ID}_${quizKey || 'general'}`;
+}
+
+export function getQuizAttemptsUsed(userId = DEFAULT_STUDENT_ID, quizKey = 'general') {
+  const k = getAttemptCountKey(userId, quizKey);
+  try {
+    const raw = localStorage.getItem(k);
+    if (raw !== null) return Math.max(0, Number(raw) || 0);
+  } catch {
+    // ignore
+  }
+  return memoryAttemptCounts.get(k) || 0;
+}
+
+export function canAttemptQuiz(userId = DEFAULT_STUDENT_ID, quizKey = 'general') {
+  return getQuizAttemptsUsed(userId, quizKey) < MAX_QUIZ_ATTEMPTS;
+}
+
+export function incrementQuizAttempt(userId = DEFAULT_STUDENT_ID, quizKey = 'general') {
+  const k = getAttemptCountKey(userId, quizKey);
+  const next = getQuizAttemptsUsed(userId, quizKey) + 1;
+  memoryAttemptCounts.set(k, next);
+  try {
+    localStorage.setItem(k, String(next));
+  } catch {
+    // ignore
+  }
+  return next;
+}
+
 export function fisherYatesShuffle(list = []) {
   const arr = [...list];
   for (let i = arr.length - 1; i > 0; i--) {
@@ -73,6 +115,8 @@ export function sampleQuizQuestions({
   lectureId = null,
   materialId = null,
   count = 6,
+  useDynamicCount = false,
+  divisor = 4,
   poolOverride = null,
 }) {
   let pool = Array.isArray(poolOverride) ? [...poolOverride] : [];
@@ -110,9 +154,13 @@ export function sampleQuizQuestions({
 
   if (pool.length === 0) return [];
 
+  const targetCount = useDynamicCount
+    ? computeQuestionsPerQuiz(pool.length, divisor)
+    : count;
+
   const seenCorrect = new Set(getCorrectlyAnsweredIds(userId, courseId));
   let unseen = pool.filter((q) => !seenCorrect.has(q.id));
-  if (unseen.length < Math.min(count, pool.length)) {
+  if (unseen.length < Math.min(targetCount, pool.length)) {
     // Reset cycle once pool is exhausted
     try {
       localStorage.removeItem(getCorrectStorageKey(userId, courseId));
@@ -123,6 +171,6 @@ export function sampleQuizQuestions({
   }
 
   return fisherYatesShuffle(unseen)
-    .slice(0, count)
+    .slice(0, targetCount)
     .map(shuffleQuestionOptions);
 }

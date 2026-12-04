@@ -13,6 +13,9 @@ import {
   Pencil,
   Eye,
   Link2,
+  Plus,
+  ChevronDown,
+  ChevronUp,
 } from 'lucide-react';
 import {
   getLectureById,
@@ -83,6 +86,10 @@ export default function LectureEditorModal({
   const [generating, setGenerating] = useState(false);
   const [statusMsg, setStatusMsg] = useState('');
   const [confirmDeleteStep, setConfirmDeleteStep] = useState(false);
+  const [videoSourceMode, setVideoSourceMode] = useState('url'); // 'upload' | 'url'
+  const [uploadedVideoName, setUploadedVideoName] = useState('');
+  const [autoGenerateVtt, setAutoGenerateVtt] = useState(false);
+  const [isDraggingVideo, setIsDraggingVideo] = useState(false);
 
   useEffect(() => {
     setActiveTab(initialTab);
@@ -152,6 +159,28 @@ export default function LectureEditorModal({
     syncFromStore();
     setStatusMsg('Transcript & WebVTT subtitles generated.');
     onSaved?.();
+  };
+
+  const handleVideoFileSelected = async (file) => {
+    if (!file) return;
+    const isVideo = /\.(mp4|mov|webm|m4v)$/i.test(file.name) || (file.type || '').startsWith('video/');
+    if (!isVideo) {
+      setStatusMsg('Please select a valid .mp4, .mov, or .webm video file.');
+      return;
+    }
+    const objectUrl =
+      typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function'
+        ? URL.createObjectURL(file)
+        : `local-video://${file.name}`;
+    setVideoUrl(objectUrl);
+    setUploadedVideoName(file.name);
+    if (!title.trim()) {
+      setTitle(file.name.replace(/\.[^.]+$/, ''));
+    }
+    setStatusMsg(`Video ready: "${file.name}"`);
+    if (autoGenerateVtt) {
+      await handleAutoTranscribe();
+    }
   };
 
   const handleSubtitleFileUpload = async (e) => {
@@ -337,6 +366,85 @@ export default function LectureEditorModal({
     onSaved?.();
   };
 
+  const [showAdvanced, setShowAdvanced] = useState(false);
+  const [customQText, setCustomQText] = useState('');
+  const [customOpts, setCustomOpts] = useState(['', '', '', '']);
+  const [customCorrectIdx, setCustomCorrectIdx] = useState(0);
+  const [customExplanation, setCustomExplanation] = useState('');
+  const [csvImportText, setCsvImportText] = useState('');
+
+  const handleAddCustomMcq = async () => {
+    const stem = customQText.trim();
+    const opts = customOpts.map((o) => o.trim());
+    if (!stem || opts.some((o) => !o)) {
+      setStatusMsg('Please enter the question and all 4 options.');
+      return;
+    }
+    const currentLecture = getLectureById(effectiveLectureId);
+    const existing = Array.isArray(currentLecture?.cached_mcqs) ? currentLecture.cached_mcqs : [];
+    const newMcq = {
+      id: `mcq-custom-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      question: stem,
+      options: opts,
+      correctIndex: customCorrectIdx,
+      correct_index: customCorrectIdx,
+      explanation: customExplanation.trim() || 'Added by course instructor.',
+      lectureId: effectiveLectureId,
+    };
+    const next = [...existing, newMcq];
+    await updateLectureItem({
+      itemId: effectiveLectureId,
+      patch: { cached_mcqs: next },
+      userRole,
+    });
+    setCustomQText('');
+    setCustomOpts(['', '', '', '']);
+    setCustomCorrectIdx(0);
+    setCustomExplanation('');
+    setStatusMsg(`Added question! Total MCQs: ${next.length}`);
+    onSaved?.();
+  };
+
+  const handleImportCsvMcqs = async () => {
+    const lines = csvImportText
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    if (lines.length === 0) return;
+    const parsed = [];
+    for (const line of lines) {
+      const parts = line.split('|').length >= 5 ? line.split('|') : line.split(',');
+      if (parts.length < 5) continue;
+      const [q, a, b, c, d, corr] = parts.map((p) => p.trim());
+      if (!q || !a || !b || !c || !d) continue;
+      const corrIdx = Math.min(3, Math.max(0, Number(corr ?? 0) || 0));
+      parsed.push({
+        id: `mcq-csv-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        question: q,
+        options: [a, b, c, d],
+        correctIndex: corrIdx,
+        correct_index: corrIdx,
+        explanation: 'Imported by instructor.',
+        lectureId: effectiveLectureId,
+      });
+    }
+    if (parsed.length === 0) {
+      setStatusMsg('No valid rows found. Format: Question, OptA, OptB, OptC, OptD, CorrectIndex(0-3)');
+      return;
+    }
+    const currentLecture = getLectureById(effectiveLectureId);
+    const existing = Array.isArray(currentLecture?.cached_mcqs) ? currentLecture.cached_mcqs : [];
+    const next = [...existing, ...parsed];
+    await updateLectureItem({
+      itemId: effectiveLectureId,
+      patch: { cached_mcqs: next },
+      userRole,
+    });
+    setCsvImportText('');
+    setStatusMsg(`Imported ${parsed.length} custom MCQs! Total: ${next.length}`);
+    onSaved?.();
+  };
+
   const handleConfirmDeleteLecture = async () => {
     await deleteLectureItem({ itemId: effectiveLectureId, userRole });
     onDeleted?.(effectiveLectureId);
@@ -382,41 +490,54 @@ export default function LectureEditorModal({
           </div>
         </div>
 
-        {/* 2-Tab Switcher */}
-        <div className="px-6 pt-3 border-b border-slate-200 dark:border-slate-800 flex items-center gap-2">
+        {/* Guided 3-Step Navigation */}
+        <div className="px-6 pt-3 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center gap-2">
           <button
             type="button"
             onClick={() => setActiveTab('details')}
-            className={`px-4 py-2.5 text-xs font-bold border-b-2 transition-colors cursor-pointer ${
+            className={`px-4 py-2.5 text-xs sm:text-sm font-bold border-b-2 transition-colors cursor-pointer ${
               activeTab === 'details'
                 ? 'border-indigo-500 text-indigo-600 dark:text-indigo-400'
                 : 'border-transparent text-slate-500 dark:text-slate-400'
             }`}
           >
-            Lecture Details & Media
+            1. Basics &amp; Video
           </button>
           <button
             type="button"
+            aria-label="Notes & Auto-MCQ Generator"
             onClick={() => setActiveTab('notes')}
-            className={`px-4 py-2.5 text-xs font-bold border-b-2 transition-colors cursor-pointer ${
+            className={`px-4 py-2.5 text-xs sm:text-sm font-bold border-b-2 transition-colors cursor-pointer ${
               activeTab === 'notes'
                 ? 'border-indigo-500 text-indigo-600 dark:text-indigo-400'
                 : 'border-transparent text-slate-500 dark:text-slate-400'
             }`}
           >
-            Notes & Auto-MCQ Generator ({mcqCount} MCQs)
+            2. Notes &amp; Subtitles
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('quiz')}
+            className={`px-4 py-2.5 text-xs sm:text-sm font-bold border-b-2 transition-colors cursor-pointer ${
+              activeTab === 'quiz'
+                ? 'border-indigo-500 text-indigo-600 dark:text-indigo-400'
+                : 'border-transparent text-slate-500 dark:text-slate-400'
+            }`}
+          >
+            3. Quiz &amp; Publish ({mcqCount} MCQs)
           </button>
         </div>
 
         {/* Body */}
-        <div className="flex-1 overflow-y-auto p-6 space-y-4">
+        <div className="flex-1 overflow-y-auto p-6 space-y-5">
           {activeTab === 'details' && (
-            <div className="space-y-4">
+            <div className="space-y-5">
+              {/* Clean Header Inputs: Module Code + Lecture Title */}
               <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
                 <div className="sm:col-span-1">
                   <label
                     htmlFor="lec-code-input"
-                    className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1"
+                    className="block text-xs font-bold uppercase tracking-wider text-slate-600 dark:text-slate-400 mb-1.5"
                   >
                     Module Code
                   </label>
@@ -426,13 +547,13 @@ export default function LectureEditorModal({
                     value={code}
                     onChange={(e) => setCode(e.target.value)}
                     placeholder="1.1"
-                    className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs font-mono"
+                    className="w-full px-3 py-2.5 rounded-2xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-sm font-mono text-slate-900 dark:text-slate-100"
                   />
                 </div>
                 <div className="sm:col-span-3">
                   <label
                     htmlFor="lec-title-input"
-                    className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1"
+                    className="block text-xs font-bold uppercase tracking-wider text-slate-600 dark:text-slate-400 mb-1.5"
                   >
                     Lecture Title
                   </label>
@@ -441,44 +562,164 @@ export default function LectureEditorModal({
                     type="text"
                     value={title}
                     onChange={(e) => setTitle(e.target.value)}
-                    placeholder="Lecture Title"
-                    className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs sm:text-sm font-semibold"
+                    placeholder="e.g., Introduction to Neural Networks"
+                    className="w-full px-4 py-2.5 rounded-2xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-sm font-semibold text-slate-900 dark:text-slate-100"
                   />
                 </div>
               </div>
 
-              <div>
-                <label
-                  htmlFor="lec-video-input"
-                  className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1"
-                >
-                  Video URL / Google Drive Embed Link
-                </label>
-                <input
-                  id="lec-video-input"
-                  type="url"
-                  value={videoUrl}
-                  onChange={(e) => setVideoUrl(e.target.value)}
-                  placeholder="https://www.youtube.com/watch?v=... or Google Drive link"
-                  className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs"
-                />
+              {/* Primary Video Upload Card with Upload / Hosted URL Toggle */}
+              <div className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-slate-300">
+                    Lecture Video Source
+                  </span>
+                  <div className="inline-flex p-1 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-[11px] font-bold">
+                    <button
+                      type="button"
+                      onClick={() => setVideoSourceMode('upload')}
+                      className={`px-3 py-1 rounded-lg transition-colors cursor-pointer ${
+                        videoSourceMode === 'upload'
+                          ? 'bg-indigo-600 text-white'
+                          : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+                      }`}
+                    >
+                      Upload .mp4 / .mov
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setVideoSourceMode('url')}
+                      className={`px-3 py-1 rounded-lg transition-colors cursor-pointer ${
+                        videoSourceMode === 'url'
+                          ? 'bg-indigo-600 text-white'
+                          : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+                      }`}
+                    >
+                      Paste Hosted URL
+                    </button>
+                  </div>
+                </div>
+
+                {videoSourceMode === 'upload' ? (
+                  <label
+                    onDragOver={(e) => {
+                      e.preventDefault();
+                      setIsDraggingVideo(true);
+                    }}
+                    onDragLeave={() => setIsDraggingVideo(false)}
+                    onDrop={(e) => {
+                      e.preventDefault();
+                      setIsDraggingVideo(false);
+                      const file = e.dataTransfer?.files?.[0];
+                      handleVideoFileSelected(file);
+                    }}
+                    className={`flex flex-col items-center justify-center p-6 rounded-2xl border-2 border-dashed transition-colors cursor-pointer text-center ${
+                      isDraggingVideo
+                        ? 'border-indigo-500 bg-indigo-500/10'
+                        : 'border-slate-300 dark:border-slate-700 hover:border-indigo-400 bg-white dark:bg-slate-900/60'
+                    }`}
+                  >
+                    <UploadCloud className="w-7 h-7 text-indigo-500 mb-2" />
+                    <p className="text-xs font-bold text-slate-900 dark:text-slate-100">
+                      {uploadedVideoName
+                        ? `Selected: ${uploadedVideoName}`
+                        : 'Drag & drop .mp4 or .mov video here, or click to browse'}
+                    </p>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
+                      {videoUrl && uploadedVideoName
+                        ? 'Instant local preview ready for Course Theater'
+                        : 'Supports MP4, MOV, WebM'}
+                    </p>
+                    <input
+                      type="file"
+                      accept=".mp4,.mov,.webm,video/*"
+                      className="hidden"
+                      onChange={(e) => handleVideoFileSelected(e.target.files?.[0])}
+                    />
+                  </label>
+                ) : (
+                  <div>
+                    <label
+                      htmlFor="lec-video-input"
+                      className="block text-xs font-semibold text-slate-600 dark:text-slate-400 mb-1.5"
+                    >
+                      Video Link (YouTube, Google Drive, or MP4)
+                    </label>
+                    <input
+                      id="lec-video-input"
+                      type="url"
+                      value={videoUrl}
+                      onChange={(e) => setVideoUrl(e.target.value)}
+                      placeholder="https://www.youtube.com/watch?v=... or Google Drive link"
+                      className="w-full px-4 py-2.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-sm text-slate-900 dark:text-slate-100"
+                    />
+                  </div>
+                )}
+
+                {/* Single Auto-Generate Subtitles (.vtt) Switch */}
+                <div className="flex items-center justify-between pt-2 border-t border-slate-200 dark:border-slate-800">
+                  <div>
+                    <p className="text-xs font-bold text-slate-800 dark:text-slate-200">
+                      Auto-Generate Subtitles (.vtt)
+                    </p>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      Automatically generate clickable WebVTT transcript cues
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={autoGenerateVtt}
+                    onClick={() => {
+                      const next = !autoGenerateVtt;
+                      setAutoGenerateVtt(next);
+                      if (next && !subtitlesVtt && !transcribing) {
+                        handleAutoTranscribe();
+                      }
+                    }}
+                    className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors ${
+                      autoGenerateVtt ? 'bg-indigo-600' : 'bg-slate-300 dark:bg-slate-700'
+                    }`}
+                  >
+                    <span
+                      className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow transition ${
+                        autoGenerateVtt ? 'translate-x-5' : 'translate-x-0'
+                      }`}
+                    />
+                  </button>
+                </div>
               </div>
 
-              <div>
-                <label
-                  htmlFor="lec-summary-input"
-                  className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1"
+              {/* Collapsible Advanced Options */}
+              <div className="rounded-2xl border border-slate-200 dark:border-slate-800 overflow-hidden">
+                <button
+                  type="button"
+                  onClick={() => setShowAdvanced((v) => !v)}
+                  className="w-full px-4 py-3 bg-slate-50 dark:bg-slate-950 flex items-center justify-between text-xs font-bold text-slate-700 dark:text-slate-300 cursor-pointer"
                 >
-                  Summary
-                </label>
-                <textarea
-                  id="lec-summary-input"
-                  rows={3}
-                  value={summary}
-                  onChange={(e) => setSummary(e.target.value)}
-                  placeholder="Concise lecture overview..."
-                  className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs"
-                />
+                  <span>Advanced Options (Lesson Code &amp; Overview)</span>
+                  {showAdvanced ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+                </button>
+                {showAdvanced && (
+                  <div className="p-4 space-y-4 bg-white dark:bg-slate-900">
+                    <div>
+                      <label
+                        htmlFor="lec-summary-input"
+                        className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1"
+                      >
+                        Summary
+                      </label>
+                      <textarea
+                        id="lec-summary-input"
+                        rows={3}
+                        value={summary}
+                        onChange={(e) => setSummary(e.target.value)}
+                        placeholder="Concise lecture overview..."
+                        className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs"
+                      />
+                    </div>
+                  </div>
+                )}
               </div>
 
               {userRole === 'teacher' && (
@@ -733,6 +974,103 @@ export default function LectureEditorModal({
               </div>
             </div>
           )}
+
+          {activeTab === 'quiz' && (
+            <div className="space-y-5">
+              <div className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-3">
+                <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                  Card-Based Question Creator
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Add custom multiple-choice questions to this lesson&apos;s quiz bank ({mcqCount} MCQs currently stored).
+                </p>
+
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
+                    Question Stem
+                  </label>
+                  <input
+                    type="text"
+                    value={customQText}
+                    onChange={(e) => setCustomQText(e.target.value)}
+                    placeholder="Enter your question..."
+                    className="w-full px-3 py-2.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-xs sm:text-sm"
+                  />
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  {customOpts.map((opt, idx) => (
+                    <div
+                      key={idx}
+                      className="flex items-center gap-2 p-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800"
+                    >
+                      <input
+                        type="radio"
+                        name="custom-correct-opt"
+                        checked={customCorrectIdx === idx}
+                        onChange={() => setCustomCorrectIdx(idx)}
+                        aria-label={`Mark option ${String.fromCharCode(65 + idx)} correct`}
+                      />
+                      <span className="text-xs font-bold text-indigo-500">
+                        {String.fromCharCode(65 + idx)}.
+                      </span>
+                      <input
+                        type="text"
+                        value={opt}
+                        onChange={(e) =>
+                          setCustomOpts((prev) =>
+                            prev.map((v, i) => (i === idx ? e.target.value : v))
+                          )
+                        }
+                        placeholder={`Option ${String.fromCharCode(65 + idx)}`}
+                        className="flex-1 bg-transparent text-xs outline-none"
+                      />
+                    </div>
+                  ))}
+                </div>
+
+                <input
+                  type="text"
+                  value={customExplanation}
+                  onChange={(e) => setCustomExplanation(e.target.value)}
+                  placeholder="Optional explanation shown after answer..."
+                  className="w-full px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-xs"
+                />
+
+                <button
+                  type="button"
+                  onClick={handleAddCustomMcq}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold cursor-pointer"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>Add Question Card</span>
+                </button>
+              </div>
+
+              <div className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-2.5">
+                <h4 className="text-xs font-bold text-slate-900 dark:text-slate-100">
+                  CSV / Text Question Importer
+                </h4>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  Paste one question per line: <code className="font-mono">Question, OptA, OptB, OptC, OptD, CorrectIndex(0-3)</code>
+                </p>
+                <textarea
+                  rows={3}
+                  value={csvImportText}
+                  onChange={(e) => setCsvImportText(e.target.value)}
+                  placeholder="What is 2+2?, 3, 4, 5, 6, 1"
+                  className="w-full px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-xs font-mono"
+                />
+                <button
+                  type="button"
+                  onClick={handleImportCsvMcqs}
+                  className="px-3.5 py-2 rounded-xl bg-slate-200 hover:bg-slate-300 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-100 text-xs font-bold cursor-pointer"
+                >
+                  Import Questions
+                </button>
+              </div>
+            </div>
+          )}
         </div>
 
         {/* Footer */}
@@ -742,18 +1080,19 @@ export default function LectureEditorModal({
             <button
               type="button"
               onClick={onClose}
-              className="px-4 py-2 rounded-xl text-xs font-semibold text-slate-500 cursor-pointer"
+              className="px-4 py-2 rounded-xl text-xs font-semibold text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
             >
-              Close
+              Cancel
             </button>
             <button
               type="button"
+              aria-label="Save Lecture"
               disabled={saving || !title.trim()}
               onClick={handleSaveDetails}
               className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold disabled:opacity-50 cursor-pointer"
             >
               {saving ? <Check className="w-3.5 h-3.5" /> : <Save className="w-3.5 h-3.5" />}
-              <span>{saving ? 'Saving...' : 'Save Lecture'}</span>
+              <span>{saving ? 'Saving...' : 'Save & Publish Lecture'}</span>
             </button>
           </div>
         </div>

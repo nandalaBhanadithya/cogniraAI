@@ -1,0 +1,234 @@
+// src/services/practicalAssignmentService.js
+// Hands-on Practical Assignments & 3-to-5 Criterion Rubric Grading
+import { DEFAULT_STUDENT_ID, getCachedQuizAttempts } from './dbClient';
+import { issueOrEvaluateCourseCertificate } from './governanceService';
+
+const ASSIGNMENTS_KEY = 'cognira_practical_assignments_v1';
+const SUBMISSIONS_KEY = 'cognira_assignment_submissions_v1';
+
+let memAssignments = [];
+let memSubmissions = [];
+
+function readList(key, memFallback) {
+  try {
+    const raw = localStorage.getItem(key);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) return parsed;
+    }
+  } catch {
+    // ignore
+  }
+  return memFallback;
+}
+
+function writeList(key, list) {
+  try {
+    localStorage.setItem(key, JSON.stringify(list));
+  } catch {
+    // ignore
+  }
+}
+
+export function resetPracticalAssignmentsForTests() {
+  memAssignments = [];
+  memSubmissions = [];
+  try {
+    localStorage.removeItem(ASSIGNMENTS_KEY);
+    localStorage.removeItem(SUBMISSIONS_KEY);
+  } catch {
+    // ignore
+  }
+}
+
+export function createPracticalAssignment({
+  courseId,
+  moduleId = null,
+  title,
+  prompt,
+  submissionMode = 'github_url', // 'github_url' | 'code_text' | 'file_upload'
+  dueDate = '',
+  rubric = [],
+}) {
+  const cleanTitle = String(title || '').trim();
+  const cleanPrompt = String(prompt || '').trim();
+  const validModes = ['github_url', 'code_text', 'file_upload'];
+  const mode = validModes.includes(submissionMode) ? submissionMode : 'github_url';
+
+  const normalizedRubric = (Array.isArray(rubric) ? rubric : [])
+    .filter((r) => String(r?.criterion || '').trim())
+    .slice(0, 5)
+    .map((r, idx) => ({
+      id: r.id || `crit-${Date.now()}-${idx}`,
+      criterion: String(r.criterion).trim(),
+      description: String(r.description || '').trim(),
+      maxPoints: Math.max(1, Number(r.maxPoints || 10)),
+    }));
+
+  if (!cleanTitle || !cleanPrompt) {
+    return { ok: false, error: 'Assignment title and prompt are required.' };
+  }
+  if (normalizedRubric.length < 3 || normalizedRubric.length > 5) {
+    return { ok: false, error: 'Rubric must contain 3 to 5 grading criteria.' };
+  }
+
+  const record = {
+    id: `asgn-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    courseId,
+    moduleId,
+    title: cleanTitle,
+    prompt: cleanPrompt,
+    submissionMode: mode,
+    dueDate,
+    rubric: normalizedRubric,
+    totalMaxPoints: normalizedRubric.reduce((s, r) => s + r.maxPoints, 0),
+    createdAt: new Date().toISOString(),
+  };
+
+  const current = readList(ASSIGNMENTS_KEY, memAssignments);
+  const next = [record, ...current];
+  memAssignments = next;
+  writeList(ASSIGNMENTS_KEY, next);
+  return { ok: true, assignment: record };
+}
+
+export function listPracticalAssignments(courseId = null) {
+  const all = readList(ASSIGNMENTS_KEY, memAssignments);
+  memAssignments = all;
+  return courseId ? all.filter((a) => a.courseId === courseId) : all;
+}
+
+export function listAssignmentSubmissions({ courseId = null, studentId = null } = {}) {
+  const all = readList(SUBMISSIONS_KEY, memSubmissions);
+  memSubmissions = all;
+  return all.filter(
+    (s) =>
+      (!courseId || s.courseId === courseId) &&
+      (!studentId || s.studentId === studentId)
+  );
+}
+
+export function submitPracticalAssignment({
+  assignmentId,
+  courseId,
+  studentId = DEFAULT_STUDENT_ID,
+  studentName = 'Student',
+  submissionMode = 'github_url',
+  content = '',
+  fileName = '',
+}) {
+  const cleanContent = String(content || '').trim();
+  if (!cleanContent && !fileName) {
+    return { ok: false, error: 'Please provide your submission URL, code, or file.' };
+  }
+  const all = readList(SUBMISSIONS_KEY, memSubmissions);
+  const existingIdx = all.findIndex(
+    (s) => s.assignmentId === assignmentId && s.studentId === studentId
+  );
+
+  const sub = {
+    id: existingIdx >= 0 ? all[existingIdx].id : `sub-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    assignmentId,
+    courseId,
+    studentId,
+    studentName,
+    submissionMode,
+    content: cleanContent,
+    fileName,
+    status: 'submitted', // 'submitted' | 'graded'
+    scoresByCriterion: {},
+    totalEarned: 0,
+    totalMax: 0,
+    scorePct: null,
+    feedback: '',
+    submittedAt: new Date().toISOString(),
+    gradedAt: null,
+  };
+
+  const next =
+    existingIdx >= 0
+      ? all.map((s, i) => (i === existingIdx ? sub : s))
+      : [sub, ...all];
+  memSubmissions = next;
+  writeList(SUBMISSIONS_KEY, next);
+  return { ok: true, submission: sub };
+}
+
+export function gradeAssignmentSubmission({
+  submissionId,
+  scoresByCriterion = {},
+  feedback = '',
+  gradedBy = 'Dr. Aris Thorne',
+}) {
+  const submissions = readList(SUBMISSIONS_KEY, memSubmissions);
+  const target = submissions.find((s) => s.id === submissionId);
+  if (!target) return { ok: false, error: 'Submission not found.' };
+
+  const assignment = listPracticalAssignments().find((a) => a.id === target.assignmentId);
+  const rubric = assignment?.rubric || [];
+
+  let totalEarned = 0;
+  let totalMax = 0;
+  const clampedScores = {};
+
+  for (const crit of rubric) {
+    const maxP = Math.max(1, Number(crit.maxPoints || 10));
+    const raw = Number(scoresByCriterion[crit.id] ?? 0);
+    const earned = Math.min(maxP, Math.max(0, Number.isNaN(raw) ? 0 : raw));
+    clampedScores[crit.id] = earned;
+    totalEarned += earned;
+    totalMax += maxP;
+  }
+
+  const scorePct = totalMax > 0 ? Math.round((totalEarned / totalMax) * 100) : 0;
+
+  const updated = {
+    ...target,
+    status: 'graded',
+    scoresByCriterion: clampedScores,
+    totalEarned,
+    totalMax,
+    scorePct,
+    feedback: String(feedback || '').trim(),
+    gradedBy,
+    gradedAt: new Date().toISOString(),
+  };
+
+  const next = submissions.map((s) => (s.id === submissionId ? updated : s));
+  memSubmissions = next;
+  writeList(SUBMISSIONS_KEY, next);
+
+  // Feed into active learning & certificate unlock if >=80%
+  if (scorePct >= 80) {
+    issueOrEvaluateCourseCertificate({
+      studentId: target.studentId,
+      studentName: target.studentName,
+      courseId: target.courseId,
+      courseTitle: assignment?.title || 'Practical Assignment',
+      activeLearningPct: scorePct,
+      examPassed: true,
+    });
+  }
+
+  return { ok: true, submission: updated };
+}
+
+export function computeStudentCombinedRating(studentId = DEFAULT_STUDENT_ID, courseId = null) {
+  const quizScores = (getCachedQuizAttempts(studentId) || [])
+    .filter((a) => !courseId || a.playlistId === courseId || a.courseId === courseId)
+    .map((a) => Number(a?.scorePercentage ?? a?.score_percentage ?? a?.score_pct ?? NaN))
+    .filter((n) => !Number.isNaN(n));
+
+  const gradedSubs = listAssignmentSubmissions({ courseId, studentId })
+    .filter((s) => s.status === 'graded' && s.scorePct !== null)
+    .map((s) => Number(s.scorePct));
+
+  const all = [...quizScores, ...gradedSubs];
+  if (all.length === 0) return null;
+  const avgPct = Math.round(all.reduce((s, x) => s + x, 0) / all.length);
+  return {
+    avgPct,
+    ratingOutOfTen: Number((avgPct / 10).toFixed(1)),
+    sampleCount: all.length,
+  };
+}

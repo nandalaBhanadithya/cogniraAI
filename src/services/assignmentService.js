@@ -221,6 +221,26 @@ export async function markNotificationsRead(userId, role = 'student', notificati
   return true;
 }
 
+export async function deleteNotifications(userId, role = 'student', notificationId = null) {
+  const res = await callDbGateway({
+    action: 'delete_notifications',
+    userId,
+    role,
+    notificationId,
+  });
+  if (res?.ok) return true;
+  memoryNotifications = memoryNotifications.filter((n) => {
+    const recip = n.recipientId || n.studentId;
+    const nRole = n.targetRole || 'student';
+    const matchesUser = !userId || recip === userId;
+    const matchesRole = !role || nRole === role;
+    if (!matchesUser || !matchesRole) return true;
+    if (notificationId) return n.id !== notificationId;
+    return !n.read;
+  });
+  return true;
+}
+
 export async function listStudentNotifications(studentId) {
   return listNotifications(studentId, 'student');
 }

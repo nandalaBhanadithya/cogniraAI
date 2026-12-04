@@ -58,7 +58,9 @@ describe('PlaylistTheater (70/30 Stage, Float/Dock Note Taker & Single-Line Acco
 
     await waitFor(() => {
       expect(screen.getByText('Saved')).toBeInTheDocument();
-      expect(screen.getByText('Lecture 1.1 Notes')).toBeInTheDocument();
+      expect(screen.getByPlaceholderText(/Write study notes here/i)).toHaveValue(
+        '# Lecture 1.1 Notes\nO(1) average lookup.'
+      );
     });
 
     // Strict Per-Lecture Note Isolation: switch to Lecture 1.2 -> empty buffer, save separate note -> switch back to 1.1
@@ -73,7 +75,10 @@ describe('PlaylistTheater (70/30 Stage, Float/Dock Note Taker & Single-Line Acco
     fireEvent.click(screen.getByTitle('Save linked note to Study Drawer'));
 
     await waitFor(() => {
-      expect(screen.getByText('Lecture 1.2 Notes')).toBeInTheDocument();
+      expect(screen.getByText('Saved')).toBeInTheDocument();
+      expect(screen.getByPlaceholderText(/Write study notes here/i)).toHaveValue(
+        '# Lecture 1.2 Notes\nGenerator yields lazily.'
+      );
     });
 
     // Switch back to Lecture 1.1 -> Lecture 1.1 notes preserved without cross-lecture bleed
@@ -112,4 +117,45 @@ describe('PlaylistTheater (70/30 Stage, Float/Dock Note Taker & Single-Line Acco
     fireEvent.click(screen.getByRole('button', { name: /Back to Dashboard/i }));
     expect(onBack).toHaveBeenCalledTimes(1);
   }, 15000);
+
+  it('mounts at most 1 unified floating notepad trigger at any time (never both pencil bubble and Notes pill)', async () => {
+    const onBack = vi.fn();
+    render(<PlaylistTheater onBackToDashboard={onBack} />);
+
+    // Default split view: 0 floating triggers
+    expect(document.querySelectorAll('[data-unified-notepad-trigger="true"]')).toHaveLength(0);
+    expect(screen.queryByTestId('fullscreen-notepad-bubble')).not.toBeInTheDocument();
+
+    // Enter Full Video Mode: strictly 1 floating trigger (Notes pill), never circular pencil bubble
+    fireEvent.click(screen.getByRole('button', { name: /Full Video Mode/i }));
+    await waitFor(() => {
+      expect(document.querySelectorAll('[data-unified-notepad-trigger="true"]')).toHaveLength(1);
+    });
+    expect(screen.getByTestId('persistent-notes-pill')).toBeInTheDocument();
+    expect(screen.queryByTestId('fullscreen-notepad-bubble')).not.toBeInTheDocument();
+
+    // Click the unified trigger -> floating panel opens and trigger hides (0 floating triggers)
+    fireEvent.click(screen.getByTestId('persistent-notes-pill'));
+    await waitFor(() => {
+      expect(screen.getByTestId('floating-notepad-panel')).toBeInTheDocument();
+    });
+    expect(document.querySelectorAll('[data-unified-notepad-trigger="true"]')).toHaveLength(0);
+    expect(screen.queryByTestId('fullscreen-notepad-bubble')).not.toBeInTheDocument();
+
+    // Minimize/close floating panel -> collapses back to strictly 1 unified trigger
+    fireEvent.click(screen.getByTitle('Minimize to Notes Button'));
+    await waitFor(() => {
+      expect(document.querySelectorAll('[data-unified-notepad-trigger="true"]')).toHaveLength(1);
+    });
+    expect(screen.queryByTestId('fullscreen-notepad-bubble')).not.toBeInTheDocument();
+  });
+
+  it('hides floating notepad and trigger completely in Teacher Preview Mode (isPreviewMode === true)', () => {
+    render(<PlaylistTheater onBackToDashboard={vi.fn()} isPreviewMode={true} />);
+    fireEvent.click(screen.getByRole('button', { name: /Full Video Mode/i }));
+    expect(document.querySelectorAll('[data-unified-notepad-trigger="true"]')).toHaveLength(0);
+    expect(screen.queryByTestId('persistent-notes-pill')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('fullscreen-notepad-bubble')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('floating-notepad-panel')).not.toBeInTheDocument();
+  });
 });

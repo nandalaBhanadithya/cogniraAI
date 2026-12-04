@@ -59,6 +59,7 @@ export default function FloatingNotepad({
   onToggleDocked = null,
   onDraggingChange = null,
   appendQuoteRequest = null,
+  disableBubbleTrigger = false,
 }) {
   const [isBubble, setIsBubble] = useState(false);
   const [opacity, setOpacity] = useState(80); // 5% to 95%
@@ -83,11 +84,13 @@ export default function FloatingNotepad({
   const activeStrokeRef = useRef(null);
   const isDrawingRef = useRef(false);
 
-  // Expanded panel position
+  // Expanded panel position & size
   const [position, setPosition] = useState({
     x: typeof window !== 'undefined' ? Math.max(20, window.innerWidth - 460) : 600,
     y: 100,
   });
+  const [panelSize, setPanelSize] = useState({ width: 440, height: 540 });
+  const resizeStateRef = useRef(null);
 
   // Bubble dot position + snapping state
   const [bubblePos, setBubblePos] = useState({
@@ -156,7 +159,7 @@ export default function FloatingNotepad({
       lectureId: lectureId || 'general',
     })
       .then((record) => {
-        if (!active) return;
+        if (!active || scopeStateRef.current.dirty) return;
         const nextNotes = record?.content ?? '';
         const nextStrokes = Array.isArray(record?.strokesJson) ? record.strokesJson : [];
         scopeStateRef.current.notes = nextNotes;
@@ -252,9 +255,15 @@ export default function FloatingNotepad({
 
   useEffect(() => {
     const handleResizeOrScroll = () => {
+      const maxW = Math.max(300, Math.floor(window.innerWidth * 0.9));
+      const maxH = Math.max(260, Math.floor(window.innerHeight * 0.82));
+      setPanelSize((prev) => ({
+        width: Math.max(300, Math.min(prev.width, maxW)),
+        height: Math.max(260, Math.min(prev.height, maxH)),
+      }));
       setPosition((prev) => ({
-        x: Math.min(prev.x, Math.max(20, window.innerWidth - 380)),
-        y: Math.min(prev.y, Math.max(20, window.innerHeight - 200)),
+        x: Math.max(12, Math.min(prev.x, Math.max(12, window.innerWidth - 320))),
+        y: Math.max(12, Math.min(prev.y, Math.max(12, window.innerHeight - 200))),
       }));
       setBubblePos((prev) => ({
         x: Math.min(prev.x, window.innerWidth - BUBBLE_SIZE - SAFE_MARGIN),
@@ -269,6 +278,43 @@ export default function FloatingNotepad({
       window.removeEventListener('scroll', handleResizeOrScroll);
     };
   }, [checkVideoOverlap]);
+
+  const startPanelResize = (edge) => (e) => {
+    if (isDockedInline) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const startW = panelSize.width;
+    const startH = panelSize.height;
+    resizeStateRef.current = { edge };
+
+    const onMove = (ev) => {
+      const maxW = Math.max(300, Math.floor(window.innerWidth * 0.9) - position.x);
+      const maxH = Math.max(260, Math.floor(window.innerHeight * 0.82));
+      const dx = ev.clientX - startX;
+      const dy = ev.clientY - startY;
+      setPanelSize((prev) => ({
+        width:
+          edge === 'right' || edge === 'corner'
+            ? Math.max(300, Math.min(Math.floor(window.innerWidth * 0.9), maxW, startW + dx))
+            : prev.width,
+        height:
+          edge === 'bottom' || edge === 'corner'
+            ? Math.max(260, Math.min(maxH, startH + dy))
+            : prev.height,
+      }));
+    };
+
+    const onUp = () => {
+      resizeStateRef.current = null;
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  };
 
   // Redraw ink strokes on canvas
   const useDarkSurface = theme === 'dark' || isOverVideo;
@@ -476,12 +522,12 @@ export default function FloatingNotepad({
 
   // Sync bubble lifecycle strictly to Fullscreen Video Mode
   useEffect(() => {
-    if (fullscreenHostEl) {
+    if (fullscreenHostEl && !disableBubbleTrigger) {
       setIsBubble(true);
     } else {
       setIsBubble(false);
     }
-  }, [fullscreenHostEl]);
+  }, [fullscreenHostEl, disableBubbleTrigger]);
 
   // Anchor expanded panel position near originRect when opened outside fullscreen
   useEffect(() => {
@@ -505,7 +551,7 @@ export default function FloatingNotepad({
   }, [notes, strokes.length, onDraftStateChange]);
 
   const handleMinimizeToBubble = () => {
-    if (isFullscreenVideo) {
+    if (isFullscreenVideo && !disableBubbleTrigger) {
       setIsBubble(true);
       snapToNearestCorner(position.x, position.y);
       return;
@@ -640,9 +686,10 @@ export default function FloatingNotepad({
   // Outside Fullscreen Video Mode: never render floating bubble when closed
   if (!isFullscreenVideo && !isOpen) return null;
   if (!isFullscreenVideo && isBubble) return null;
+  if (disableBubbleTrigger && (isBubble || !isOpen)) return null;
 
   const isDockedInline = Boolean(docked && !isFullscreenVideo);
-  const showBubbleView = isFullscreenVideo && (isBubble || !isOpen);
+  const showBubbleView = !disableBubbleTrigger && isFullscreenVideo && (isBubble || !isOpen);
 
   // Smooth 5%–20% Translucent-to-Transparent Interpolation & Opposite-Contrast Engine
   const alpha = opacity / 100;
@@ -724,6 +771,7 @@ export default function FloatingNotepad({
   const notepadNode = showBubbleView ? (
     <div
       data-testid="fullscreen-notepad-bubble"
+      data-unified-notepad-trigger="true"
       onPointerDown={handleBubblePointerDown}
       style={{
         left: `${bubblePos.x}px`,
@@ -753,6 +801,8 @@ export default function FloatingNotepad({
           : {
               left: `${position.x}px`,
               top: `${position.y}px`,
+              width: `${panelSize.width}px`,
+              height: `${panelSize.height}px`,
               transformOrigin: computedTransformOrigin,
             }),
         backgroundColor: bgColor,
@@ -767,7 +817,7 @@ export default function FloatingNotepad({
       className={
         isDockedInline
           ? 'w-full h-[460px] rounded-3xl border flex flex-col overflow-hidden'
-          : 'fixed z-[70] w-[90vw] sm:w-[440px] h-[540px] rounded-2xl border flex flex-col overflow-hidden animate-in zoom-in-95 fade-in duration-200'
+          : 'fixed z-[70] min-w-[300px] min-h-[260px] max-w-[90vw] max-h-[82vh] rounded-2xl border flex flex-col overflow-hidden animate-in zoom-in-95 fade-in duration-200'
       }
     >
       {/* Header / Drag Handle */}
@@ -839,7 +889,11 @@ export default function FloatingNotepad({
                 type="button"
                 onClick={handleMinimizeToBubble}
                 className={`p-1 rounded-lg hover:bg-slate-500/20 transition-colors cursor-pointer ${mutedTextClass}`}
-                title={isFullscreenVideo ? 'Minimize to Corner Bubble' : 'Minimize to Notes Button'}
+                title={
+                  isFullscreenVideo && !disableBubbleTrigger
+                    ? 'Minimize to Corner Bubble'
+                    : 'Minimize to Notes Button'
+                }
               >
                 <Minus className="w-3.5 h-3.5" />
               </button>
@@ -1041,17 +1095,19 @@ export default function FloatingNotepad({
 
       {/* Hybrid Typed + Stylus Ink Canvas Area */}
       <div className="relative flex-1 overflow-hidden">
-        <div className="absolute inset-0 p-3.5 overflow-y-auto">
+        <div className="absolute inset-0 p-3.5 overflow-x-hidden overflow-y-auto break-words">
           {activeTab === 'edit' ? (
             <textarea
               value={notes}
               onChange={(e) => handleNotesChange(e.target.value)}
               style={{ color: textColor }}
               placeholder="Write study notes here... Toggle Stylus to draw with pen or mouse."
-              className={`w-full h-full bg-transparent text-xs sm:text-sm font-mono leading-relaxed outline-none resize-none placeholder:opacity-60 ${textShadowClass}`}
+              className={`w-full h-full bg-transparent text-xs sm:text-sm font-mono leading-relaxed outline-none resize-none overflow-x-hidden overflow-y-auto break-words placeholder:opacity-60 ${textShadowClass}`}
             />
           ) : (
-            <div className="h-full">{renderPreviewWithClickableTimestamps(notes)}</div>
+            <div className="h-full overflow-x-hidden overflow-y-auto break-words">
+              {renderPreviewWithClickableTimestamps(notes)}
+            </div>
           )}
         </div>
 
@@ -1071,6 +1127,33 @@ export default function FloatingNotepad({
           className={`absolute inset-0 w-full h-full ${stylusMode ? 'cursor-crosshair' : ''}`}
         />
       </div>
+
+      {/* Interactive Resize Handles (Right, Bottom, Bottom-Right Corner) */}
+      {!isDockedInline && (
+        <>
+          <div
+            data-testid="notepad-resize-right"
+            onMouseDown={startPanelResize('right')}
+            aria-label="Resize notepad width"
+            className="absolute top-10 right-0 bottom-3 w-1.5 cursor-ew-resize hover:bg-indigo-500/30 transition-colors"
+          />
+          <div
+            data-testid="notepad-resize-bottom"
+            onMouseDown={startPanelResize('bottom')}
+            aria-label="Resize notepad height"
+            className="absolute left-3 right-3 bottom-0 h-1.5 cursor-ns-resize hover:bg-indigo-500/30 transition-colors"
+          />
+          <div
+            data-testid="notepad-resize-corner"
+            onMouseDown={startPanelResize('corner')}
+            title="Drag to resize notepad"
+            aria-label="Resize notepad"
+            className="absolute right-0 bottom-0 w-4 h-4 cursor-nwse-resize flex items-end justify-end p-0.5 text-slate-400 hover:text-indigo-500"
+          >
+            <span className="w-2 h-2 border-r-2 border-b-2 border-current rounded-br-[2px]" />
+          </div>
+        </>
+      )}
     </div>
   );
 

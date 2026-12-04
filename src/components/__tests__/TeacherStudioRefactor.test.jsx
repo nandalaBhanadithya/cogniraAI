@@ -56,6 +56,12 @@ describe('Unified TeacherStudio Refactor & Drawers', () => {
     render(<TeacherStudio userRole="teacher" />);
 
     await waitFor(() => {
+      expect(screen.getAllByRole('button', { name: /Manage Course/i }).length).toBeGreaterThanOrEqual(1);
+    });
+
+    fireEvent.click(screen.getAllByRole('button', { name: /Manage Course/i })[0]);
+
+    await waitFor(() => {
       expect(screen.getAllByRole('button', { name: /Manage Students/i }).length).toBeGreaterThanOrEqual(1);
     });
 

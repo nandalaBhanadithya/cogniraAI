@@ -1,5 +1,5 @@
 // src/components/student/QuizAnalytics.jsx
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import {
   TrendingUp,
   TrendingDown,
@@ -10,32 +10,72 @@ import {
   Play,
 } from 'lucide-react';
 import { sanitizeStudyText } from '../../utils/sanitizeStudyText';
+import { getCachedQuizAttempts, DEFAULT_STUDENT_ID } from '../../services/dbClient';
 
 export default function QuizAnalytics({
   attempts = [],
+  allAttempts = null,
+  activeCourseTitle = '',
+  studentId = DEFAULT_STUDENT_ID,
   onPracticeDrill,
   onReviewFlashcards,
 }) {
   const [hoveredIdx, setHoveredIdx] = useState(null);
+  const [courseFilter, setCourseFilter] = useState('current');
+  const [hydratedAttempts, setHydratedAttempts] = useState(() =>
+    getCachedQuizAttempts(studentId || DEFAULT_STUDENT_ID)
+  );
+
+  useEffect(() => {
+    const sid = studentId || DEFAULT_STUDENT_ID;
+    setHydratedAttempts(getCachedQuizAttempts(sid));
+    const onSync = () => setHydratedAttempts(getCachedQuizAttempts(sid));
+    window.addEventListener('cognira-quiz-telemetry-updated', onSync);
+    return () => window.removeEventListener('cognira-quiz-telemetry-updated', onSync);
+  }, [studentId]);
+
+  const effectiveAttempts = useMemo(() => {
+    if (courseFilter === 'all') {
+      if (Array.isArray(allAttempts) && allAttempts.length > 0) return allAttempts;
+      if (hydratedAttempts.length > 0) return hydratedAttempts;
+      return attempts;
+    }
+    if (Array.isArray(attempts) && attempts.length > 0) return attempts;
+    if (allAttempts === null && hydratedAttempts.length > 0) return hydratedAttempts;
+    return attempts;
+  }, [courseFilter, attempts, allAttempts, hydratedAttempts]);
 
   const orderedAttempts = useMemo(() => {
-    const list = Array.isArray(attempts) ? [...attempts] : [];
+    const list = Array.isArray(effectiveAttempts) ? [...effectiveAttempts] : [];
     return list.sort(
       (a, b) =>
         new Date(a?.createdAt || 0).getTime() - new Date(b?.createdAt || 0).getTime()
     );
-  }, [attempts]);
+  }, [effectiveAttempts]);
 
   const metrics = useMemo(() => {
     if (orderedAttempts.length === 0) return null;
 
     const scores = orderedAttempts.map((a) =>
-      Math.max(0, Math.min(100, Math.round(Number(a?.scorePercentage ?? a?.score_pct ?? 0))))
+      Math.max(
+        0,
+        Math.min(
+          100,
+          Math.round(
+            Number(a?.scorePercentage ?? a?.score_percentage ?? a?.score_pct ?? a?.score ?? 0)
+          )
+        )
+      )
     );
     const latestScore = scores[scores.length - 1];
     const prevScore = scores.length > 1 ? scores[scores.length - 2] : null;
     const scoreDelta = prevScore !== null ? latestScore - prevScore : null;
     const masteredCount = scores.filter((s) => s > 60).length;
+    const averageScorePct = Math.round(
+      scores.reduce((sum, s) => sum + s, 0) / Math.max(1, scores.length)
+    );
+    const averageRatingScore = (averageScorePct / 10).toFixed(1);
+    const certificateEligibleCount = scores.filter((s) => s >= 80).length;
 
     // Telemetry breakdown across all attempts
     let solidMastery = 0;
@@ -51,7 +91,11 @@ export default function QuizAnalytics({
       needsReview += Number(bc.conceptualConfusion || 0);
       highConfusion += Number(bc.rushedGuess || 0) + Number(bc.luckyGuess || 0);
 
-      const attScore = Math.round(Number(att?.scorePercentage ?? att?.score_pct ?? 0));
+      const attScore = Math.round(
+        Number(
+          att?.scorePercentage ?? att?.score_percentage ?? att?.score_pct ?? att?.score ?? 0
+        )
+      );
       const missed = Array.isArray(diag.missedDiagnoses) ? diag.missedDiagnoses : [];
       if (missed.length > 0) {
         for (const m of missed) {
@@ -134,6 +178,9 @@ export default function QuizAnalytics({
       prevScore,
       scoreDelta,
       masteredCount,
+      averageScorePct,
+      averageRatingScore,
+      certificateEligibleCount,
       totalAttempts: orderedAttempts.length,
       solidMastery,
       needsReview,
@@ -143,18 +190,58 @@ export default function QuizAnalytics({
     };
   }, [orderedAttempts]);
 
+  const showCourseFilterToggle =
+    Array.isArray(allAttempts) || hydratedAttempts.length > 0;
+
+  const filterBar = showCourseFilterToggle && (
+    <div className="flex flex-wrap items-center justify-between gap-2">
+      <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">
+        {courseFilter === 'current'
+          ? activeCourseTitle
+            ? `Showing: ${activeCourseTitle}`
+            : 'Showing: Current Course'
+          : 'Showing: All Enrolled Courses'}
+      </span>
+      <div className="inline-flex p-1 rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-[11px] font-bold">
+        <button
+          type="button"
+          onClick={() => setCourseFilter('current')}
+          className={`px-3 py-1 rounded-lg transition-colors cursor-pointer ${
+            courseFilter === 'current'
+              ? 'bg-indigo-600 text-white'
+              : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+          }`}
+        >
+          Current Course
+        </button>
+        <button
+          type="button"
+          onClick={() => setCourseFilter('all')}
+          className={`px-3 py-1 rounded-lg transition-colors cursor-pointer ${
+            courseFilter === 'all'
+              ? 'bg-indigo-600 text-white'
+              : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+          }`}
+        >
+          All Enrolled Courses
+        </button>
+      </div>
+    </div>
+  );
+
   if (!metrics) {
     return (
       <div
         data-testid="quiz-analytics-empty"
-        className="bg-white dark:bg-slate-900 rounded-3xl p-8 border border-dashed border-slate-200 dark:border-slate-800 text-center space-y-2"
+        className="bg-white dark:bg-slate-900 rounded-3xl p-8 border border-dashed border-slate-200 dark:border-slate-800 text-center space-y-3"
       >
+        {filterBar}
         <BrainCircuit className="w-8 h-8 text-indigo-500 mx-auto" />
         <h2 className="text-base font-extrabold text-slate-900 dark:text-slate-100">
           Quiz Analytics
         </h2>
         <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 max-w-md mx-auto">
-          No quiz attempts recorded for this course yet. Complete a 6-Q topic quiz to unlock performance analytics.
+          No quiz attempts recorded for this course yet. Complete a topic quiz to unlock performance analytics.
         </p>
       </div>
     );
@@ -199,6 +286,7 @@ export default function QuizAnalytics({
 
   return (
     <div data-testid="quiz-analytics-dashboard" className="space-y-6">
+      {filterBar}
       {/* 1. Top Performance Comparison Strip (3 KPI Cards) */}
       <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
         <div className="bg-white dark:bg-slate-900 rounded-3xl p-5 border border-slate-200 dark:border-slate-800 space-y-2">
@@ -208,6 +296,9 @@ export default function QuizAnalytics({
           <div className="flex items-baseline justify-between gap-2">
             <span className="text-2xl font-extrabold text-slate-900 dark:text-slate-100">
               {metrics.latestScore}%
+            </span>
+            <span className="text-[11px] font-bold text-indigo-600 dark:text-indigo-400">
+              Avg Rating: {metrics.averageRatingScore} / 10
             </span>
             {metrics.scoreDelta !== null ? (
               <span
@@ -377,7 +468,7 @@ export default function QuizAnalytics({
         {/* Right (5 cols): Mastery & Telemetry Breakdown Pie/Donut Chart */}
         <div
           data-testid="mastery-donut-chart"
-          className="lg:col-span-5 bg-white dark:bg-slate-900 rounded-3xl p-6 border border-slate-200 dark:border-slate-800 flex flex-col justify-between gap-4"
+          className="lg:col-span-5 bg-white dark:bg-slate-900 rounded-3xl p-6 border border-slate-200 dark:border-slate-800 flex flex-col justify-between gap-4 overflow-hidden"
         >
           <div>
             <h3 className="text-sm sm:text-base font-extrabold text-slate-900 dark:text-slate-100">
@@ -388,8 +479,8 @@ export default function QuizAnalytics({
             </p>
           </div>
 
-          <div className="flex flex-col sm:flex-row items-center gap-5">
-            <svg viewBox="0 0 180 180" className="w-40 h-40 shrink-0" role="img" aria-label="Mastery breakdown donut chart">
+          <div className="flex flex-col xl:flex-row items-center gap-4">
+            <svg viewBox="0 0 180 180" className="w-36 h-36 shrink-0" role="img" aria-label="Mastery breakdown donut chart">
               <circle
                 cx="90"
                 cy="90"
@@ -456,31 +547,31 @@ export default function QuizAnalytics({
               </text>
             </svg>
 
-            <div className="space-y-2.5 text-xs flex-1 w-full">
-              <div className="flex items-center justify-between">
-                <span className="flex items-center gap-2 text-slate-700 dark:text-slate-300 font-semibold">
-                  <span className="w-3 h-3 rounded-full bg-emerald-500" />
-                  <span>Mastered (&gt;60%)</span>
+            <div className="space-y-2.5 text-xs flex-1 min-w-0 w-full">
+              <div className="flex items-center justify-between gap-2">
+                <span className="flex items-center gap-2 text-slate-700 dark:text-slate-300 font-semibold min-w-0">
+                  <span className="w-3 h-3 rounded-full bg-emerald-500 shrink-0" />
+                  <span className="truncate">Mastered (&gt;60%)</span>
                 </span>
-                <span className="font-mono font-bold text-slate-900 dark:text-slate-100">
+                <span className="font-mono font-bold text-slate-900 dark:text-slate-100 shrink-0">
                   {metrics.solidMastery}
                 </span>
               </div>
-              <div className="flex items-center justify-between">
-                <span className="flex items-center gap-2 text-slate-700 dark:text-slate-300 font-semibold">
-                  <span className="w-3 h-3 rounded-full bg-amber-500" />
-                  <span>Needs Review</span>
+              <div className="flex items-center justify-between gap-2">
+                <span className="flex items-center gap-2 text-slate-700 dark:text-slate-300 font-semibold min-w-0">
+                  <span className="w-3 h-3 rounded-full bg-amber-500 shrink-0" />
+                  <span className="truncate">Needs Review</span>
                 </span>
-                <span className="font-mono font-bold text-slate-900 dark:text-slate-100">
+                <span className="font-mono font-bold text-slate-900 dark:text-slate-100 shrink-0">
                   {metrics.needsReview}
                 </span>
               </div>
-              <div className="flex items-center justify-between">
-                <span className="flex items-center gap-2 text-slate-700 dark:text-slate-300 font-semibold">
-                  <span className="w-3 h-3 rounded-full bg-rose-500" />
-                  <span>High Confusion / Guessed</span>
+              <div className="flex items-center justify-between gap-2">
+                <span className="flex items-center gap-2 text-slate-700 dark:text-slate-300 font-semibold min-w-0">
+                  <span className="w-3 h-3 rounded-full bg-rose-500 shrink-0" />
+                  <span className="truncate">High Confusion / Guessed</span>
                 </span>
-                <span className="font-mono font-bold text-slate-900 dark:text-slate-100">
+                <span className="font-mono font-bold text-slate-900 dark:text-slate-100 shrink-0">
                   {metrics.highConfusion}
                 </span>
               </div>

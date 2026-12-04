@@ -29,10 +29,13 @@ describe('Teacher Lecture Controls, Cached MCQ Pool & Student Preview', () => {
 
     render(<TeacherStudio userRole="teacher" />);
 
+    const manageBtns = await screen.findAllByRole('button', { name: /Manage Course/i });
+    fireEvent.click(manageBtns[0]);
+
     await waitFor(() => {
       expect(screen.getAllByRole('button', { name: /Preview /i }).length).toBeGreaterThanOrEqual(1);
       expect(screen.getAllByRole('button', { name: /Edit & Notes /i }).length).toBeGreaterThanOrEqual(1);
-      expect(screen.getAllByTitle('Open Notes & Auto-MCQ Generator').length).toBeGreaterThanOrEqual(1);
+      expect(screen.getAllByText(/\d+ MCQs/i).length).toBeGreaterThanOrEqual(1);
     });
   });
 
@@ -148,9 +151,9 @@ describe('Teacher Lecture Controls, Cached MCQ Pool & Student Preview', () => {
     expect(screen.getByText(/Divide search interval in half\./i)).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: /6-MCQ Test Preview/i }));
-    fireEvent.click(screen.getByRole('button', { name: /Check Preview Answers/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Finish & View Report/i }));
     await waitFor(() => {
-      expect(screen.getByText(/Preview Score:/i)).toBeInTheDocument();
+      expect(screen.getByText(/Preview Mode \(Not Recorded\)/i)).toBeInTheDocument();
     });
 
     const progressAfter = playlistClient.getStudentLessonProgress('stu-1');

@@ -1,6 +1,11 @@
 // src/services/pdfExtractor.js
 import { chunkPdfPages, recursiveChunkPages } from './quizEngine';
 import { stripBoilerplateText } from './aiClient';
+import {
+  extractPdfLossless,
+  extractDocxLossless,
+  buildSemanticChunks,
+} from './documentExtractor';
 
 export const MAX_PDF_EXTRACTED_CHARS = 36000;
 export const CHUNK_TARGET_CHARS = 1900;
@@ -37,59 +42,19 @@ export function chunkCleanedPages(
  * Extracts clean UTF-8 text page-by-page from a File/Blob PDF in the browser.
  * Strips disclaimers/boilerplate before chunking into 2,500–2,800 char chunks.
  */
-export async function extractTextFromPdf(file) {
-  const pdfjsLib = await import('pdfjs-dist');
-  pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
-    'pdfjs-dist/build/pdf.worker.min.mjs',
-    import.meta.url
-  ).toString();
-
-  const arrayBuffer = await file.arrayBuffer();
-  const loadingTask = pdfjsLib.getDocument({ data: arrayBuffer });
-  const pdf = await loadingTask.promise;
-
-  const pageCount = pdf.numPages || 0;
-  const pages = [];
-  let totalRawChars = 0;
-  let previewText = '';
-
-  for (let pageNum = 1; pageNum <= pageCount; pageNum++) {
-    const page = await pdf.getPage(pageNum);
-    const textContent = await page.getTextContent();
-    const pageStrings = textContent.items
-      .map((item) => (typeof item.str === 'string' ? item.str : ''))
-      .filter(Boolean);
-    const cleanPageText = stripBoilerplateText(
-      pageStrings.join(' ').replace(/\s+/g, ' ').trim()
-    );
-
-    if (cleanPageText) {
-      pages.push({ pageNumber: pageNum, text: cleanPageText });
-      const formatted = `[Page ${pageNum}] ${cleanPageText}\n\n`;
-      totalRawChars += formatted.length;
-      if (previewText.length < 6000) {
-        previewText += formatted;
-      }
-    }
-  }
-
-  // Multi-chapter / windowed chunking across ALL pages (never collapses multi-page book into 1 chunk)
-  const chunks = chunkCleanedPages(pages, {
-    targetChars: CHUNK_TARGET_CHARS,
-    overlapChars: CHUNK_OVERLAP_CHARS,
-    maxPagesPerChunk: 3,
-  });
-
+export async function extractTextFromPdf(file, options = {}) {
+  const res = await extractPdfLossless(file, options);
+  const chunks =
+    Array.isArray(res.chunks) && res.chunks.length > 0
+      ? res.chunks
+      : chunkPdfPages(res.pages, CHUNK_TARGET_CHARS);
   return {
-    text: previewText.trim(),
-    pages,
-    chunks: chunks.length > 0 ? chunks : chunkPdfPages(pages, CHUNK_TARGET_CHARS),
-    pageCount,
-    totalRawChars,
-    extractedChars: totalRawChars,
-    truncated: false,
+    ...res,
+    chunks,
   };
 }
+
+export { extractDocxLossless, buildSemanticChunks };
 
 function escapeHtml(str) {
   return String(str || '')

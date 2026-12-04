@@ -13,7 +13,10 @@ import {
 } from 'lucide-react';
 import FloatingNotepad from '../FloatingNotepad';
 import { getPdfPageProgress, markPdfPageRead } from '../../services/theaterSync';
-import { getPdfBinaryFromVault, DEFAULT_STUDENT_ID } from '../../services/dbClient';
+import {
+  getOrFetchPdfBinary,
+  DEFAULT_STUDENT_ID,
+} from '../../services/dbClient';
 import { sanitizeStudyText } from '../../utils/sanitizeStudyText';
 
 function parseStartPage(pageRef = '') {
@@ -34,7 +37,10 @@ export default function PDFReferenceReader({
 }) {
   const [vaultTotalPages, setVaultTotalPages] = useState(0);
   const [vaultBlobUrl, setVaultBlobUrl] = useState('');
-  const pdfUrl = propPdfUrl || vaultBlobUrl;
+  const [isDownloadingPdf, setIsDownloadingPdf] = useState(false);
+  const [pdfLoadError, setPdfLoadError] = useState('');
+  const [reloadAttempt, setReloadAttempt] = useState(0);
+  const pdfUrl = vaultBlobUrl || propPdfUrl;
   const safeTotal = Math.max(
     1,
     Number(vaultTotalPages || totalPages || conceptIndex.length || 1)
@@ -48,18 +54,25 @@ export default function PDFReferenceReader({
 
   const cleanTitle = sanitizeStudyText(title) || title || 'Reference Material';
 
-  // Load intact PDF binary from IndexedDB vault ONCE per pdfId (never revoke on activePage changes)
+  // Hybrid PDF loader: IndexedDB O(1) cache first, then HTTPS fetch + local IndexedDB caching
   useEffect(() => {
-    if (propPdfUrl || !pdfId) {
+    if (!pdfId) {
       setVaultBlobUrl('');
       return undefined;
     }
     let active = true;
     let createdUrl = '';
+    setPdfLoadError('');
+    if (propPdfUrl) {
+      setIsDownloadingPdf(true);
+    }
 
-    getPdfBinaryFromVault(pdfId)
-      .then((vault) => {
-        if (!active || !vault) return;
+    getOrFetchPdfBinary(pdfId, propPdfUrl || null, { title, totalPages, courseId })
+      .then((res) => {
+        if (!active) return;
+        setIsDownloadingPdf(false);
+        const vault = res?.record;
+        if (!vault) return;
         if (vault.totalPages) setVaultTotalPages(Number(vault.totalPages));
         const buf = vault.arrayBuffer || vault.pdfBuffer;
         let bytes = null;
@@ -78,7 +91,11 @@ export default function PDFReferenceReader({
           setVaultBlobUrl(createdUrl);
         }
       })
-      .catch(() => {});
+      .catch((err) => {
+        if (!active) return;
+        setIsDownloadingPdf(false);
+        setPdfLoadError(err?.message || 'Unable to download PDF for offline caching.');
+      });
 
     return () => {
       active = false;
@@ -86,7 +103,7 @@ export default function PDFReferenceReader({
         URL.revokeObjectURL(createdUrl);
       }
     };
-  }, [pdfId, propPdfUrl]);
+  }, [pdfId, propPdfUrl, title, totalPages, courseId, reloadAttempt]);
 
   useEffect(() => {
     let active = true;
@@ -241,6 +258,32 @@ export default function PDFReferenceReader({
               </button>
             </div>
           </div>
+
+          {isDownloadingPdf && (
+            <div
+              role="status"
+              data-testid="pdf-downloading-banner"
+              className="p-3 rounded-2xl bg-indigo-50 dark:bg-indigo-500/10 border border-indigo-200 dark:border-indigo-500/30 text-xs font-semibold text-indigo-700 dark:text-indigo-300"
+            >
+              Downloading PDF for offline caching...
+            </div>
+          )}
+
+          {pdfLoadError && (
+            <div
+              role="alert"
+              className="p-3 rounded-2xl bg-rose-50 dark:bg-rose-500/10 border border-rose-200 dark:border-rose-500/30 flex items-center justify-between gap-2 text-xs text-rose-700 dark:text-rose-300"
+            >
+              <span>{pdfLoadError}</span>
+              <button
+                type="button"
+                onClick={() => setReloadAttempt((n) => n + 1)}
+                className="px-3 py-1 rounded-lg bg-rose-600 text-white font-bold cursor-pointer"
+              >
+                Retry Download
+              </button>
+            </div>
+          )}
 
           {pdfUrl ? (
             <div

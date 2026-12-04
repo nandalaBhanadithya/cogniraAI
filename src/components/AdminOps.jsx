@@ -14,6 +14,11 @@ import {
   KeyRound,
   Lock,
   X,
+  FileSpreadsheet,
+  Award,
+  Megaphone,
+  History,
+  MessageSquareOff,
 } from 'lucide-react';
 import {
   fetchAllUsers,
@@ -21,24 +26,48 @@ import {
   approveUser,
   rejectUser,
   createUserWithTempPassword,
+  promoteUserRole,
   suspendUser,
   reactivateUser,
+  listPasswordResetRequests,
+  approvePasswordReset,
+  rejectPasswordReset,
+  listAdminAuditLogs,
+  generateSecureTempPassword,
 } from '../services/authService';
+import { sendEmail } from '../services/emailService';
 import {
   listEnrollmentRequests,
   approveEnrollmentRequest,
   rejectEnrollmentRequest,
+  assignCourseToStudents,
 } from '../services/assignmentService';
+import { listTeacherPlaylists } from '../services/playlistClient';
+import { parseSpreadsheetFile } from '../utils/spreadsheetParser';
+import {
+  listCertificateTemplates,
+  saveCertificateTemplate,
+  listAllCertificates,
+  adminPublishCertificate,
+  adminBulkPublishCertificates,
+  listAllDoubtPolicies,
+  adminApprovePermanentDoubtDisable,
+  getCourseTeacherAssignments,
+  assignTeacherToCourse,
+  getBroadcastBanner,
+  setBroadcastBanner,
+  listAdminAlerts,
+} from '../services/governanceService';
 import CrushDeleteButton from './CrushDeleteButton';
+import CertificateQrCode from './CertificateQrCode';
+import AdminCertificateSettings from './AdminCertificateSettings';
 
 function generateTempPassword() {
-  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789!@#$';
-  let out = '';
-  for (let i = 0; i < 10; i++) {
-    out += chars[Math.floor(Math.random() * chars.length)];
-  }
-  return out;
+  return generateSecureTempPassword(12);
 }
+
+const BULK_BATCH_SIZE = 3;
+const BULK_BATCH_DELAY_MS = 300;
 
 export default function AdminOps() {
   const [users, setUsers] = useState(() => {
@@ -66,8 +95,62 @@ export default function AdminOps() {
       active = false;
     };
   }, []);
+  const [activeTab, setActiveTab] = useState('overview'); // 'overview' | 'certificates' | 'matrix' | 'audit'
   const [searchQuery, setSearchQuery] = useState('');
   const [toast, setToast] = useState('');
+
+  // Password reset requests, Audit logs, Certificates, Doubt policies, Teacher matrix, Broadcast
+  const [resetRequests, setResetRequests] = useState(() => {
+    try {
+      return listPasswordResetRequests();
+    } catch {
+      return [];
+    }
+  });
+  const [auditLogs, setAuditLogs] = useState(() => {
+    try {
+      return listAdminAuditLogs();
+    } catch {
+      return [];
+    }
+  });
+  const [auditFilter, setAuditFilter] = useState('');
+  const [auditActionFilter, setAuditActionFilter] = useState('ALL');
+  const [courses] = useState(() => {
+    try {
+      return listTeacherPlaylists()?.playlists || [];
+    } catch {
+      return [];
+    }
+  });
+  const [certTemplates, setCertTemplates] = useState(() => listCertificateTemplates());
+  const [certificates, setCertificates] = useState(() => listAllCertificates());
+  const [selectedCertIds, setSelectedCertIds] = useState([]);
+  const [doubtPolicies, setDoubtPolicies] = useState(() => listAllDoubtPolicies());
+  const [adminAlerts] = useState(() => listAdminAlerts());
+  const [teacherMatrix, setTeacherMatrix] = useState(() => getCourseTeacherAssignments());
+  const [broadcastBanner, setBroadcastState] = useState(() => getBroadcastBanner());
+  const [bannerMsg, setBannerMsg] = useState(() => getBroadcastBanner()?.message || '');
+  const [bannerTone, setBannerTone] = useState(() => getBroadcastBanner()?.tone || 'info');
+
+  // Bulk Excel/CSV Onboarding State
+  const [bulkRows, setBulkRows] = useState([]);
+  const [bulkError, setBulkError] = useState('');
+  const [isBulkImporting, setIsBulkImporting] = useState(false);
+
+  const refreshGovernance = () => {
+    try {
+      setResetRequests(listPasswordResetRequests());
+      setAuditLogs(listAdminAuditLogs());
+    } catch {
+      // ignore if non-admin in isolated render
+    }
+    setCertTemplates(listCertificateTemplates());
+    setCertificates(listAllCertificates());
+    setDoubtPolicies(listAllDoubtPolicies());
+    setTeacherMatrix(getCourseTeacherAssignments());
+    setBroadcastState(getBroadcastBanner());
+  };
 
   // Create User Modal State
   const [showCreateModal, setShowCreateModal] = useState(false);
@@ -76,6 +159,7 @@ export default function AdminOps() {
   const [newRole, setNewRole] = useState('student');
   const [tempPassword, setTempPassword] = useState(() => generateTempPassword());
   const [createdCredentials, setCreatedCredentials] = useState(null);
+  const [emailDeliveryAlert, setEmailDeliveryAlert] = useState(null); // { message, retryFn }
   const [copiedCreds, setCopiedCreds] = useState(false);
   const [formError, setFormError] = useState('');
 
@@ -90,6 +174,16 @@ export default function AdminOps() {
   };
 
   const pendingUsers = users.filter((u) => u.status === 'pending');
+  const pendingResets = resetRequests.filter((r) => r.status === 'pending');
+  const pendingDoubtLocks = Object.values(doubtPolicies).filter(
+    (p) => p.status === 'pending_permanent_disable'
+  );
+  const totalPendingApprovals =
+    pendingUsers.length +
+    pendingResets.length +
+    enrollmentRequests.length +
+    pendingDoubtLocks.length;
+
   const filteredDirectory = users.filter((u) => {
     const q = searchQuery.trim().toLowerCase();
     if (!q) return true;
@@ -131,8 +225,28 @@ export default function AdminOps() {
       name: res.user.name,
       email: res.user.email,
       role: res.user.role,
-      tempPassword,
+      tempPassword: res.tempPassword || tempPassword,
+      emailResult: res.emailResult,
     });
+    if (res.emailResult && !res.emailResult.ok) {
+      const retryPayload = {
+        to: res.user.email,
+        template: 'welcome_credentials',
+        templateData: {
+          name: res.user.name,
+          email: res.user.email,
+          role: res.user.role,
+          tempPassword: res.tempPassword || tempPassword,
+        },
+        category: 'onboarding',
+      };
+      setEmailDeliveryAlert({
+        message: `Email delivery failed: ${res.emailResult.error || 'Unknown error'}`,
+        retryFn: () => sendEmail(retryPayload),
+      });
+    } else {
+      setEmailDeliveryAlert(null);
+    }
     setNewName('');
     setNewEmail('');
   };
@@ -164,8 +278,140 @@ export default function AdminOps() {
     const res = await reactivateUser(user.id);
     if (res.ok) {
       setUsers(res.users);
+      refreshGovernance();
       showToast(`Reactivated ${user.name}.`);
     }
+  };
+
+  const handleBulkFileChange = async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setBulkError('');
+    try {
+      const parsed = await parseSpreadsheetFile(file);
+      if (parsed.length === 0) {
+        setBulkError('No valid onboarding rows found. Expected columns: name, email, role, courseCode.');
+      }
+      setBulkRows(parsed);
+    } catch (err) {
+      setBulkError(err?.message || 'Unable to parse spreadsheet.');
+      setBulkRows([]);
+    }
+  };
+
+  const handleBulkProvision = async () => {
+    const validRows = bulkRows.filter((r) => r.valid);
+    if (validRows.length === 0) return;
+    setIsBulkImporting(true);
+    let createdCount = 0;
+    let failedEmails = 0;
+
+    setBulkRows((prev) =>
+      prev.map((r) =>
+        r.valid
+          ? { ...r, deliveryStatus: 'sending', deliveryError: '' }
+          : r
+      )
+    );
+
+    for (let i = 0; i < validRows.length; i += BULK_BATCH_SIZE) {
+      if (i > 0) {
+        await new Promise((resolve) => setTimeout(resolve, BULK_BATCH_DELAY_MS));
+      }
+      const batch = validRows.slice(i, i + BULK_BATCH_SIZE);
+      await Promise.all(
+        batch.map(async (row) => {
+          const tempPass = generateSecureTempPassword(12);
+          const res = await createUserWithTempPassword({
+            name: row.name,
+            email: row.email,
+            role: row.role,
+            tempPassword: tempPass,
+          });
+          if (res.ok) {
+            createdCount++;
+            if (row.courseCode && res.user?.id) {
+              await assignCourseToStudents({
+                courseId: row.courseCode,
+                courseTitle: row.courseCode,
+                studentIds: [res.user.id],
+                assignedBy: 'Admin',
+              }).catch(() => {});
+            }
+            const delivered = Boolean(res.emailResult?.ok);
+            if (!delivered) failedEmails++;
+            setBulkRows((prev) =>
+              prev.map((r) =>
+                r.rowNumber === row.rowNumber
+                  ? {
+                      ...r,
+                      tempPassword: res.tempPassword || tempPass,
+                      deliveryStatus: delivered ? 'delivered' : 'failed',
+                      deliveryError: delivered ? '' : res.emailResult?.error || 'Delivery failed',
+                    }
+                  : r
+              )
+            );
+          } else {
+            failedEmails++;
+            setBulkRows((prev) =>
+              prev.map((r) =>
+                r.rowNumber === row.rowNumber
+                  ? {
+                      ...r,
+                      deliveryStatus: 'failed',
+                      deliveryError: res.error || 'Account creation failed',
+                    }
+                  : r
+              )
+            );
+          }
+        })
+      );
+    }
+
+    const latestUsers = await fetchAllUsers().catch(() => listAllUsers());
+    setUsers(latestUsers);
+    setIsBulkImporting(false);
+    refreshGovernance();
+    if (failedEmails > 0) {
+      setEmailDeliveryAlert({
+        message: `Email delivery failed for ${failedEmails} row(s). Use Resend Email on failed rows.`,
+        retryFn: null,
+      });
+    } else {
+      showToast(`Provisioned ${createdCount} user(s) and delivered temporary credentials.`);
+    }
+  };
+
+  const handleResendBulkRowEmail = async (row) => {
+    setBulkRows((prev) =>
+      prev.map((r) =>
+        r.rowNumber === row.rowNumber ? { ...r, deliveryStatus: 'sending', deliveryError: '' } : r
+      )
+    );
+    const res = await sendEmail({
+      to: row.email,
+      template: 'welcome_credentials',
+      templateData: {
+        name: row.name,
+        email: row.email,
+        role: row.role,
+        tempPassword: row.tempPassword || generateSecureTempPassword(12),
+      },
+      category: 'onboarding',
+    });
+    setBulkRows((prev) =>
+      prev.map((r) =>
+        r.rowNumber === row.rowNumber
+          ? {
+              ...r,
+              deliveryStatus: res.ok ? 'delivered' : 'failed',
+              deliveryError: res.ok ? '' : res.error || 'Delivery failed',
+            }
+          : r
+      )
+    );
   };
 
   return (
@@ -173,10 +419,49 @@ export default function AdminOps() {
       {toast && (
         <div
           role="status"
-          className="fixed top-16 right-6 z-50 bg-white dark:bg-slate-900 border border-indigo-200 dark:border-indigo-500/40 text-slate-900 dark:text-slate-100 px-4 py-2.5 rounded-2xl shadow-xl text-xs font-semibold flex items-center gap-2"
+          className="fixed bottom-5 right-5 z-[100] max-w-sm w-auto break-words bg-white dark:bg-slate-900 border border-indigo-200 dark:border-indigo-500/40 text-slate-900 dark:text-slate-100 px-4 py-2.5 rounded-2xl shadow-xl text-xs font-semibold flex items-center gap-2"
         >
-          <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+          <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
           <span>{toast}</span>
+        </div>
+      )}
+
+      {emailDeliveryAlert && (
+        <div
+          role="alert"
+          data-testid="admin-email-error-banner"
+          className="p-3.5 rounded-2xl bg-rose-50 dark:bg-rose-500/15 border border-rose-200 dark:border-rose-500/30 text-rose-700 dark:text-rose-200 text-xs font-semibold flex flex-wrap items-center justify-between gap-2"
+        >
+          <span>{emailDeliveryAlert.message}</span>
+          <div className="flex items-center gap-2">
+            {emailDeliveryAlert.retryFn && (
+              <button
+                type="button"
+                onClick={async () => {
+                  const retryRes = await emailDeliveryAlert.retryFn();
+                  if (retryRes?.ok) {
+                    setEmailDeliveryAlert(null);
+                    showToast('Email delivered successfully on retry.');
+                  } else {
+                    setEmailDeliveryAlert((prev) => ({
+                      ...prev,
+                      message: `Email delivery failed: ${retryRes?.error || 'Retry failed'}`,
+                    }));
+                  }
+                }}
+                className="px-3 py-1 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-[11px] font-bold cursor-pointer"
+              >
+                Retry
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setEmailDeliveryAlert(null)}
+              className="px-2 py-1 rounded-lg text-[11px] text-rose-600 dark:text-rose-300 hover:underline cursor-pointer"
+            >
+              Dismiss
+            </button>
+          </div>
         </div>
       )}
 
@@ -213,6 +498,76 @@ export default function AdminOps() {
         </button>
       </div>
 
+      {/* Unified Admin Tab Navigation + Pending Approvals Badge */}
+      <div className="flex flex-wrap items-center gap-2 p-1.5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-sm">
+        <button
+          type="button"
+          onClick={() => setActiveTab('overview')}
+          className={`inline-flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition-colors cursor-pointer ${
+            activeTab === 'overview'
+              ? 'bg-indigo-600 text-white'
+              : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+          }`}
+        >
+          <span>Approvals &amp; Users</span>
+          {totalPendingApprovals > 0 && (
+            <span
+              data-testid="pending-approvals-badge"
+              className="px-1.5 py-0.5 rounded-full text-[10px] font-extrabold bg-amber-500 text-slate-950"
+            >
+              {totalPendingApprovals}
+            </span>
+          )}
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            refreshGovernance();
+            setActiveTab('certificates');
+          }}
+          className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-bold transition-colors cursor-pointer ${
+            activeTab === 'certificates'
+              ? 'bg-indigo-600 text-white'
+              : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+          }`}
+        >
+          <Award className="w-3.5 h-3.5" />
+          <span>Certificates</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            refreshGovernance();
+            setActiveTab('matrix');
+          }}
+          className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-bold transition-colors cursor-pointer ${
+            activeTab === 'matrix'
+              ? 'bg-indigo-600 text-white'
+              : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+          }`}
+        >
+          <Megaphone className="w-3.5 h-3.5" />
+          <span>Teacher Matrix &amp; Broadcast</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            refreshGovernance();
+            setActiveTab('audit');
+          }}
+          className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-bold transition-colors cursor-pointer ${
+            activeTab === 'audit'
+              ? 'bg-indigo-600 text-white'
+              : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+          }`}
+        >
+          <History className="w-3.5 h-3.5" />
+          <span>Admin Activity Transcript ({auditLogs.length})</span>
+        </button>
+      </div>
+
+      {activeTab === 'overview' && (
+      <>
       {/* Pending Access Requests Queue */}
       <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-6 space-y-4 shadow-sm">
         <div className="flex items-center justify-between">
@@ -355,7 +710,14 @@ export default function AdminOps() {
               {filteredDirectory.map((u) => (
                 <tr key={u.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/30 transition-colors">
                   <td className="py-3.5 pr-4">
-                    <p className="font-bold text-slate-900 dark:text-slate-100">{u.name}</p>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <p className="font-bold text-slate-900 dark:text-slate-100">{u.name}</p>
+                      {u.role === 'student' && u.studentCode && (
+                        <span className="px-2 py-0.5 rounded-md font-mono text-[10px] font-semibold bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700">
+                          {u.studentCode}
+                        </span>
+                      )}
+                    </div>
                     <p className="text-[11px] text-slate-500 dark:text-slate-400">{u.email}</p>
                     {u.status === 'suspended' && u.suspensionReason && (
                       <p className="text-[11px] text-rose-600 dark:text-rose-400 mt-0.5">
@@ -364,9 +726,30 @@ export default function AdminOps() {
                     )}
                   </td>
                   <td className="py-3.5 px-4">
-                    <span className="px-2.5 py-1 rounded-full text-[10px] font-bold uppercase bg-indigo-50 dark:bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-500/30">
-                      {u.role}
-                    </span>
+                    <div className="flex items-center gap-2">
+                      <span className="px-2.5 py-1 rounded-full text-[10px] font-bold uppercase bg-indigo-50 dark:bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-500/30">
+                        {u.role}
+                      </span>
+                      {u.role !== 'admin' && u.status === 'active' && (
+                        <select
+                          aria-label={`Change role for ${u.name}`}
+                          value={u.role}
+                          onChange={async (e) => {
+                            const res = await promoteUserRole(u.id, e.target.value);
+                            if (res.ok) {
+                              setUsers(res.users);
+                              refreshGovernance();
+                              showToast(`Updated ${u.name} role to ${e.target.value}.`);
+                            }
+                          }}
+                          className="px-2 py-1 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-[11px] text-slate-800 dark:text-slate-200"
+                        >
+                          <option value="student">student</option>
+                          <option value="teacher">teacher</option>
+                          <option value="co_admin">co_admin</option>
+                        </select>
+                      )}
+                    </div>
                   </td>
                   <td className="py-3.5 px-4">
                     {u.status === 'active' ? (
@@ -417,6 +800,575 @@ export default function AdminOps() {
           </table>
         </div>
       </section>
+
+      {/* Password Reset Approvals Queue */}
+      {pendingResets.length > 0 && (
+        <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-6 space-y-4 shadow-sm">
+          <h2 className="text-sm sm:text-base font-bold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+            <KeyRound className="w-4 h-4 text-amber-500" />
+            <span>Password Reset Approvals ({pendingResets.length})</span>
+          </h2>
+          <div className="space-y-2.5">
+            {pendingResets.map((req) => (
+              <div
+                key={req.id}
+                className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-950/70 border border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs"
+              >
+                <div>
+                  <p className="font-bold text-slate-900 dark:text-slate-100">
+                    {req.userName} <span className="text-slate-500 font-normal">({req.email})</span>
+                  </p>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Requested {new Date(req.requestedAt).toLocaleString()}
+                  </p>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const res = await approvePasswordReset(req.id);
+                      if (res.ok) {
+                        setUsers(res.users);
+                        refreshGovernance();
+                        if (res.emailResult && !res.emailResult.ok) {
+                          setEmailDeliveryAlert({
+                            message: `Email delivery failed: ${res.emailResult.error || 'Unable to send reset email'}`,
+                            retryFn: () =>
+                              sendEmail({
+                                to: req.email,
+                                template: 'password_reset_temp',
+                                templateData: {
+                                  name: req.userName || req.email,
+                                  tempPassword: res.tempPassword,
+                                },
+                                category: 'password_reset',
+                              }),
+                          });
+                        } else {
+                          setEmailDeliveryAlert(null);
+                          showToast(`Reset approved & temporary password emailed to ${req.email}.`);
+                        }
+                      }
+                    }}
+                    className="px-3.5 py-2 rounded-xl bg-emerald-50 hover:bg-emerald-100 dark:bg-emerald-500/15 border border-emerald-200 dark:border-emerald-500/30 text-emerald-700 dark:text-emerald-300 font-bold cursor-pointer"
+                  >
+                    Approve &amp; Email Temp Password
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      rejectPasswordReset(req.id);
+                      refreshGovernance();
+                    }}
+                    className="px-3 py-2 rounded-xl bg-rose-50 hover:bg-rose-100 dark:bg-rose-500/15 border border-rose-200 dark:border-rose-500/30 text-rose-700 dark:text-rose-300 font-bold cursor-pointer"
+                  >
+                    Reject
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+
+      {/* Doubt Chat Permanent Lock Approvals & Alerts */}
+      {(pendingDoubtLocks.length > 0 || adminAlerts.length > 0) && (
+        <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-6 space-y-4 shadow-sm">
+          <h2 className="text-sm sm:text-base font-bold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+            <MessageSquareOff className="w-4 h-4 text-rose-500" />
+            <span>Doubt Chat Governance ({pendingDoubtLocks.length} Pending Locks)</span>
+          </h2>
+          {pendingDoubtLocks.map((pol) => (
+            <div
+              key={pol.courseId}
+              className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-950/70 border border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs"
+            >
+              <div>
+                <p className="font-bold text-slate-900 dark:text-slate-100">
+                  Permanent Disable Request: {pol.courseTitle || pol.courseId}
+                </p>
+                <p className="text-slate-500 dark:text-slate-400">
+                  Requested by {pol.requestedByName || 'Instructor'} • Reason: {pol.reason}
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    adminApprovePermanentDoubtDisable({ courseId: pol.courseId, approved: true });
+                    refreshGovernance();
+                    showToast(`Permanently disabled Doubt Chat for ${pol.courseTitle || pol.courseId}.`);
+                  }}
+                  className="px-3.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-bold cursor-pointer"
+                >
+                  Approve Permanent Disable
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    adminApprovePermanentDoubtDisable({ courseId: pol.courseId, approved: false });
+                    refreshGovernance();
+                  }}
+                  className="px-3 py-2 rounded-xl bg-slate-200 dark:bg-slate-800 text-slate-800 dark:text-slate-200 font-bold cursor-pointer"
+                >
+                  Keep Enabled
+                </button>
+              </div>
+            </div>
+          ))}
+          {adminAlerts.slice(0, 3).map((al) => (
+            <div key={al.id} className="p-3 rounded-xl bg-amber-50 dark:bg-amber-500/10 border border-amber-200 dark:border-amber-500/30 text-xs text-amber-800 dark:text-amber-300 font-semibold">
+              {al.message}
+            </div>
+          ))}
+        </section>
+      )}
+
+      {/* Excel (.xlsx) & CSV Bulk User Onboarding */}
+      <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-6 space-y-4 shadow-sm">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div>
+            <h2 className="text-sm sm:text-base font-bold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+              <FileSpreadsheet className="w-4 h-4 text-emerald-500" />
+              <span>Bulk User Onboarding (.xlsx / .csv)</span>
+            </h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Upload a spreadsheet with columns: <code className="font-mono">name, email, role, courseCode</code>
+            </p>
+          </div>
+          <label className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-xs font-bold text-slate-800 dark:text-slate-100 cursor-pointer">
+            <FileSpreadsheet className="w-4 h-4 text-indigo-500" />
+            <span>Select .xlsx or .csv</span>
+            <input
+              type="file"
+              accept=".csv,.xlsx"
+              onChange={handleBulkFileChange}
+              className="hidden"
+            />
+          </label>
+        </div>
+
+        {bulkError && (
+          <p className="text-xs text-rose-600 dark:text-rose-400 font-semibold">{bulkError}</p>
+        )}
+
+        {bulkRows.length > 0 && (
+          <div className="space-y-3">
+            <div className="overflow-x-auto rounded-2xl border border-slate-200 dark:border-slate-800">
+              <table className="w-full text-left text-xs border-collapse">
+                <thead className="bg-slate-50 dark:bg-slate-950 text-slate-500 dark:text-slate-400">
+                  <tr>
+                    <th className="py-2 px-3">Row</th>
+                    <th className="py-2 px-3">Name</th>
+                    <th className="py-2 px-3">Email</th>
+                    <th className="py-2 px-3">Role</th>
+                    <th className="py-2 px-3">Course</th>
+                    <th className="py-2 px-3">Status</th>
+                    <th className="py-2 px-3">Email Delivery</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+                  {bulkRows.map((row) => (
+                    <tr key={row.rowNumber}>
+                      <td className="py-2 px-3 font-mono">{row.rowNumber}</td>
+                      <td className="py-2 px-3 font-semibold">{row.name}</td>
+                      <td className="py-2 px-3">{row.email}</td>
+                      <td className="py-2 px-3 uppercase font-bold text-[10px]">{row.role}</td>
+                      <td className="py-2 px-3 font-mono">{row.courseCode || '—'}</td>
+                      <td className="py-2 px-3">
+                        {row.valid ? (
+                          <span className="text-emerald-600 dark:text-emerald-400 font-bold">Valid</span>
+                        ) : (
+                          <span className="text-rose-600 dark:text-rose-400 font-bold">{row.error}</span>
+                        )}
+                      </td>
+                      <td className="py-2 px-3">
+                        {row.deliveryStatus === 'sending' ? (
+                          <span className="text-indigo-500 font-semibold">Sending...</span>
+                        ) : row.deliveryStatus === 'delivered' ? (
+                          <span className="text-emerald-600 dark:text-emerald-400 font-bold">Delivered</span>
+                        ) : row.deliveryStatus === 'failed' ? (
+                          <div className="flex items-center gap-2">
+                            <span className="text-rose-600 dark:text-rose-400 font-semibold">
+                              Failed: {row.deliveryError || 'Delivery error'}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => handleResendBulkRowEmail(row)}
+                              className="px-2 py-0.5 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-rose-600 dark:text-rose-300 text-[11px] font-bold cursor-pointer"
+                            >
+                              Resend Email
+                            </button>
+                          </div>
+                        ) : (
+                          <span className="text-slate-400">—</span>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            <button
+              type="button"
+              disabled={isBulkImporting || bulkRows.every((r) => !r.valid)}
+              onClick={handleBulkProvision}
+              className="px-4 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-xs font-bold cursor-pointer"
+            >
+              {isBulkImporting
+                ? 'Provisioning...'
+                : `Provision ${bulkRows.filter((r) => r.valid).length} Valid User(s) & Email Credentials`}
+            </button>
+          </div>
+        )}
+      </section>
+      </>
+      )}
+
+      {/* CERTIFICATES STUDIO TAB */}
+      {activeTab === 'certificates' && (
+        <div className="space-y-6">
+          <AdminCertificateSettings users={users} onNotify={showToast} />
+          <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-6 space-y-4 shadow-sm">
+            <h2 className="text-sm sm:text-base font-bold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+              <Award className="w-4 h-4 text-indigo-500" />
+              <span>Certificate Studio &amp; Institutional Stamps</span>
+            </h2>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              {courses.map((course) => {
+                const cid = course.id || course._id;
+                const tpl = certTemplates[cid] || { mode: 'cohort', stampDataUrl: '' };
+                return (
+                  <div
+                    key={cid}
+                    className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-950/70 border border-slate-200 dark:border-slate-800 space-y-3 text-xs"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-bold text-slate-900 dark:text-slate-100 truncate">
+                        {course.title}
+                      </span>
+                      <select
+                        aria-label={`Certificate mode for ${course.title}`}
+                        value={tpl.mode}
+                        onChange={(e) => {
+                          saveCertificateTemplate({
+                            courseId: cid,
+                            courseTitle: course.title,
+                            mode: e.target.value,
+                            stampDataUrl: tpl.stampDataUrl,
+                          });
+                          refreshGovernance();
+                          showToast(`Updated ${course.title} certificate mode to ${e.target.value}.`);
+                        }}
+                        className="px-2.5 py-1.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 font-semibold"
+                      >
+                        <option value="cohort">Cohort (Teacher Signature)</option>
+                        <option value="universal">Universal (Admin Bulk Publish)</option>
+                      </select>
+                    </div>
+                    <div className="flex items-center justify-between gap-3">
+                      <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-indigo-50 dark:bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 font-bold cursor-pointer">
+                        <span>{tpl.stampDataUrl ? 'Replace Official Stamp' : 'Upload Official Stamp'}</span>
+                        <input
+                          type="file"
+                          accept="image/*"
+                          className="hidden"
+                          onChange={(e) => {
+                            const f = e.target.files?.[0];
+                            if (!f) return;
+                            const reader = new FileReader();
+                            reader.onload = () => {
+                              saveCertificateTemplate({
+                                courseId: cid,
+                                courseTitle: course.title,
+                                mode: tpl.mode,
+                                stampDataUrl: String(reader.result || ''),
+                              });
+                              refreshGovernance();
+                              showToast(`Uploaded official stamp for ${course.title}.`);
+                            };
+                            reader.readAsDataURL(f);
+                          }}
+                        />
+                      </label>
+                      {tpl.stampDataUrl && (
+                        <img
+                          src={tpl.stampDataUrl}
+                          alt="Official Stamp"
+                          className="h-9 w-9 rounded-lg object-contain border border-slate-200 dark:border-slate-700 bg-white p-0.5"
+                        />
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </section>
+
+          <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-6 space-y-4 shadow-sm">
+            <div className="flex items-center justify-between gap-3">
+              <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                Certificate Issuance Queue ({certificates.length})
+              </h3>
+              {selectedCertIds.length > 0 && (
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const targetCerts = certificates.filter((c) => selectedCertIds.includes(c.id));
+                    adminBulkPublishCertificates(selectedCertIds);
+                    setSelectedCertIds([]);
+                    refreshGovernance();
+                    for (const cert of targetCerts) {
+                      const stu = users.find((u) => u.id === cert.studentId || u.name === cert.studentName);
+                      const to = cert.studentEmail || stu?.email;
+                      if (to) {
+                        await sendEmail({
+                          to,
+                          template: 'certificate_ready',
+                          templateData: {
+                            subject: `Certificate Ready: ${cert.courseTitle}`,
+                            body: `Congratulations ${cert.studentName || 'Student'}! Your verified certificate for ${cert.courseTitle} (${cert.verificationId}) is ready.`,
+                            ctaLabel: 'Verify Certificate',
+                          },
+                          category: 'certificate',
+                        });
+                      }
+                    }
+                    showToast('Bulk validated and published selected certificates.');
+                  }}
+                  className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold cursor-pointer"
+                >
+                  Bulk Publish ({selectedCertIds.length})
+                </button>
+              )}
+            </div>
+            {certificates.length === 0 ? (
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                No certificates unlocked yet. Certificates appear here once students pass course exams or reach ≥80% Active Learning.
+              </p>
+            ) : (
+              <div className="space-y-2.5">
+                {certificates.map((cert) => (
+                  <div
+                    key={cert.id}
+                    className="p-3.5 rounded-2xl bg-slate-50 dark:bg-slate-950/70 border border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs"
+                  >
+                    <div className="flex items-center gap-3">
+                      {cert.status !== 'published' && cert.mode === 'universal' && (
+                        <input
+                          type="checkbox"
+                          checked={selectedCertIds.includes(cert.id)}
+                          onChange={(e) => {
+                            setSelectedCertIds((prev) =>
+                              e.target.checked ? [...prev, cert.id] : prev.filter((id) => id !== cert.id)
+                            );
+                          }}
+                        />
+                      )}
+                      <div>
+                        <p className="font-bold text-slate-900 dark:text-slate-100">
+                          {cert.studentName} • {cert.courseTitle}
+                        </p>
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400 font-mono">
+                          ID: {cert.verificationId} • Mode: {cert.mode} • Status: {cert.status}
+                        </p>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <CertificateQrCode certificateId={cert.id} size={44} />
+                      {cert.status !== 'published' && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            adminPublishCertificate(cert.id);
+                            refreshGovernance();
+                            showToast(`Published certificate ${cert.verificationId}.`);
+                          }}
+                          className="px-3 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-bold cursor-pointer"
+                        >
+                          Validate &amp; Publish
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+        </div>
+      )}
+
+      {/* TEACHER MATRIX & BROADCAST BANNER TAB */}
+      {activeTab === 'matrix' && (
+        <div className="space-y-6">
+          <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-6 space-y-4 shadow-sm">
+            <h2 className="text-sm sm:text-base font-bold text-slate-900 dark:text-slate-100">
+              Course-to-Teacher Assignment Matrix
+            </h2>
+            <div className="space-y-2.5">
+              {courses.map((course) => {
+                const cid = course.id || course._id;
+                const assigned = teacherMatrix.find((m) => m.courseId === cid);
+                const teachers = users.filter((u) => u.role === 'teacher' && u.status === 'active');
+                return (
+                  <div
+                    key={cid}
+                    className="p-3.5 rounded-2xl bg-slate-50 dark:bg-slate-950/70 border border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs"
+                  >
+                    <span className="font-bold text-slate-900 dark:text-slate-100">{course.title}</span>
+                    <select
+                      aria-label={`Assign teacher for ${course.title}`}
+                      value={assigned?.teacherId || ''}
+                      onChange={(e) => {
+                        const t = teachers.find((x) => x.id === e.target.value);
+                        if (!t) return;
+                        assignTeacherToCourse({
+                          courseId: cid,
+                          courseTitle: course.title,
+                          teacherId: t.id,
+                          teacherName: t.name,
+                        });
+                        refreshGovernance();
+                        showToast(`Assigned ${t.name} to ${course.title}.`);
+                      }}
+                      className="px-3 py-1.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700"
+                    >
+                      <option value="">Select Lead Teacher...</option>
+                      {teachers.map((t) => (
+                        <option key={t.id} value={t.id}>
+                          {t.name} ({t.email})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                );
+              })}
+            </div>
+          </section>
+
+          <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-6 space-y-4 shadow-sm">
+            <h2 className="text-sm sm:text-base font-bold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+              <Megaphone className="w-4 h-4 text-indigo-500" />
+              <span>Platform Broadcast Banner</span>
+            </h2>
+            <div className="flex flex-col sm:flex-row gap-3">
+              <input
+                type="text"
+                value={bannerMsg}
+                onChange={(e) => setBannerMsg(e.target.value)}
+                placeholder="Announce maintenance, exam deadlines, or cohort updates..."
+                className="flex-1 px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs"
+              />
+              <select
+                value={bannerTone}
+                onChange={(e) => setBannerTone(e.target.value)}
+                className="px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs"
+              >
+                <option value="info">Info</option>
+                <option value="warning">Warning</option>
+                <option value="success">Success</option>
+              </select>
+              <button
+                type="button"
+                onClick={() => {
+                  setBroadcastBanner({ message: bannerMsg, tone: bannerTone, active: true });
+                  refreshGovernance();
+                  showToast('Published platform broadcast banner.');
+                }}
+                className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold cursor-pointer"
+              >
+                Publish Banner
+              </button>
+              {broadcastBanner && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setBroadcastBanner({ active: false });
+                    setBannerMsg('');
+                    refreshGovernance();
+                    showToast('Cleared broadcast banner.');
+                  }}
+                  className="px-4 py-2 rounded-xl bg-slate-200 dark:bg-slate-800 text-xs font-bold cursor-pointer"
+                >
+                  Clear
+                </button>
+              )}
+            </div>
+          </section>
+        </div>
+      )}
+
+      {/* ADMIN ACTIVITY TRANSCRIPT TAB */}
+      {activeTab === 'audit' && (
+        <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-6 space-y-4 shadow-sm">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <h2 className="text-sm sm:text-base font-bold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+              <History className="w-4 h-4 text-indigo-500" />
+              <span>Immutable Admin Activity Transcript</span>
+            </h2>
+            <div className="flex items-center gap-2">
+              <input
+                type="text"
+                value={auditFilter}
+                onChange={(e) => setAuditFilter(e.target.value)}
+                placeholder="Search actor, target, details..."
+                className="px-3 py-1.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs"
+              />
+              <select
+                value={auditActionFilter}
+                onChange={(e) => setAuditActionFilter(e.target.value)}
+                className="px-3 py-1.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs"
+              >
+                <option value="ALL">All Actions</option>
+                <option value="CREATE_USER">Create User</option>
+                <option value="CHANGE_USER_ROLE">Role Change</option>
+                <option value="APPROVE_PASSWORD_RESET">Password Reset</option>
+                <option value="PUBLISH_CERTIFICATE">Publish Certificate</option>
+                <option value="APPROVE_DOUBT_PERMANENT_LOCK">Doubt Lock</option>
+              </select>
+            </div>
+          </div>
+
+          <div className="space-y-2 max-h-[420px] overflow-y-auto">
+            {auditLogs
+              .filter((log) => {
+                if (auditActionFilter !== 'ALL' && log.action !== auditActionFilter) return false;
+                const q = auditFilter.trim().toLowerCase();
+                if (!q) return true;
+                return (
+                  log.actorName?.toLowerCase().includes(q) ||
+                  log.action?.toLowerCase().includes(q) ||
+                  log.details?.toLowerCase().includes(q)
+                );
+              })
+              .map((log) => (
+                <div
+                  key={log.id}
+                  data-testid="audit-log-entry"
+                  className="p-3 rounded-2xl bg-slate-50 dark:bg-slate-950/70 border border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs"
+                >
+                  <div className="space-y-0.5">
+                    <div className="flex items-center gap-2">
+                      <span className="font-mono text-[10px] font-bold px-2 py-0.5 rounded bg-indigo-50 dark:bg-indigo-500/15 text-indigo-700 dark:text-indigo-300">
+                        {log.action}
+                      </span>
+                      <span className="font-bold text-slate-900 dark:text-slate-100">
+                        {log.actorName} ({log.actorRole})
+                      </span>
+                    </div>
+                    <p className="text-slate-600 dark:text-slate-400">{log.details}</p>
+                  </div>
+                  <span className="font-mono text-[11px] text-slate-400 shrink-0">
+                    {new Date(log.timestamp).toLocaleString()}
+                  </span>
+                </div>
+              ))}
+            {auditLogs.length === 0 && (
+              <p className="text-xs text-slate-500 dark:text-slate-400">No audit entries recorded yet.</p>
+            )}
+          </div>
+        </section>
+      )}
 
       {/* Create User with Temporary Password Modal */}
       {showCreateModal && (
@@ -509,6 +1461,7 @@ export default function AdminOps() {
                   >
                     <option value="student">Student</option>
                     <option value="teacher">Teacher</option>
+                    <option value="co_admin">Co-Admin</option>
                   </select>
                 </div>
                 <div>

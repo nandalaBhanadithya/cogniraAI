@@ -19,8 +19,13 @@ import {
   getPdfByMaterial,
   getPdfBinaryFromVault,
   savePdfAnnotations,
+  getCachedMaterials,
   DEFAULT_STUDENT_ID,
 } from '../services/dbClient';
+import {
+  getPdfFromVault,
+  auditAndPurgeInvalidPdfs,
+} from '../services/pdfVaultService';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import { markPdfPageRead } from '../services/theaterSync';
 import { recordActivityEvent } from '../services/streakEngine';
@@ -54,9 +59,13 @@ export default function StudySideDrawer({
 }) {
   const [selectedMaterialId, setSelectedMaterialId] = useState(initialMaterialId);
   const [currentPage, setCurrentPage] = useState(initialPage || 1);
+  const [pageInput, setPageInput] = useState(String(initialPage || 1));
   const [totalPages, setTotalPages] = useState(1);
   const [pdfVaultData, setPdfVaultData] = useState(null);
-  const [annotations, setAnnotations] = useState([]); // [{ pageNumber, tool, color, width, points }]
+  const [isLoadingVault, setIsLoadingVault] = useState(false);
+  const [cleanupNotice, setCleanupNotice] = useState('');
+  const [liveMaterials, setLiveMaterials] = useState(() => materials);
+  const [annotations, setAnnotations] = useState([]); // [{ pageKey, pageNumber, tool, color, width, points }]
   const [tool, setTool] = useState('highlighter'); // 'pen' | 'highlighter' | 'eraser'
   const [penColor, setPenColor] = useState('#4f46e5');
   const [highlightColor, setHighlightColor] = useState(HIGHLIGHT_COLORS[0].rgba);
@@ -70,6 +79,51 @@ export default function StudySideDrawer({
   const renderTaskRef = useRef(null);
   const [pdfBlobUrl, setPdfBlobUrl] = useState('');
 
+  useEffect(() => {
+    setLiveMaterials(materials);
+  }, [materials]);
+
+  useEffect(() => {
+    setPageInput(String(currentPage));
+  }, [currentPage]);
+
+  // Run startup/open PDF integrity audit when Study Drawer opens
+  useEffect(() => {
+    if (!isOpen) return undefined;
+    let active = true;
+    auditAndPurgeInvalidPdfs().then((res) => {
+      if (!active || !res || res.purged.length === 0) return;
+      setLiveMaterials(getCachedMaterials());
+      setCleanupNotice('Cleaned up incomplete PDF entries. Re-upload to store all pages.');
+      setTimeout(() => {
+        if (active) setCleanupNotice('');
+      }, 4000);
+    });
+    return () => {
+      active = false;
+    };
+  }, [isOpen]);
+
+  // Keyboard ArrowLeft / ArrowRight navigation (disabled while typing in inputs)
+  useEffect(() => {
+    if (!isOpen || activeTab !== 'cheatsheets' || !selectedMaterialId) return undefined;
+    const onKeyDown = (e) => {
+      const tag = e.target?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || e.target?.isContentEditable) {
+        return;
+      }
+      if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        setCurrentPage((p) => Math.max(1, p - 1));
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        setCurrentPage((p) => Math.min(totalPages, p + 1));
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isOpen, activeTab, selectedMaterialId, totalPages]);
+
   // Sync external deep-link requests (e.g. from Flashcards "View Source PDF (Page X)")
   useEffect(() => {
     if (initialMaterialId) {
@@ -78,27 +132,44 @@ export default function StudySideDrawer({
     }
   }, [initialMaterialId, initialPage]);
 
+  const effectiveMaterials = liveMaterials.length > 0 ? liveMaterials : materials;
   const activeMaterial =
-    materials.find((m) => (m._id || m.id) === selectedMaterialId) || null;
+    effectiveMaterials.find((m) => (m._id || m.id) === selectedMaterialId) || null;
 
-  // Lazy-load PDF binary + annotations from MongoDB pdf_vault / localStorage
+  // Lazy-load full pages[] & PDF binary from IndexedDB cognira_pdf_vault
   useEffect(() => {
     if (!selectedMaterialId || activeTab !== 'cheatsheets') return;
     let cancelled = false;
+    setIsLoadingVault(true);
     setPdfVaultData(null);
 
-    getPdfBinaryFromVault(selectedMaterialId)
-      .then((vault) => vault || getPdfByMaterial(selectedMaterialId))
+    getPdfFromVault(selectedMaterialId)
+      .then((vault) => vault || getPdfBinaryFromVault(selectedMaterialId) || getPdfByMaterial(selectedMaterialId))
       .then((vault) => {
         if (cancelled) return;
+        setIsLoadingVault(false);
         setPdfVaultData(vault);
+        const derivedTotal = Math.max(
+          1,
+          Number(
+            vault?.pages?.length ||
+              vault?.totalPages ||
+              activeMaterial?.totalPages ||
+              activeMaterial?.pageCount ||
+              1
+          )
+        );
+        setTotalPages(derivedTotal);
         setAnnotations(Array.isArray(vault?.annotationsJson) ? vault.annotationsJson : []);
+      })
+      .catch(() => {
+        if (!cancelled) setIsLoadingVault(false);
       });
 
     return () => {
       cancelled = true;
     };
-  }, [selectedMaterialId, activeTab]);
+  }, [selectedMaterialId, activeTab, activeMaterial?.totalPages, activeMaterial?.pageCount]);
 
   const docxHtmlContent =
     pdfVaultData?.htmlContent || activeMaterial?.htmlContent || null;
@@ -379,6 +450,7 @@ export default function StudySideDrawer({
     isDrawingRef.current = true;
     const effectiveTool = e.pointerType === 'pen' ? 'pen' : tool;
     activeStrokeRef.current = {
+      pageKey: `${selectedMaterialId}::page_${currentPage}`,
       pageNumber: currentPage,
       tool: effectiveTool,
       color: effectiveTool === 'highlighter' ? highlightColor : penColor,
@@ -431,7 +503,7 @@ export default function StudySideDrawer({
           type="button"
           onClick={onOpen}
           title="Open Saved Notes & Lecture Cheatsheets"
-          className="fixed right-0 top-1/2 -translate-y-1/2 z-30 flex items-center space-x-1.5 px-2.5 py-3 rounded-l-2xl bg-white/90 dark:bg-slate-900/90 backdrop-blur-md border border-r-0 border-slate-200 dark:border-slate-700 shadow-lg text-xs font-bold text-slate-700 dark:text-slate-200 hover:bg-indigo-50 dark:hover:bg-indigo-950/60 transition-colors cursor-pointer"
+          className="fixed right-0 top-28 z-30 flex items-center space-x-1.5 px-2.5 py-3 rounded-l-2xl bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border border-r-0 border-slate-200 dark:border-slate-700 shadow-lg text-xs font-bold text-slate-700 dark:text-slate-200 hover:bg-indigo-50 dark:hover:bg-indigo-950/60 transition-colors cursor-pointer"
         >
           <PanelRightOpen className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
           <span className="hidden sm:inline [writing-mode:vertical-rl] rotate-180 tracking-wide">
@@ -573,12 +645,20 @@ export default function StudySideDrawer({
             ) : (
               /* Tab 2: Lecture Notes / Cheatsheets + Annotated PDF Reader */
               <div className="space-y-4">
+                {cleanupNotice && (
+                  <div
+                    role="status"
+                    className="px-3 py-2 rounded-xl bg-amber-500/15 border border-amber-500/30 text-xs font-semibold text-amber-700 dark:text-amber-300"
+                  >
+                    {cleanupNotice}
+                  </div>
+                )}
                 {!activeMaterial ? (
                   <div className="space-y-3">
                     <p className="text-xs text-slate-500 dark:text-slate-400">
                       Select a saved lecture PDF or cheatsheet to view and annotate with Stylus Ink or Mouse Highlighter:
                     </p>
-                    {materials.map((mat) => (
+                    {effectiveMaterials.map((mat) => (
                       <button
                         key={mat._id || mat.id}
                         type="button"
@@ -593,7 +673,7 @@ export default function StudySideDrawer({
                             {mat.title}
                           </h3>
                           <p className="text-xs text-slate-500 dark:text-slate-400">
-                            {mat.pageCount || 12} pages • {mat.subject}
+                            {mat.totalPages || mat.pageCount || 12} pages • {mat.subject}
                           </p>
                         </div>
                         <span className="text-xs font-semibold text-indigo-600 dark:text-indigo-400">
@@ -604,8 +684,8 @@ export default function StudySideDrawer({
                   </div>
                 ) : (
                   <div className="space-y-3">
-                    {/* Reader Header & Back */}
-                    <div className="flex items-center justify-between gap-2">
+                    {/* Reader Header & Back + Bulletproof 1..N Page Stepper */}
+                    <div className="flex flex-wrap items-center justify-between gap-2">
                       <button
                         type="button"
                         onClick={() => setSelectedMaterialId(null)}
@@ -622,17 +702,42 @@ export default function StudySideDrawer({
                         )}
                         <button
                           type="button"
+                          aria-label="Previous page"
                           disabled={currentPage <= 1}
                           onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
                           className="p-1 rounded-lg border border-slate-200 dark:border-slate-700 disabled:opacity-40 cursor-pointer"
                         >
                           <ChevronLeft className="w-4 h-4" />
                         </button>
-                        <span className="font-mono font-bold">
-                          Page {currentPage} / {totalPages}
-                        </span>
+                        <form
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            const clamped = Math.min(totalPages, Math.max(1, Number(pageInput) || currentPage));
+                            setCurrentPage(clamped);
+                            setPageInput(String(clamped));
+                          }}
+                          className="inline-flex items-center gap-1 font-mono font-bold"
+                        >
+                          <span>Page</span>
+                          <input
+                            type="number"
+                            min={1}
+                            max={totalPages}
+                            value={pageInput}
+                            onChange={(e) => setPageInput(e.target.value)}
+                            onBlur={() => {
+                              const clamped = Math.min(totalPages, Math.max(1, Number(pageInput) || currentPage));
+                              setCurrentPage(clamped);
+                              setPageInput(String(clamped));
+                            }}
+                            aria-label="Jump to page number"
+                            className="w-14 px-1.5 py-0.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-center text-slate-900 dark:text-slate-100"
+                          />
+                          <span>of {totalPages}</span>
+                        </form>
                         <button
                           type="button"
+                          aria-label="Next page"
                           disabled={currentPage >= totalPages}
                           onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
                           className="p-1 rounded-lg border border-slate-200 dark:border-slate-700 disabled:opacity-40 cursor-pointer"
@@ -713,33 +818,60 @@ export default function StudySideDrawer({
                       </div>
                     </div>
 
-                    {/* Dual-Canvas Annotated PDF Page or Native DOCX HTML Reader */}
-                    <div className="relative rounded-2xl overflow-hidden border border-slate-200 dark:border-slate-700 bg-white shadow-sm max-w-4xl mx-auto">
-                      {docxHtmlContent && !pdfVaultData?.pdfBuffer && !pdfVaultData?.pdfBase64 ? (
-                        <div
-                          className="p-8 text-slate-900 text-sm leading-relaxed space-y-3 [&_h1]:text-2xl [&_h1]:font-bold [&_h1]:mb-3 [&_h2]:text-xl [&_h2]:font-bold [&_h2]:mt-5 [&_h2]:mb-2 [&_h3]:text-base [&_h3]:font-semibold [&_ul]:list-disc [&_ul]:pl-6 [&_table]:w-full [&_table]:border-collapse [&_th]:border [&_th]:border-slate-300 [&_th]:bg-slate-100 [&_th]:p-2 [&_th]:text-left [&_td]:border [&_td]:border-slate-300 [&_td]:p-2"
-                          dangerouslySetInnerHTML={{ __html: docxHtmlContent }}
-                        />
-                      ) : (
+                    {/* Dual-Canvas Annotated PDF Page, Extracted Page Text, or Native DOCX HTML Reader */}
+                    {isLoadingVault && !docxHtmlContent && !pdfVaultData ? (
+                      <div
+                        data-testid="study-drawer-loading"
+                        className="p-10 rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 animate-pulse text-center text-xs font-semibold text-slate-500 dark:text-slate-400"
+                      >
+                        Loading full document from IndexedDB vault...
+                      </div>
+                    ) : (
+                      <div className="relative rounded-2xl overflow-hidden border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-sm max-w-4xl mx-auto">
+                        {docxHtmlContent && !pdfVaultData?.pdfBuffer && !pdfVaultData?.pdfBase64 ? (
+                          <div
+                            className="p-8 text-slate-900 dark:text-slate-100 text-sm leading-relaxed space-y-3 [&_h1]:text-2xl [&_h1]:font-bold [&_h1]:mb-3 [&_h2]:text-xl [&_h2]:font-bold [&_h2]:mt-5 [&_h2]:mb-2 [&_h3]:text-base [&_h3]:font-semibold [&_ul]:list-disc [&_ul]:pl-6 [&_table]:w-full [&_table]:border-collapse [&_th]:border [&_th]:border-slate-300 [&_th]:bg-slate-100 [&_th]:p-2 [&_th]:text-left [&_td]:border [&_td]:border-slate-300 [&_td]:p-2"
+                            dangerouslySetInnerHTML={{ __html: docxHtmlContent }}
+                          />
+                        ) : Array.isArray(pdfVaultData?.pages) &&
+                          pdfVaultData.pages[currentPage - 1]?.text &&
+                          !pdfDocRef.current ? (
+                          <div
+                            data-testid="study-drawer-page-text"
+                            className="p-6 min-h-[420px] text-slate-900 dark:text-slate-100 text-sm leading-relaxed whitespace-pre-wrap"
+                          >
+                            {pdfVaultData.pages[currentPage - 1].text}
+                          </div>
+                        ) : (
+                          <canvas
+                            ref={pdfRenderCanvasRef}
+                            width={620}
+                            height={780}
+                            className="w-full h-auto block"
+                          />
+                        )}
                         <canvas
-                          ref={pdfRenderCanvasRef}
+                          ref={inkCanvasRef}
+                          data-testid="study-drawer-ink-canvas"
                           width={620}
                           height={780}
-                          className="w-full h-auto block"
+                          onPointerDown={handleInkPointerDown}
+                          onPointerMove={handleInkPointerMove}
+                          onPointerUp={handleInkPointerUp}
+                          onPointerCancel={handleInkPointerUp}
+                          style={{ touchAction: 'none' }}
+                          className="absolute inset-0 w-full h-full cursor-crosshair"
                         />
-                      )}
-                      <canvas
-                        ref={inkCanvasRef}
-                        width={620}
-                        height={780}
-                        onPointerDown={handleInkPointerDown}
-                        onPointerMove={handleInkPointerMove}
-                        onPointerUp={handleInkPointerUp}
-                        onPointerCancel={handleInkPointerUp}
-                        style={{ touchAction: 'none' }}
-                        className="absolute inset-0 w-full h-full cursor-crosshair"
-                      />
-                    </div>
+                        <div className="px-3 py-1.5 border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-[11px] font-semibold text-slate-600 dark:text-slate-400 flex items-center justify-between">
+                          <span data-testid="page-annotation-count">
+                            {annotations.filter((a) => a.pageNumber === currentPage).length} annotations on page {currentPage}
+                          </span>
+                          <span>
+                            {selectedMaterialId}::page_{currentPage}
+                          </span>
+                        </div>
+                      </div>
+                    )}
                   </div>
                 )}
               </div>

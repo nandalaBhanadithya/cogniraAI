@@ -1,0 +1,762 @@
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  BrainCircuit,
+  CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
+  Eye,
+  FileSpreadsheet,
+  Loader2,
+  Plus,
+  Sparkles,
+  X,
+} from 'lucide-react';
+import MCQItemCard from './MCQItemCard';
+import {
+  addPlaylistItem,
+  generateLectureMcqBank,
+  getLectureById,
+  updateLectureItem,
+} from '../services/playlistClient';
+import {
+  getCachedMaterials,
+  getQuestionBank,
+  saveQuestionBank,
+  saveQuiz,
+  updatePublishedQuizAndMaterial,
+} from '../services/dbClient';
+import { generateKnowledgeFromChunks } from '../services/mcqGenerator';
+import { chunkPdfPages } from '../services/quizEngine';
+import { computeQuestionsPerQuiz, MAX_QUIZ_ATTEMPTS } from '../services/quizSampler';
+
+const LETTERS = ['A', 'B', 'C', 'D'];
+const TABS = [
+  { id: 'manual', label: 'Manual Quiz Builder' },
+  { id: 'bulk', label: 'Bulk Paste / CSV' },
+  { id: 'ai', label: 'AI Generate' },
+  { id: 'preview', label: 'Preview MCQs' },
+];
+
+function normalizeMcqRecord(q, idx = 0) {
+  return {
+    id: q?.id || `mcq-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+    question: String(q?.question || '').trim(),
+    options: Array.isArray(q?.options)
+      ? [...q.options, '', '', '', ''].slice(0, 4).map((o) => String(o || '').trim())
+      : ['', '', '', ''],
+    correctIndex: Math.min(3, Math.max(0, Number(q?.correctIndex ?? 0))),
+    conceptTag: String(q?.conceptTag || '').trim(),
+    explanation: String(q?.explanation || '').trim(),
+  };
+}
+
+function parseBulkLines(rawText = '') {
+  const lines = String(rawText || '')
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  const parsed = [];
+  const errors = [];
+
+  lines.forEach((line, idx) => {
+    // Skip header row if detected
+    if (idx === 0 && /^question\s*[,|]/i.test(line)) return;
+    const sep = line.includes('|') ? '|' : ',';
+    const cols = line.split(sep).map((c) => c.trim());
+    if (cols.length < 6) {
+      errors.push(`Line ${idx + 1}: expected at least 6 columns (Question, A, B, C, D, Correct A-D).`);
+      return;
+    }
+    const [question, optA, optB, optC, optD, correctRaw, conceptTag = '', explanation = ''] = cols;
+    const letterIdx = LETTERS.indexOf(String(correctRaw || '').trim().toUpperCase());
+    const numericIdx = Number.isInteger(Number(correctRaw)) ? Number(correctRaw) : -1;
+    const correctIndex = letterIdx >= 0 ? letterIdx : numericIdx >= 0 && numericIdx <= 3 ? numericIdx : 0;
+
+    if (!question || !optA || !optB || !optC || !optD) {
+      errors.push(`Line ${idx + 1}: question and all 4 options are required.`);
+      return;
+    }
+
+    parsed.push(
+      normalizeMcqRecord(
+        {
+          question,
+          options: [optA, optB, optC, optD],
+          correctIndex,
+          conceptTag,
+          explanation,
+        },
+        idx
+      )
+    );
+  });
+
+  return { parsed, errors };
+}
+
+export default function MCQStudioModal({
+  isOpen = false,
+  onClose,
+  target = null, // { kind: 'lecture' | 'pdf' | 'module', id?, lecture?, materialId?, quizId?, courseId?, moduleId?, title? }
+  initialTab = 'manual',
+  userRole = 'teacher',
+  onSaved,
+}) {
+  // 100% of hooks unconditionally at the very top (never after early return)
+  const [activeTab, setActiveTab] = useState(initialTab || 'manual');
+  const [quizTitle, setQuizTitle] = useState('');
+  const [questions, setQuestions] = useState([]);
+  const [createdModuleItemId, setCreatedModuleItemId] = useState('');
+
+  // Manual Question Form state
+  const [prompt, setPrompt] = useState('');
+  const [options, setOptions] = useState(['', '', '', '']);
+  const [correctIndex, setCorrectIndex] = useState(0);
+  const [conceptTag, setConceptTag] = useState('');
+  const [explanation, setExplanation] = useState('');
+  const [formError, setFormError] = useState('');
+  const [statusNotice, setStatusNotice] = useState('');
+
+  // Bulk Paste / CSV state
+  const [bulkText, setBulkText] = useState('');
+
+  // AI Generate state
+  const [aiSourceText, setAiSourceText] = useState('');
+  const [aiGenerating, setAiGenerating] = useState(false);
+
+  // Interactive Preview state
+  const [previewIdx, setPreviewIdx] = useState(0);
+  const [previewSelectedOpt, setPreviewSelectedOpt] = useState(null);
+
+  const loadTargetBank = useCallback(() => {
+    if (!isOpen || !target) return;
+    setActiveTab(initialTab || 'manual');
+    setFormError('');
+    setStatusNotice('');
+    setPreviewIdx(0);
+    setPreviewSelectedOpt(null);
+    setCreatedModuleItemId('');
+
+    if (target.kind === 'lecture') {
+      const lecId = target.id || target.lecture?.id || target.lecture?._id || '';
+      const liveLec = (lecId ? getLectureById(lecId) : null) || target.lecture || {};
+      const bank = Array.isArray(liveLec.mcqBank) && liveLec.mcqBank.length > 0
+        ? liveLec.mcqBank
+        : Array.isArray(liveLec.cached_mcqs)
+          ? liveLec.cached_mcqs
+          : [];
+      setQuizTitle(liveLec.quizTitle || liveLec.title || target.title || 'Lecture Quiz');
+      setQuestions(bank.map(normalizeMcqRecord));
+      setAiSourceText(liveLec.lectureNotes || liveLec.transcriptText || liveLec.summary || '');
+    } else if (target.kind === 'pdf') {
+      const matId = target.materialId || target.id || '';
+      const mats = getCachedMaterials();
+      const mat = mats.find((m) => (m._id || m.id) === matId) || {};
+      const bank = getQuestionBank(matId) || [];
+      setQuizTitle(target.title || mat.title || 'Course PDF Quiz');
+      setQuestions(bank.map(normalizeMcqRecord));
+      setAiSourceText(mat.rawText || '');
+    } else if (target.kind === 'module') {
+      setQuizTitle(target.title || `${target.moduleTitle || 'Module'} Quiz`);
+      setQuestions([]);
+      setAiSourceText('');
+    }
+  }, [isOpen, target, initialTab]);
+
+  useEffect(() => {
+    if (!isOpen || !target) return;
+    loadTargetBank();
+  }, [isOpen, target, loadTargetBank]);
+
+  const bulkPreview = useMemo(() => {
+    if (!isOpen || !target) return { parsed: [], errors: [] };
+    return parseBulkLines(bulkText);
+  }, [isOpen, target, bulkText]);
+
+  const questionsPerAttempt = useMemo(
+    () => computeQuestionsPerQuiz(questions.length, 4),
+    [questions.length]
+  );
+
+  const persistBank = useCallback(
+    async (nextBank, nextTitle = quizTitle) => {
+      if (!target) return;
+      const normalized = nextBank.map(normalizeMcqRecord);
+      setQuestions(normalized);
+
+      if (target.kind === 'lecture') {
+        const lecId = target.id || target.lecture?.id || target.lecture?._id;
+        if (lecId) {
+          await updateLectureItem({
+            itemId: lecId,
+            quizTitle: nextTitle,
+            cached_mcqs: normalized,
+            mcqBank: normalized,
+            userRole,
+          });
+        }
+      } else if (target.kind === 'pdf') {
+        const matId = target.materialId || target.id;
+        if (matId) {
+          await saveQuestionBank(matId, normalized);
+          if (target.quizId) {
+            await updatePublishedQuizAndMaterial({
+              quizId: target.quizId,
+              materialId: matId,
+              title: nextTitle,
+              questions: normalized,
+            });
+          } else {
+            await saveQuiz({
+              materialId: matId,
+              title: nextTitle,
+              questionsCount: normalized.length,
+            });
+          }
+        }
+      } else if (target.kind === 'module') {
+        if (createdModuleItemId) {
+          await updateLectureItem({
+            itemId: createdModuleItemId,
+            title: nextTitle || 'Module Quiz',
+            cached_mcqs: normalized,
+            mcqBank: normalized,
+            userRole,
+          });
+        } else if (target.courseId && target.moduleId) {
+          const res = await addPlaylistItem({
+            playlistId: target.courseId,
+            moduleId: target.moduleId,
+            title: nextTitle || 'Module Quiz',
+            cached_mcqs: normalized,
+            userRole,
+          });
+          const newId = res?.item?.id || res?.item?._id || '';
+          if (newId) setCreatedModuleItemId(newId);
+        }
+      }
+
+      onSaved?.(normalized);
+    },
+    [target, quizTitle, userRole, createdModuleItemId, onSaved]
+  );
+
+  // Safe early return strictly AFTER 100% of hooks
+  if (!isOpen || !target) return null;
+
+  const handleAddManualQuestion = async (e) => {
+    e?.preventDefault();
+    const cleanPrompt = prompt.trim();
+    const cleanOpts = options.map((o) => String(o || '').trim());
+    if (!cleanPrompt) {
+      setFormError('Question prompt is required.');
+      return;
+    }
+    if (cleanOpts.some((o) => !o)) {
+      setFormError('All 4 options (A, B, C, D) are required.');
+      return;
+    }
+
+    const newMcq = normalizeMcqRecord({
+      question: cleanPrompt,
+      options: cleanOpts,
+      correctIndex,
+      conceptTag,
+      explanation,
+    });
+
+    const nextBank = [...questions, newMcq];
+    await persistBank(nextBank, quizTitle);
+
+    setPrompt('');
+    setOptions(['', '', '', '']);
+    setCorrectIndex(0);
+    setConceptTag('');
+    setExplanation('');
+    setFormError('');
+    setStatusNotice(`Added question (${nextBank.length} total MCQs saved).`);
+  };
+
+  const handleImportBulk = async () => {
+    if (bulkPreview.parsed.length === 0) return;
+    const nextBank = [...questions, ...bulkPreview.parsed];
+    await persistBank(nextBank, quizTitle);
+    setBulkText('');
+    setStatusNotice(`Imported ${bulkPreview.parsed.length} questions (${nextBank.length} total).`);
+    setActiveTab('manual');
+  };
+
+  const handleAiGenerate = async () => {
+    setAiGenerating(true);
+    setFormError('');
+    try {
+      let generated = [];
+      if (target.kind === 'lecture') {
+        const lecId = target.id || target.lecture?.id || target.lecture?._id;
+        if (lecId) {
+          const res = await generateLectureMcqBank({
+            itemId: lecId,
+            notesText: aiSourceText || target.lecture?.title || quizTitle,
+            userRole,
+          });
+          generated = res?.mcqs || [];
+        }
+      } else {
+        const chunks = chunkPdfPages(
+          [{ pageNumber: 1, text: aiSourceText || quizTitle || 'Course study guide concepts.' }],
+          800
+        );
+        const res = await generateKnowledgeFromChunks(chunks, { topic: quizTitle });
+        generated = res?.mcqs || [];
+      }
+      if (generated.length > 0) {
+        const existingPrompts = new Set(questions.map((q) => q.question.toLowerCase()));
+        const uniqueNew = generated
+          .map(normalizeMcqRecord)
+          .filter((g) => g.question && !existingPrompts.has(g.question.toLowerCase()));
+        const nextBank = [...questions, ...uniqueNew];
+        await persistBank(nextBank, quizTitle);
+        setStatusNotice(`Generated ${uniqueNew.length} unique AI MCQs (${nextBank.length} total).`);
+      }
+    } finally {
+      setAiGenerating(false);
+    }
+  };
+
+  const safePreviewIdx = Math.min(previewIdx, Math.max(0, questions.length - 1));
+  const currentPreviewMcq = questions[safePreviewIdx] || null;
+
+  return (
+    <div
+      data-testid="mcq-studio-modal"
+      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/75 backdrop-blur-xs"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose?.();
+      }}
+    >
+      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl max-w-4xl w-full max-h-[90vh] flex flex-col shadow-2xl overflow-hidden text-slate-900 dark:text-slate-100">
+        {/* Header */}
+        <div className="px-6 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3">
+          <div className="min-w-0">
+            <div className="flex items-center gap-2 flex-wrap">
+              <span className="inline-flex items-center gap-1 text-[11px] font-bold uppercase tracking-wider text-indigo-600 dark:text-indigo-400">
+                <BrainCircuit className="w-3.5 h-3.5" />
+                MCQ Studio &amp; Quiz Builder
+              </span>
+              <span className="px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30 text-[10px] font-bold">
+                &gt;60% Pass • Dynamic Quiz Sizing
+              </span>
+            </div>
+            <input
+              type="text"
+              value={quizTitle}
+              onChange={(e) => setQuizTitle(e.target.value)}
+              onBlur={() => {
+                if (questions.length > 0) persistBank(questions, quizTitle);
+              }}
+              aria-label="Quiz Title"
+              placeholder="Quiz Title..."
+              className="mt-1 w-full max-w-md px-2.5 py-1 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-sm font-extrabold text-slate-900 dark:text-slate-100 focus:outline-none focus:border-indigo-500"
+            />
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            <span
+              data-testid="mcq-studio-total-count"
+              className="px-2.5 py-1 rounded-full bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 text-xs font-bold"
+            >
+              {questions.length} {questions.length === 1 ? 'MCQ' : 'MCQs'}
+            </span>
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Close MCQ Studio"
+              className="p-2 rounded-xl text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
+        </div>
+
+        {/* 4 Clean Tabs */}
+        <div className="px-6 py-2.5 border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 flex flex-wrap items-center gap-2">
+          {TABS.map((tab) => {
+            const active = activeTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setActiveTab(tab.id)}
+                className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition-colors cursor-pointer ${
+                  active
+                    ? 'bg-indigo-600 text-white shadow-sm'
+                    : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-800 hover:border-indigo-400'
+                }`}
+              >
+                {tab.label}
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Body */}
+        <div className="flex-1 overflow-y-auto p-6 space-y-5">
+          {statusNotice && (
+            <div
+              role="status"
+              className="px-3.5 py-2 rounded-xl bg-emerald-500/15 border border-emerald-500/30 text-xs font-semibold text-emerald-700 dark:text-emerald-300 flex items-center justify-between"
+            >
+              <span>{statusNotice}</span>
+              <button
+                type="button"
+                onClick={() => setStatusNotice('')}
+                className="text-emerald-700 dark:text-emerald-300 hover:opacity-75 cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
+          {/* TAB 1: Manual Quiz Builder */}
+          {activeTab === 'manual' && (
+            <div className="space-y-6">
+              <form
+                onSubmit={handleAddManualQuestion}
+                className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-3 text-xs"
+              >
+                <h3 className="text-xs font-extrabold uppercase tracking-wider text-indigo-600 dark:text-indigo-400">
+                  Add Question
+                </h3>
+
+                <div>
+                  <label
+                    htmlFor="manual-mcq-prompt"
+                    className="block font-bold text-slate-700 dark:text-slate-300 mb-1"
+                  >
+                    Question Prompt *
+                  </label>
+                  <textarea
+                    id="manual-mcq-prompt"
+                    rows={2}
+                    value={prompt}
+                    onChange={(e) => setPrompt(e.target.value)}
+                    placeholder="Enter the question stem..."
+                    className="w-full px-3.5 py-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-900 dark:text-slate-100 focus:outline-none focus:border-indigo-500"
+                  />
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  {LETTERS.map((letter, idx) => {
+                    const isSelected = correctIndex === idx;
+                    return (
+                      <div
+                        key={letter}
+                        className={`p-2.5 rounded-xl border transition-colors ${
+                          isSelected
+                            ? 'bg-emerald-500/15 border-emerald-500/50'
+                            : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between mb-1">
+                          <label
+                            htmlFor={`manual-opt-${letter}`}
+                            className="font-bold text-slate-700 dark:text-slate-200"
+                          >
+                            Option {letter}
+                          </label>
+                          <label className="inline-flex items-center gap-1 cursor-pointer text-[11px] font-bold text-emerald-700 dark:text-emerald-300">
+                            <input
+                              type="radio"
+                              name="manual-correct-answer"
+                              checked={isSelected}
+                              onChange={() => setCorrectIndex(idx)}
+                              aria-label={`Correct Answer Option ${letter}`}
+                              className="accent-emerald-600 cursor-pointer"
+                            />
+                            <span>Correct Answer</span>
+                          </label>
+                        </div>
+                        <input
+                          id={`manual-opt-${letter}`}
+                          type="text"
+                          value={options[idx]}
+                          onChange={(e) => {
+                            const next = [...options];
+                            next[idx] = e.target.value;
+                            setOptions(next);
+                          }}
+                          placeholder={`Enter Option ${letter}...`}
+                          className="w-full px-2.5 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-slate-900 dark:text-slate-100 focus:outline-none focus:border-indigo-500"
+                        />
+                      </div>
+                    );
+                  })}
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <div>
+                    <label
+                      htmlFor="manual-concept-tag"
+                      className="block font-bold text-slate-700 dark:text-slate-300 mb-1"
+                    >
+                      Concept / Topic Tag (optional)
+                    </label>
+                    <input
+                      id="manual-concept-tag"
+                      type="text"
+                      value={conceptTag}
+                      onChange={(e) => setConceptTag(e.target.value)}
+                      placeholder="e.g., Binary Trees"
+                      className="w-full px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-900 dark:text-slate-100"
+                    />
+                  </div>
+                  <div>
+                    <label
+                      htmlFor="manual-explanation"
+                      className="block font-bold text-slate-700 dark:text-slate-300 mb-1"
+                    >
+                      Explanation (optional)
+                    </label>
+                    <input
+                      id="manual-explanation"
+                      type="text"
+                      value={explanation}
+                      onChange={(e) => setExplanation(e.target.value)}
+                      placeholder="Why the correct option is right..."
+                      className="w-full px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-900 dark:text-slate-100"
+                    />
+                  </div>
+                </div>
+
+                {formError && (
+                  <p role="alert" className="text-xs font-semibold text-rose-600 dark:text-rose-400">
+                    {formError}
+                  </p>
+                )}
+
+                <div className="flex justify-end">
+                  <button
+                    type="submit"
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>+ Add Question</span>
+                  </button>
+                </div>
+              </form>
+
+              {/* Saved Question Bank List */}
+              <div className="space-y-2.5">
+                <h4 className="text-xs font-extrabold text-slate-800 dark:text-slate-200">
+                  Saved Question Bank ({questions.length})
+                </h4>
+                {questions.length === 0 ? (
+                  <p className="text-xs text-slate-500 dark:text-slate-400 py-4 text-center rounded-2xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                    No questions saved yet. Add a question above or import via Bulk Paste / AI Generate.
+                  </p>
+                ) : (
+                  <div className="space-y-2.5">
+                    {questions.map((mcq, idx) => (
+                      <MCQItemCard
+                        key={mcq.id}
+                        mcq={mcq}
+                        index={idx}
+                        onUpdate={(id, patch) => {
+                          const next = questions.map((q) => (q.id === id ? { ...q, ...patch } : q));
+                          persistBank(next, quizTitle);
+                        }}
+                        onDuplicate={(item) => {
+                          const copy = normalizeMcqRecord({ ...item, id: undefined });
+                          persistBank([...questions, copy], quizTitle);
+                        }}
+                        onDelete={(id) => {
+                          const next = questions.filter((q) => q.id !== id);
+                          persistBank(next, quizTitle);
+                        }}
+                      />
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* TAB 2: Bulk Paste / CSV */}
+          {activeTab === 'bulk' && (
+            <div className="space-y-4 text-xs">
+              <div className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-2">
+                <div className="flex items-center gap-2 font-bold text-slate-800 dark:text-slate-200">
+                  <FileSpreadsheet className="w-4 h-4 text-indigo-500" />
+                  <span>Paste CSV or Pipe-Separated Questions</span>
+                </div>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  Format: <code>Question, Option A, Option B, Option C, Option D, Correct Letter (A-D), Concept Tag</code>
+                </p>
+                <textarea
+                  rows={6}
+                  value={bulkText}
+                  onChange={(e) => setBulkText(e.target.value)}
+                  placeholder="What is 2+2?, 3, 4, 5, 6, B, Arithmetic"
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 font-mono text-xs text-slate-900 dark:text-slate-100"
+                />
+                {bulkPreview.errors.length > 0 && (
+                  <div className="p-2.5 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-600 dark:text-rose-400 space-y-0.5">
+                    {bulkPreview.errors.map((err, i) => (
+                      <p key={i}>{err}</p>
+                    ))}
+                  </div>
+                )}
+                <div className="flex items-center justify-between pt-1">
+                  <span className="font-semibold text-slate-600 dark:text-slate-300">
+                    Valid parsed questions: {bulkPreview.parsed.length}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={bulkPreview.parsed.length === 0}
+                    onClick={handleImportBulk}
+                    className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white font-bold cursor-pointer"
+                  >
+                    Import {bulkPreview.parsed.length} Questions
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* TAB 3: AI Generate */}
+          {activeTab === 'ai' && (
+            <div className="space-y-4 text-xs">
+              <div className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-3">
+                <div className="flex items-center gap-2 font-bold text-slate-800 dark:text-slate-200">
+                  <Sparkles className="w-4 h-4 text-indigo-500" />
+                  <span>Chunked AI MCQ Generation</span>
+                </div>
+                <textarea
+                  rows={5}
+                  value={aiSourceText}
+                  onChange={(e) => setAiSourceText(e.target.value)}
+                  placeholder="Paste lecture notes, transcript, or key concepts to generate grounded MCQs..."
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-900 dark:text-slate-100"
+                />
+                <div className="flex justify-end">
+                  <button
+                    type="button"
+                    disabled={aiGenerating}
+                    onClick={handleAiGenerate}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white font-bold cursor-pointer"
+                  >
+                    {aiGenerating ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Sparkles className="w-3.5 h-3.5" />
+                    )}
+                    <span>{aiGenerating ? 'Generating...' : 'Generate AI MCQs'}</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* TAB 4: Preview MCQs (Interactive Student-Card Preview) */}
+          {activeTab === 'preview' && (
+            <div data-testid="mcq-studio-preview" className="space-y-4 text-xs">
+              <div className="p-3.5 rounded-2xl bg-indigo-500/10 border border-indigo-500/25 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 font-bold text-indigo-700 dark:text-indigo-300">
+                  <Eye className="w-4 h-4" />
+                  <span>
+                    Students will get {questionsPerAttempt} {questionsPerAttempt === 1 ? 'question' : 'questions'} per attempt across up to {MAX_QUIZ_ATTEMPTS} attempts
+                  </span>
+                </div>
+                {questions.length > 0 && (
+                  <span className="font-mono font-bold text-slate-700 dark:text-slate-200">
+                    Question {safePreviewIdx + 1} of {questions.length}
+                  </span>
+                )}
+              </div>
+
+              {!currentPreviewMcq ? (
+                <div className="p-8 rounded-2xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-center text-slate-500 dark:text-slate-400">
+                  No MCQs to preview yet. Add questions in Manual Quiz Builder or AI Generate first.
+                </div>
+              ) : (
+                <div className="p-5 rounded-2xl bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-4">
+                  <p className="text-sm font-extrabold text-slate-900 dark:text-slate-100">
+                    {safePreviewIdx + 1}. {currentPreviewMcq.question}
+                  </p>
+
+                  <div className="space-y-2">
+                    {currentPreviewMcq.options.map((opt, idx) => {
+                      const isCorrect = idx === currentPreviewMcq.correctIndex;
+                      const isChosen = previewSelectedOpt === idx;
+                      const reveal = previewSelectedOpt !== null;
+                      return (
+                        <button
+                          key={idx}
+                          type="button"
+                          onClick={() => setPreviewSelectedOpt(idx)}
+                          className={`w-full text-left px-3.5 py-2.5 rounded-xl border flex items-center justify-between gap-2 cursor-pointer transition-colors ${
+                            reveal && isCorrect
+                              ? 'bg-emerald-500/15 border-emerald-500 text-emerald-800 dark:text-emerald-200 font-bold'
+                              : reveal && isChosen && !isCorrect
+                                ? 'bg-rose-500/15 border-rose-500 text-rose-700 dark:text-rose-300 font-semibold'
+                                : 'bg-slate-50 dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-slate-800 dark:text-slate-200 hover:border-indigo-400'
+                          }`}
+                        >
+                          <span>
+                            <span className="font-mono font-bold mr-2">{LETTERS[idx]}.</span>
+                            {opt}
+                          </span>
+                          {reveal && isCorrect && (
+                            <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0" />
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {previewSelectedOpt !== null && (
+                    <div className="p-3 rounded-xl bg-emerald-500/10 border border-emerald-500/25 text-emerald-800 dark:text-emerald-200">
+                      <p className="font-bold">
+                        Correct Answer: Option {LETTERS[currentPreviewMcq.correctIndex]}
+                      </p>
+                      {currentPreviewMcq.explanation && (
+                        <p className="mt-1 text-[11px]">{currentPreviewMcq.explanation}</p>
+                      )}
+                    </div>
+                  )}
+
+                  <div className="flex items-center justify-between pt-2 border-t border-slate-200 dark:border-slate-800">
+                    <button
+                      type="button"
+                      disabled={safePreviewIdx === 0}
+                      onClick={() => {
+                        setPreviewIdx((i) => Math.max(0, i - 1));
+                        setPreviewSelectedOpt(null);
+                      }}
+                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 disabled:opacity-40 text-slate-700 dark:text-slate-200 font-bold cursor-pointer"
+                    >
+                      <ChevronLeft className="w-3.5 h-3.5" />
+                      Previous
+                    </button>
+                    <button
+                      type="button"
+                      disabled={safePreviewIdx >= questions.length - 1}
+                      onClick={() => {
+                        setPreviewIdx((i) => Math.min(questions.length - 1, i + 1));
+                        setPreviewSelectedOpt(null);
+                      }}
+                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-40 text-white font-bold cursor-pointer"
+                    >
+                      Next
+                      <ChevronRight className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

@@ -1,5 +1,6 @@
 // src/components/PlaylistTheater.jsx
 import React, { useState, useEffect, useRef, useCallback } from 'react';
+import { createPortal } from 'react-dom';
 import {
   ArrowLeft,
   Play,
@@ -8,9 +9,7 @@ import {
   ChevronDown,
   ChevronRight,
   ClipboardCheck,
-  CheckCircle2,
   BookOpen,
-  ChevronLeft,
   Maximize2,
   Video,
   Folder,
@@ -20,6 +19,8 @@ import {
   PanelRightOpen,
   FileText,
   Plus,
+  Lock,
+  Award,
 } from 'lucide-react';
 import FloatingNotepad from './FloatingNotepad';
 import PDFReferenceReader from './student/PDFReferenceReader';
@@ -31,21 +32,54 @@ import {
   listTeacherPlaylists,
   getStudentLessonProgress,
   markLessonVideoCompleted,
-  submitLessonQuiz,
   getEmbedVideoUrl,
   sampleSixUniqueLectureMcqs,
   normalizeCourseModules,
+  evaluateModuleUnlock,
 } from '../services/playlistClient';
 import {
   listVideoNotes,
-  saveVideoNote,
   deleteVideoNote,
   getPdfPageProgress,
   markPdfPageRead,
+  getVideoResumeState,
+  saveVideoResumeState,
+  getPreferredPlaybackSpeed,
+  savePreferredPlaybackSpeed,
 } from '../services/theaterSync';
-import { DEFAULT_STUDENT_ID, getCachedMaterials } from '../services/dbClient';
+import {
+  DEFAULT_STUDENT_ID,
+  getCachedMaterials,
+  getCachedQuizAttempts,
+} from '../services/dbClient';
+import {
+  listPracticalAssignments,
+  listAssignmentSubmissions,
+  submitPracticalAssignment,
+} from '../services/practicalAssignmentService';
 import { sampleQuizQuestions } from '../services/quizSampler';
-import { stripQuizMetadata } from '../services/quizEngine';
+import {
+  buildProportionalCourseExam,
+  getCourseExamConfig,
+} from '../services/courseExamSampler';
+import {
+  getCourseDoubtPolicy,
+  isStudentMutedInCourse,
+  listDoubtMessages,
+  sendDoubtMessage,
+  listLectureFaqs,
+} from '../services/governanceService';
+import {
+  getCurrentSession,
+  getStudentCodeForUser,
+} from '../services/authService';
+import {
+  evaluateCertificateEligibility,
+  issueCertificateIfEligible,
+  listUserCertificates,
+} from '../services/certificateService';
+import CourseCompletionModal from './CourseCompletionModal';
+import CourseSocraticTutor from './CourseSocraticTutor';
 
 function formatSecs(sec = 0) {
   const s = Math.max(0, Math.floor(sec));
@@ -59,6 +93,8 @@ export default function PlaylistTheater({
   initialItemId = null,
   studentId = DEFAULT_STUDENT_ID,
   onBackToDashboard,
+  isPreviewMode = false,
+  theme = 'dark',
 }) {
   const [playlistData] = useState(() => {
     const assigned = listAssignedPlaylistsForStudent(studentId || DEFAULT_STUDENT_ID);
@@ -70,7 +106,9 @@ export default function PlaylistTheater({
       // Merge any items from full store matching playlistId in case localStorage had older IDs
       const items =
         (assigned?.items?.length || 0) > 0 ? assigned.items : full?.items || [];
-      return { ...assigned, items };
+      const modules =
+        (assigned?.modules?.length || 0) > 0 ? assigned.modules : full?.modules || [];
+      return { ...assigned, items, modules };
     }
     return full;
   });
@@ -114,14 +152,57 @@ export default function PlaylistTheater({
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
   const [ccEnabled, setCcEnabled] = useState(true);
-  const [sidebarTab, setSidebarTab] = useState('curriculum'); // 'curriculum' | 'transcript'
+  const [sidebarTab, setSidebarTab] = useState('curriculum'); // 'curriculum' | 'transcript' | 'tutor' | 'doubts'
+  const [doubtDraft, setDoubtDraft] = useState('');
+  const [doubtError, setDoubtError] = useState('');
+  const [doubtVersion, setDoubtVersion] = useState(0);
+  const [isSubmittingDoubt, setIsSubmittingDoubt] = useState(false);
+  const doubtSubmitLockRef = useRef(false);
+  const [faqSearch, setFaqSearch] = useState('');
+  const [expandedFaqId, setExpandedFaqId] = useState(null);
+  const [activeAssignment, setActiveAssignment] = useState(null);
+  const [assignmentDraft, setAssignmentDraft] = useState('');
+  const [assignmentFileName, setAssignmentFileName] = useState('');
+  const [assignmentNotice, setAssignmentNotice] = useState('');
+  const [assignmentVersion, setAssignmentVersion] = useState(0);
+  const [playbackSpeed, setPlaybackSpeed] = useState(() =>
+    getPreferredPlaybackSpeed(studentId || DEFAULT_STUDENT_ID)
+  );
+  const currentTimeRef = useRef(0);
+  useEffect(() => {
+    currentTimeRef.current = currentTime;
+  }, [currentTime]);
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(false);
   const [isDraggingNotepad, setIsDraggingNotepad] = useState(false);
   const [transcriptSearch, setTranscriptSearch] = useState('');
   const [autoScroll, setAutoScroll] = useState(true);
   const [seekNotice, setSeekNotice] = useState('');
   const [appendQuoteRequest, setAppendQuoteRequest] = useState(null);
+  const [completionModalOpen, setCompletionModalOpen] = useState(false);
+  const [certRefreshTick, setCertRefreshTick] = useState(0);
+  const [courseExamQuestions, setCourseExamQuestions] = useState([]);
   const durationSecs = 600;
+
+  const certificateEligibility = React.useMemo(() => {
+    if (isPreviewMode || !activeCourseId) return null;
+    return evaluateCertificateEligibility(studentId || DEFAULT_STUDENT_ID, activeCourseId);
+  }, [isPreviewMode, activeCourseId, studentId, progressMap, assignmentVersion, certRefreshTick]);
+
+  useEffect(() => {
+    if (isPreviewMode || !activeCourseId || !certificateEligibility?.eligible) return;
+    const sid = studentId || DEFAULT_STUDENT_ID;
+    issueCertificateIfEligible({
+      userId: sid,
+      studentName: 'Student',
+      courseId: activeCourseId,
+      courseName: activePlaylist?.title || certificateEligibility.courseTitle,
+    }).then((res) => {
+      if (res?.ok && !res.alreadyIssued) {
+        setCertRefreshTick((t) => t + 1);
+        setCompletionModalOpen(true);
+      }
+    });
+  }, [isPreviewMode, activeCourseId, studentId, certificateEligibility, activePlaylist?.title]);
 
   useEffect(() => {
     const onFullscreenChange = () => {
@@ -131,6 +212,30 @@ export default function PlaylistTheater({
     return () => document.removeEventListener('fullscreenchange', onFullscreenChange);
   }, []);
 
+  // Subscribe to cross-tab storage & in-tab doubt updates without re-dispatching writes
+  useEffect(() => {
+    const DOUBT_KEYS = new Set([
+      'cogniraai_doubt_messages',
+      'cogniraai_doubt_threads',
+      'cognira_doubts',
+      'cognira_course_doubts',
+    ]);
+    const handleStorage = (e) => {
+      if (!e || !e.key || DOUBT_KEYS.has(e.key)) {
+        setDoubtVersion((v) => v + 1);
+      }
+    };
+    const handleCustom = () => {
+      setDoubtVersion((v) => v + 1);
+    };
+    window.addEventListener('storage', handleStorage);
+    window.addEventListener('cognira:doubts-updated', handleCustom);
+    return () => {
+      window.removeEventListener('storage', handleStorage);
+      window.removeEventListener('cognira:doubts-updated', handleCustom);
+    };
+  }, [activeCourseId, studentId]);
+
   useEffect(() => {
     if (!isPlaying || viewMode !== 'lecture') return;
     const timer = setInterval(() => {
@@ -138,6 +243,90 @@ export default function PlaylistTheater({
     }, 1000);
     return () => clearInterval(timer);
   }, [isPlaying, viewMode, activeVideoId]);
+
+  // Persist lastWatchedSeconds every 15s during playback, on visibilitychange, and on unmount
+  useEffect(() => {
+    const sid = studentId || DEFAULT_STUDENT_ID;
+    const persistNow = () => {
+      const pos = videoElRef.current
+        ? Math.floor(videoElRef.current.currentTime || 0)
+        : currentTimeRef.current;
+      const dur = videoElRef.current?.duration || durationSecs;
+      saveVideoResumeState({
+        userId: sid,
+        courseId: activeCourseId,
+        lectureId: activeVideoId,
+        lastWatchedSeconds: pos,
+        durationSeconds: dur,
+      });
+    };
+
+    const intervalId = isPlaying ? setInterval(persistNow, 15_000) : null;
+    const onVisChange = () => {
+      if (document.visibilityState === 'hidden') persistNow();
+    };
+    document.addEventListener('visibilitychange', onVisChange);
+    return () => {
+      if (intervalId) clearInterval(intervalId);
+      document.removeEventListener('visibilitychange', onVisChange);
+      persistNow();
+    };
+  }, [isPlaying, studentId, activeCourseId, activeVideoId]);
+
+  // Input-safe keyboard shortcuts: Space (play/pause), ArrowLeft (-10s), ArrowRight (+10s)
+  useEffect(() => {
+    if (viewMode !== 'lecture') return undefined;
+    const onKeyDown = (e) => {
+      const activeEl = document.activeElement;
+      if (activeEl) {
+        const tag = activeEl.tagName?.toUpperCase();
+        if (
+          tag === 'INPUT' ||
+          tag === 'TEXTAREA' ||
+          tag === 'SELECT' ||
+          activeEl.getAttribute('contenteditable') === 'true' ||
+          activeEl.closest?.('[data-testid="floating-notepad-panel"]')
+        ) {
+          return;
+        }
+      }
+      if (e.code === 'Space') {
+        e.preventDefault();
+        if (videoElRef.current) {
+          if (videoElRef.current.paused) {
+            Promise.resolve(videoElRef.current.play?.()).catch(() => {});
+            setIsPlaying(true);
+          } else {
+            videoElRef.current.pause?.();
+            setIsPlaying(false);
+          }
+        } else {
+          setIsPlaying((p) => !p);
+        }
+      } else if (e.code === 'ArrowLeft') {
+        e.preventDefault();
+        const nextT = Math.max(0, currentTimeRef.current - 10);
+        setCurrentTime(nextT);
+        if (videoElRef.current) videoElRef.current.currentTime = nextT;
+      } else if (e.code === 'ArrowRight') {
+        e.preventDefault();
+        const dur = videoElRef.current?.duration || durationSecs;
+        const nextT = Math.min(dur, currentTimeRef.current + 10);
+        setCurrentTime(nextT);
+        if (videoElRef.current) videoElRef.current.currentTime = nextT;
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [viewMode]);
+
+  const handleSelectSpeed = (speed) => {
+    const next = savePreferredPlaybackSpeed(studentId || DEFAULT_STUDENT_ID, speed);
+    setPlaybackSpeed(next);
+    if (videoElRef.current) {
+      videoElRef.current.playbackRate = next;
+    }
+  };
 
   const handleToggleStageFullscreen = async () => {
     const el = fullscreenRef.current;
@@ -251,7 +440,8 @@ export default function PlaylistTheater({
       moduleId: item.moduleId || null,
       lectureId: iid,
       poolOverride: item.cached_mcqs?.length ? item.cached_mcqs : null,
-      count: 6,
+      useDynamicCount: true,
+      divisor: 4,
     });
     const finalSampled =
       sampled.length > 0
@@ -321,39 +511,46 @@ export default function PlaylistTheater({
     }
   };
 
-  const renderSharedNotepad = (forceDocked = false) => (
-    <FloatingNotepad
-      isOpen={true}
-      onClose={() => setIsNotepadFloating(false)}
-      onRequestOpen={() => setIsNotepadFloating(true)}
-      currentVideoTime={currentTime}
-      formatTime={formatSecs}
-      onJumpToTime={(secs) => setCurrentTime(secs)}
-      activeVideoTitle={activeItem?.title || 'Lecture'}
-      theme="dark"
-      userId={studentId || DEFAULT_STUDENT_ID}
-      courseId={activeCourseId}
-      lectureId={activeVideoId}
-      docked={forceDocked ? true : !isNotepadFloating}
-      onToggleDocked={forceDocked ? null : () => setIsNotepadFloating((prev) => !prev)}
-      fullscreenHostEl={
-        typeof document !== 'undefined'
-          ? document.fullscreenElement || (isVideoFullscreen ? fullscreenRef.current : null)
-          : null
-      }
-      onDraggingChange={setIsDraggingNotepad}
-      appendQuoteRequest={appendQuoteRequest}
-      onSavedNote={() => refreshVideoNotes()}
-    />
-  );
+  const renderSharedNotepad = (forceDocked = false) => {
+    if (isPreviewMode) return null;
+    const fullscreenHost =
+      typeof document !== 'undefined'
+        ? document.fullscreenElement || (isVideoFullscreen ? fullscreenRef.current : null)
+        : null;
+    const shouldBeOpen =
+      isVideoFullscreen && !forceDocked ? isNotepadFloating : true;
+
+    return (
+      <FloatingNotepad
+        isOpen={shouldBeOpen}
+        onClose={() => setIsNotepadFloating(false)}
+        onRequestOpen={() => setIsNotepadFloating(true)}
+        currentVideoTime={currentTime}
+        formatTime={formatSecs}
+        onJumpToTime={(secs) => setCurrentTime(secs)}
+        activeVideoTitle={activeItem?.title || 'Lecture'}
+        theme={theme}
+        userId={studentId || DEFAULT_STUDENT_ID}
+        courseId={activeCourseId}
+        lectureId={activeVideoId}
+        docked={forceDocked ? true : !isNotepadFloating}
+        onToggleDocked={forceDocked ? null : () => setIsNotepadFloating((prev) => !prev)}
+        fullscreenHostEl={fullscreenHost}
+        disableBubbleTrigger={true}
+        onDraggingChange={setIsDraggingNotepad}
+        appendQuoteRequest={appendQuoteRequest}
+        onSavedNote={() => refreshVideoNotes()}
+      />
+    );
+  };
 
   return (
     <div
       ref={fullscreenRef}
-      className="min-h-screen w-full bg-[#090d16] text-slate-100 flex flex-col relative"
+      className="min-h-screen w-full bg-slate-50 dark:bg-[#090d16] text-slate-900 dark:text-slate-100 flex flex-col relative"
     >
       {/* Minimal Isolated Theater Top Bar */}
-      <header className="h-14 px-4 sm:px-6 border-b border-slate-800/80 bg-[#090d16] flex items-center justify-between gap-4 shrink-0">
+      <header className="h-14 px-4 sm:px-6 border-b border-slate-200 dark:border-slate-800/80 bg-white/95 dark:bg-[#090d16] flex items-center justify-between gap-4 shrink-0">
         <div className="flex items-center gap-3 min-w-0">
           {viewMode !== 'lecture' ? (
             <button
@@ -368,17 +565,17 @@ export default function PlaylistTheater({
             <button
               type="button"
               onClick={onBackToDashboard}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-800 text-xs font-bold text-slate-200 transition-colors cursor-pointer shrink-0"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-900 hover:bg-slate-200 dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-800 text-xs font-bold text-slate-700 dark:text-slate-200 transition-colors cursor-pointer shrink-0"
             >
               <ArrowLeft className="w-3.5 h-3.5" />
               <span>Back to Dashboard</span>
             </button>
           )}
           <div className="min-w-0">
-            <p className="text-[11px] font-bold uppercase tracking-wider text-indigo-400 truncate">
+            <p className="text-[11px] font-bold uppercase tracking-wider text-indigo-600 dark:text-indigo-400 truncate">
               {activePlaylist?.title || 'Course Theater'}
             </p>
-            <h1 className="text-xs sm:text-sm font-extrabold text-slate-100 truncate">
+            <h1 className="text-xs sm:text-sm font-extrabold text-slate-900 dark:text-slate-100 truncate">
               {activeItem?.code ? `${activeItem.code} • ` : ''}
               {activeItem?.title || 'No lectures available'}
             </h1>
@@ -386,25 +583,48 @@ export default function PlaylistTheater({
         </div>
 
         {viewMode === 'lecture' && (
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-2 shrink-0 flex-wrap">
+            {!isPreviewMode && certificateEligibility && (
+              <div
+                data-testid="three-gate-progress-pill"
+                className="hidden md:inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-[11px] font-bold text-slate-700 dark:text-slate-200"
+              >
+                <span className={certificateEligibility.isPassiveComplete ? 'text-emerald-600 dark:text-emerald-400' : ''}>
+                  Passive: {certificateEligibility.passivePercent}%{certificateEligibility.isPassiveComplete ? ' ✓' : ''}
+                </span>
+                <span>•</span>
+                <span className={certificateEligibility.isActiveComplete ? 'text-emerald-600 dark:text-emerald-400' : ''}>
+                  Active Learning: {certificateEligibility.activePercent}%{certificateEligibility.isActiveComplete ? ' ✓' : ''}
+                </span>
+                <span>•</span>
+                <span className={certificateEligibility.isCourseExamPassed ? 'text-emerald-600 dark:text-emerald-400' : ''}>
+                  Course Exam:{' '}
+                  {certificateEligibility.isCourseExamPassed
+                    ? 'Passed ✓'
+                    : certificateEligibility.isCourseExamUnlocked
+                      ? 'Ready'
+                      : 'Locked'}
+                </span>
+              </div>
+            )}
             <button
               type="button"
               onClick={handleToggleStageFullscreen}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-800 text-xs font-bold text-slate-200 cursor-pointer"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-900 hover:bg-slate-200 dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-800 text-xs font-bold text-slate-700 dark:text-slate-200 cursor-pointer"
             >
-              <Maximize2 className="w-3.5 h-3.5 text-indigo-400" />
+              <Maximize2 className="w-3.5 h-3.5 text-indigo-500 dark:text-indigo-400" />
               <span>{isVideoFullscreen ? 'Exit Full Mode' : 'Full Video Mode'}</span>
             </button>
             <button
               type="button"
               onClick={() => setIsSidebarCollapsed((c) => !c)}
               aria-label={isSidebarCollapsed ? 'Show Sidebar' : 'Hide Sidebar'}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-800 text-xs font-bold text-slate-200 cursor-pointer"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-900 hover:bg-slate-200 dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-800 text-xs font-bold text-slate-700 dark:text-slate-200 cursor-pointer"
             >
               {isSidebarCollapsed ? (
-                <PanelRightOpen className="w-3.5 h-3.5 text-indigo-400" />
+                <PanelRightOpen className="w-3.5 h-3.5 text-indigo-500 dark:text-indigo-400" />
               ) : (
-                <PanelRightClose className="w-3.5 h-3.5 text-indigo-400" />
+                <PanelRightClose className="w-3.5 h-3.5 text-indigo-500 dark:text-indigo-400" />
               )}
               <span>{isSidebarCollapsed ? 'Show Sidebar' : 'Hide Sidebar'}</span>
             </button>
@@ -434,6 +654,155 @@ export default function PlaylistTheater({
           }
         />
       )}
+
+      {/* End-of-Course 45-Minute Final Comprehensive Exam */}
+      {viewMode === 'course_exam' && (() => {
+        const examCfg = getCourseExamConfig(activeCourseId);
+        return (
+          <FullViewQuizArena
+            userId={studentId || DEFAULT_STUDENT_ID}
+            courseId={activeCourseId}
+            lectureId={`course-exam-${activeCourseId}`}
+            topicTitle={examCfg.title}
+            questions={courseExamQuestions}
+            mode="course_exam"
+            timeLimitMinutes={examCfg.timeLimitMinutes}
+            isPreviewMode={isPreviewMode}
+            fullScreen={true}
+            onBack={() => setViewMode('lecture')}
+            onRetake={() => {
+              const rebuilt = buildProportionalCourseExam(activeCourseId);
+              setCourseExamQuestions(rebuilt.questions);
+            }}
+            onCompleted={() => {
+              setProgressMap(getStudentLessonProgress(studentId || DEFAULT_STUDENT_ID));
+              setCertRefreshTick((t) => t + 1);
+            }}
+          />
+        );
+      })()}
+
+      {/* Full-View Practical Assignment Submission & Graded Rubric View */}
+      {viewMode === 'assignment' && activeAssignment && (() => {
+        void assignmentVersion;
+        const mySub = listAssignmentSubmissions({
+          courseId: activeCourseId,
+          studentId: studentId || DEFAULT_STUDENT_ID,
+        }).find((s) => s.assignmentId === activeAssignment.id);
+
+        return (
+          <div data-testid="theater-fullview-assignment" className="flex-1 max-w-3xl w-full mx-auto p-4 sm:p-6 space-y-5">
+            <div className="bg-slate-900 border border-slate-800 rounded-3xl p-6 space-y-5">
+              <div className="border-b border-slate-800 pb-3 flex items-center justify-between gap-3">
+                <div>
+                  <p className="text-[11px] font-bold uppercase tracking-wider text-indigo-400">
+                    Hands-On Assignment • {activeAssignment.submissionMode.replace('_', ' ')}
+                  </p>
+                  <h2 className="text-lg font-extrabold text-slate-100">{activeAssignment.title}</h2>
+                </div>
+                {activeAssignment.dueDate && (
+                  <span className="text-xs font-mono text-amber-400">Due: {activeAssignment.dueDate}</span>
+                )}
+              </div>
+
+              <p className="text-xs sm:text-sm text-slate-300 leading-relaxed whitespace-pre-wrap">
+                {activeAssignment.prompt}
+              </p>
+
+              {/* Rubric Criteria Breakdown */}
+              <div className="space-y-2">
+                <h3 className="text-xs font-bold uppercase tracking-wider text-slate-400">
+                  Grading Rubric ({activeAssignment.totalMaxPoints} pts total)
+                </h3>
+                <div className="space-y-2">
+                  {(activeAssignment.rubric || []).map((crit) => {
+                    const earned = mySub?.status === 'graded' ? mySub.scoresByCriterion?.[crit.id] : null;
+                    return (
+                      <div key={crit.id} className="p-3 rounded-2xl bg-slate-950 border border-slate-800 flex items-center justify-between gap-3 text-xs">
+                        <div>
+                          <p className="font-bold text-slate-100">{crit.criterion}</p>
+                          {crit.description && <p className="text-slate-400 text-[11px]">{crit.description}</p>}
+                        </div>
+                        <span className="font-mono font-bold text-indigo-300 shrink-0">
+                          {earned !== null && earned !== undefined ? `${earned} / ${crit.maxPoints}` : `${crit.maxPoints} pts`}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {mySub?.status === 'graded' && (
+                <div data-testid="assignment-graded-summary" className="p-4 rounded-2xl bg-emerald-500/10 border border-emerald-500/30 space-y-1 text-xs">
+                  <p className="font-bold text-emerald-300">
+                    Graded Score: {mySub.totalEarned} / {mySub.totalMax} ({mySub.scorePct}%)
+                  </p>
+                  {mySub.feedback && <p className="text-slate-200">Feedback: {mySub.feedback}</p>}
+                </div>
+              )}
+
+              {/* Student Submission Form */}
+              <div className="space-y-3 pt-2 border-t border-slate-800">
+                {assignmentNotice && (
+                  <p className="text-xs text-emerald-400 font-semibold">{assignmentNotice}</p>
+                )}
+                {activeAssignment.submissionMode === 'file_upload' ? (
+                  <input
+                    type="file"
+                    onChange={(e) => {
+                      const f = e.target.files?.[0];
+                      if (f) {
+                        setAssignmentFileName(f.name);
+                        setAssignmentDraft(`file://${f.name}`);
+                      }
+                    }}
+                    className="text-xs text-slate-300"
+                  />
+                ) : activeAssignment.submissionMode === 'code_text' ? (
+                  <textarea
+                    rows={5}
+                    value={assignmentDraft}
+                    onChange={(e) => setAssignmentDraft(e.target.value)}
+                    placeholder="Paste your code or written solution..."
+                    className="w-full p-3 rounded-xl bg-slate-950 border border-slate-800 text-xs font-mono text-slate-100"
+                  />
+                ) : (
+                  <input
+                    type="url"
+                    value={assignmentDraft}
+                    onChange={(e) => setAssignmentDraft(e.target.value)}
+                    placeholder="https://github.com/username/repository"
+                    className="w-full px-3 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-xs text-slate-100"
+                  />
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    const res = submitPracticalAssignment({
+                      assignmentId: activeAssignment.id,
+                      courseId: activeCourseId,
+                      studentId: studentId || DEFAULT_STUDENT_ID,
+                      studentName: 'Student',
+                      submissionMode: activeAssignment.submissionMode,
+                      content: assignmentDraft,
+                      fileName: assignmentFileName,
+                    });
+                    if (!res.ok) {
+                      setAssignmentNotice(res.error);
+                      return;
+                    }
+                    setAssignmentNotice('Assignment submitted successfully!');
+                    setAssignmentVersion((v) => v + 1);
+                  }}
+                  className="px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold cursor-pointer"
+                >
+                  {mySub ? 'Resubmit Solution' : 'Submit Assignment'}
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Full-View PDF Reference Reader with Concept Index & Shared Notepad */}
       {viewMode === 'pdf' && pdfSession && (
@@ -490,6 +859,35 @@ export default function PlaylistTheater({
                     controlsList="nodownload"
                     disablePictureInPicture
                     src={embed.embedUrl}
+                    onLoadedMetadata={(e) => {
+                      const el = e.currentTarget;
+                      el.playbackRate = playbackSpeed;
+                      const resume = getVideoResumeState({
+                        userId: studentId || DEFAULT_STUDENT_ID,
+                        courseId: activeCourseId,
+                        lectureId: activeVideoId,
+                      });
+                      const dur = Number(el.duration || durationSecs);
+                      const targetPos =
+                        resume.lastWatchedSeconds > 0 && dur - resume.lastWatchedSeconds > 5
+                          ? resume.lastWatchedSeconds
+                          : 0;
+                      if (targetPos > 0) {
+                        el.currentTime = targetPos;
+                        setCurrentTime(targetPos);
+                      }
+                    }}
+                    onPlay={() => setIsPlaying(true)}
+                    onPause={(e) => {
+                      setIsPlaying(false);
+                      saveVideoResumeState({
+                        userId: studentId || DEFAULT_STUDENT_ID,
+                        courseId: activeCourseId,
+                        lectureId: activeVideoId,
+                        lastWatchedSeconds: Math.floor(e.currentTarget.currentTime || 0),
+                        durationSeconds: e.currentTarget.duration || durationSecs,
+                      });
+                    }}
                     onTimeUpdate={(e) => setCurrentTime(Math.floor(e.currentTarget.currentTime || 0))}
                     onEnded={() => {
                       markLessonVideoCompleted(studentId || DEFAULT_STUDENT_ID, activeVideoId, durationSecs);
@@ -507,23 +905,40 @@ export default function PlaylistTheater({
                       />
                     )}
                   </video>
-                  <div className="px-4 py-2 bg-slate-950/90 border-t border-slate-800 flex items-center justify-between text-xs">
+                  <div className="px-4 py-2 bg-slate-950/90 border-t border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs">
                     <span className="text-slate-400 font-mono">
                       {formatSecs(currentTime)}
                     </span>
-                    <button
-                      type="button"
-                      onClick={() => setCcEnabled((c) => !c)}
-                      aria-pressed={ccEnabled}
-                      className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg font-bold cursor-pointer ${
-                        ccEnabled
-                          ? 'bg-indigo-600 text-white'
-                          : 'bg-slate-800 text-slate-300'
-                      }`}
-                    >
-                      <Captions className="w-3.5 h-3.5" />
-                      <span>CC</span>
-                    </button>
+                    <div className="flex items-center gap-1.5">
+                      {[1, 1.25, 1.5, 2].map((spd) => (
+                        <button
+                          key={spd}
+                          type="button"
+                          onClick={() => handleSelectSpeed(spd)}
+                          aria-pressed={playbackSpeed === spd}
+                          className={`px-2 py-0.5 rounded-md font-mono text-[11px] font-bold cursor-pointer ${
+                            playbackSpeed === spd
+                              ? 'bg-indigo-600 text-white'
+                              : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
+                          }`}
+                        >
+                          {spd}x
+                        </button>
+                      ))}
+                      <button
+                        type="button"
+                        onClick={() => setCcEnabled((c) => !c)}
+                        aria-pressed={ccEnabled}
+                        className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg font-bold cursor-pointer ml-1 ${
+                          ccEnabled
+                            ? 'bg-indigo-600 text-white'
+                            : 'bg-slate-800 text-slate-300'
+                        }`}
+                      >
+                        <Captions className="w-3.5 h-3.5" />
+                        <span>CC</span>
+                      </button>
+                    </div>
                   </div>
                 </div>
               ) : (
@@ -585,20 +1000,72 @@ export default function PlaylistTheater({
             </div>
 
             {renderSharedNotepad(false)}
+
+            {/* End-of-Course Dual-Gate Certificate Progress / Ready Banner */}
+            {!isPreviewMode && activeCourseId && (() => {
+              void certRefreshTick;
+              const sid = studentId || DEFAULT_STUDENT_ID;
+              const earned = listUserCertificates(sid).find(
+                (c) => (c.course_id || c.courseId) === activeCourseId && c.status !== 'revoked'
+              );
+              if (earned) {
+                return (
+                  <div
+                    data-testid="theater-certificate-unlocked"
+                    className="p-4 rounded-2xl bg-emerald-500/10 border border-emerald-500/30 flex flex-wrap items-center justify-between gap-3 text-xs"
+                  >
+                    <div>
+                      <p className="font-bold text-emerald-600 dark:text-emerald-300">
+                        Course Completed – Certificate Ready • {earned.certificate_number || earned.verificationId}
+                      </p>
+                      <p className="text-slate-600 dark:text-slate-300 mt-0.5">
+                        {earned.status === 'issued' || earned.status === 'published'
+                          ? 'Your official credential is ready to view and download.'
+                          : 'Pending instructor signature — check your Certificates tab for status.'}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setCompletionModalOpen(true)}
+                      className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold cursor-pointer shrink-0"
+                    >
+                      View Certificate
+                    </button>
+                  </div>
+                );
+              }
+
+              const elig = certificateEligibility;
+              if (!elig || elig.passiveTotalCount + elig.activeTotalCount === 0) return null;
+              return (
+                <div
+                  data-testid="theater-certificate-locked"
+                  className="p-3.5 rounded-2xl bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs"
+                >
+                  <span className="inline-flex items-center gap-2 font-semibold text-slate-700 dark:text-slate-300">
+                    <Lock className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+                    <span>{elig.summaryText}</span>
+                  </span>
+                  <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                    Passive {elig.passiveCompletedCount}/{elig.passiveTotalCount} • Active {elig.activeCompletedCount}/{elig.activeTotalCount}
+                  </span>
+                </div>
+              );
+            })()}
           </div>
 
-          {/* RIGHT CURRICULUM & TRANSCRIPT SIDEBAR (30%) */}
+          {/* RIGHT CURRICULUM, TRANSCRIPT & DOUBT CHAT SIDEBAR (30%) */}
           {!isSidebarCollapsed && (
           <aside className="w-full lg:w-[30%] flex flex-col gap-5">
-            {/* Sidebar Mode Switcher: Curriculum vs Transcript */}
-            <div className="grid grid-cols-2 p-1 rounded-2xl bg-slate-900 border border-slate-800">
+            {/* Sidebar Mode Switcher: Curriculum | Transcript | AI Tutor | Ask a Doubt */}
+            <div className="grid grid-cols-4 p-1 rounded-2xl bg-slate-200/80 dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
               <button
                 type="button"
                 onClick={() => setSidebarTab('curriculum')}
-                className={`py-2 rounded-xl text-xs font-bold cursor-pointer transition-colors ${
+                className={`py-2 rounded-xl text-[11px] font-bold cursor-pointer transition-colors ${
                   sidebarTab === 'curriculum'
                     ? 'bg-indigo-600 text-white'
-                    : 'text-slate-400 hover:text-slate-200'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
                 }`}
               >
                 Curriculum
@@ -606,27 +1073,268 @@ export default function PlaylistTheater({
               <button
                 type="button"
                 onClick={() => setSidebarTab('transcript')}
-                className={`py-2 rounded-xl text-xs font-bold cursor-pointer transition-colors ${
+                className={`py-2 rounded-xl text-[11px] font-bold cursor-pointer transition-colors ${
                   sidebarTab === 'transcript'
                     ? 'bg-indigo-600 text-white'
-                    : 'text-slate-400 hover:text-slate-200'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
                 }`}
               >
                 Transcript
               </button>
+              <button
+                type="button"
+                onClick={() => setSidebarTab('tutor')}
+                className={`py-2 rounded-xl text-[11px] font-bold cursor-pointer transition-colors ${
+                  sidebarTab === 'tutor'
+                    ? 'bg-indigo-600 text-white'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                }`}
+              >
+                AI Tutor
+              </button>
+              <button
+                type="button"
+                onClick={() => setSidebarTab('doubts')}
+                className={`py-2 rounded-xl text-[11px] font-bold cursor-pointer transition-colors ${
+                  sidebarTab === 'doubts'
+                    ? 'bg-indigo-600 text-white'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                }`}
+              >
+                Ask a Doubt
+              </button>
             </div>
 
-            {sidebarTab === 'transcript' ? (
-              <section className="bg-slate-900 border border-slate-800 rounded-3xl p-5 space-y-3 flex-1 flex flex-col">
+            {sidebarTab === 'tutor' && (
+              <CourseSocraticTutor
+                courseTitle={activePlaylist.title}
+                lectureTitle={activeItem?.title || 'Lecture'}
+                transcriptCues={parseVttToCues(
+                  activeItem?.subtitlesVtt || '',
+                  activeItem?.transcriptSegments || [],
+                  activeItem?.transcriptText || ''
+                )}
+                pdfChunks={itemChunks.filter(
+                  (c) => c.playlist_item_id === activeVideoId || !c.playlist_item_id
+                )}
+                isQuizActive={viewMode === 'quiz'}
+                onJumpToTime={(secs) => {
+                  setCurrentTime(secs);
+                  if (videoElRef.current) videoElRef.current.currentTime = secs;
+                }}
+                onOpenPdfPage={(pdfId, pageNumber) => {
+                  const targetPdf =
+                    (activeItem?.attachedPdfs || []).find((p) => p.id === pdfId) ||
+                    activeItem?.attachedPdfs?.[0];
+                  setPdfSession({
+                    pdfId: targetPdf?.id || pdfId,
+                    title: targetPdf?.title || 'Reference PDF',
+                    totalPages: targetPdf?.totalPages || 10,
+                    conceptIndex: [],
+                    initialPage: pageNumber,
+                  });
+                  setViewMode('pdf');
+                }}
+              />
+            )}
+
+            {sidebarTab === 'doubts' && (() => {
+              const effectiveStudentId = studentId || DEFAULT_STUDENT_ID;
+              const session = getCurrentSession();
+              const resolvedStudentCode =
+                session?.studentCode || getStudentCodeForUser(effectiveStudentId) || '';
+              const resolvedStudentName = session?.name || 'Student';
+              const policy = getCourseDoubtPolicy(activeCourseId);
+              const messages = listDoubtMessages({
+                courseId: activeCourseId,
+                studentId: effectiveStudentId,
+              });
+              const isPausedTemp = policy.status === 'paused_temp';
+              const isPermDisabled = policy.status === 'permanently_disabled';
+              const isMuted = isStudentMutedInCourse({
+                courseId: activeCourseId,
+                studentId: effectiveStudentId,
+              });
+              const isBlocked = isPausedTemp || isPermDisabled || isMuted;
+              void doubtVersion;
+
+              return (
+                <div
+                  data-testid="course-doubt-chat"
+                  className="bg-white dark:bg-slate-900/90 border border-slate-200 dark:border-slate-800 text-slate-900 dark:text-slate-100 rounded-3xl p-4 space-y-3"
+                >
+                  <h3 className="text-xs font-bold uppercase tracking-wider text-indigo-600 dark:text-indigo-400">
+                    Course Doubt Chat
+                  </h3>
+                  {/* Searchable Pinned FAQs Accordion */}
+                  {(() => {
+                    const faqs = listLectureFaqs({
+                      courseId: activeCourseId,
+                      lectureId: activeVideoId,
+                    }).filter((f) => {
+                      const q = faqSearch.trim().toLowerCase();
+                      if (!q) return true;
+                      return (
+                        f.question.toLowerCase().includes(q) ||
+                        f.answer.toLowerCase().includes(q)
+                      );
+                    });
+                    if (faqs.length === 0 && !faqSearch) return null;
+                    return (
+                      <div
+                        data-testid="pinned-faqs-accordion"
+                        className="p-3 rounded-2xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-2"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[11px] font-bold text-emerald-600 dark:text-emerald-400">
+                            Pinned Lecture FAQs ({faqs.length})
+                          </span>
+                          <input
+                            type="text"
+                            value={faqSearch}
+                            onChange={(e) => setFaqSearch(e.target.value)}
+                            placeholder="Search FAQs..."
+                            className="px-2 py-1 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-[11px] text-slate-900 dark:text-slate-100 w-32"
+                          />
+                        </div>
+                        {faqs.map((faq) => {
+                          const open = expandedFaqId === faq.id;
+                          return (
+                            <div
+                              key={faq.id}
+                              className="rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 overflow-hidden"
+                            >
+                              <button
+                                type="button"
+                                onClick={() => setExpandedFaqId(open ? null : faq.id)}
+                                className="w-full px-2.5 py-2 text-left text-xs font-semibold text-slate-900 dark:text-slate-100 flex items-center justify-between gap-2 cursor-pointer"
+                              >
+                                <span className="truncate">{faq.question}</span>
+                                <span className="text-indigo-600 dark:text-indigo-400 text-[10px]">{open ? '−' : '+'}</span>
+                              </button>
+                              {open && (
+                                <p className="px-2.5 pb-2.5 text-[11px] text-slate-600 dark:text-slate-300 border-t border-slate-200 dark:border-slate-800/80 pt-1.5">
+                                  {faq.answer}
+                                </p>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    );
+                  })()}
+                  {isPausedTemp && (
+                    <div
+                      role="status"
+                      className="p-3 rounded-xl bg-amber-500/15 border border-amber-500/30 text-xs text-amber-700 dark:text-amber-300 font-semibold"
+                    >
+                      Instructor is temporarily unavailable for doubts
+                    </div>
+                  )}
+                  {isPermDisabled && (
+                    <div
+                      role="status"
+                      className="p-3 rounded-xl bg-rose-500/15 border border-rose-500/30 text-xs text-rose-700 dark:text-rose-300 font-semibold"
+                    >
+                      Doubt chat has been permanently disabled for this course.
+                    </div>
+                  )}
+                  {isMuted && (
+                    <div
+                      role="status"
+                      data-testid="doubt-muted-banner"
+                      className="p-3 rounded-xl bg-rose-500/15 border border-rose-500/30 text-xs text-rose-700 dark:text-rose-300 font-semibold"
+                    >
+                      Your doubt chat access for this course has been paused by the instructor due to spam.
+                    </div>
+                  )}
+                  <div className="space-y-2 max-h-60 overflow-y-auto">
+                    {messages.length === 0 ? (
+                      <p className="text-xs text-slate-500 dark:text-slate-400">
+                        Ask your instructor a question about {activePlaylist.title}.
+                      </p>
+                    ) : (
+                      messages.map((m) => (
+                        <div
+                          key={m.id}
+                          className={`p-2.5 rounded-xl text-xs ${
+                            m.senderRole === 'teacher'
+                              ? 'bg-indigo-500/15 border border-indigo-500/30'
+                              : 'bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800'
+                          }`}
+                        >
+                          <p className="font-bold text-slate-900 dark:text-slate-100">{m.senderName}</p>
+                          <p className="text-slate-600 dark:text-slate-300 mt-0.5">{m.text}</p>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                  {doubtError && <p className="text-[11px] text-rose-500 dark:text-rose-400">{doubtError}</p>}
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      disabled={isBlocked}
+                      value={doubtDraft}
+                      onChange={(e) => setDoubtDraft(e.target.value)}
+                      placeholder={isBlocked ? 'Doubt chat unavailable' : 'Type your question...'}
+                      className="flex-1 px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs text-slate-900 dark:text-slate-100 disabled:opacity-50"
+                    />
+                    <button
+                      type="button"
+                      disabled={isBlocked || isSubmittingDoubt}
+                      onClick={() => {
+                        if (doubtSubmitLockRef.current || isSubmittingDoubt) return;
+                        doubtSubmitLockRef.current = true;
+                        setIsSubmittingDoubt(true);
+                        setDoubtError('');
+                        try {
+                          const submissionId =
+                            typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+                              ? `dbt-${crypto.randomUUID()}`
+                              : `dbt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+                          const res = sendDoubtMessage({
+                            id: submissionId,
+                            courseId: activeCourseId,
+                            studentId: effectiveStudentId,
+                            studentCode: resolvedStudentCode,
+                            studentName: resolvedStudentName,
+                            senderRole: 'student',
+                            senderName: resolvedStudentName,
+                            lectureId: activeVideoId || '',
+                            lectureTitle: activeItem?.title || 'Lecture',
+                            text: doubtDraft,
+                          });
+                          if (!res.ok) {
+                            setDoubtError(res.error);
+                            return;
+                          }
+                          setDoubtDraft('');
+                          setDoubtVersion((v) => v + 1);
+                        } finally {
+                          doubtSubmitLockRef.current = false;
+                          setIsSubmittingDoubt(false);
+                        }
+                      }}
+                      className="px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-xs font-bold cursor-pointer"
+                    >
+                      {isSubmittingDoubt ? 'Sending...' : 'Send'}
+                    </button>
+                  </div>
+                </div>
+              );
+            })()}
+
+            {sidebarTab === 'transcript' && (
+              <section className="bg-white dark:bg-slate-900/90 border border-slate-200 dark:border-slate-800 text-slate-900 dark:text-slate-100 rounded-3xl p-5 space-y-3 flex-1 flex flex-col">
                 <div className="flex items-center justify-between gap-2">
-                  <h2 className="text-sm font-bold text-slate-100">Interactive Transcript</h2>
+                  <h2 className="text-sm font-bold text-slate-900 dark:text-slate-100">Interactive Transcript</h2>
                   <button
                     type="button"
                     onClick={() => setAutoScroll((a) => !a)}
                     className={`px-2.5 py-1 rounded-full text-[11px] font-bold cursor-pointer border ${
                       autoScroll
-                        ? 'bg-indigo-500/15 text-indigo-300 border-indigo-500/30'
-                        : 'bg-slate-800 text-slate-400 border-slate-700'
+                        ? 'bg-indigo-500/15 text-indigo-600 dark:text-indigo-300 border-indigo-500/30'
+                        : 'bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 border-slate-200 dark:border-slate-700'
                     }`}
                   >
                     Auto-Scroll {autoScroll ? 'On' : 'Off'}
@@ -634,7 +1342,7 @@ export default function PlaylistTheater({
                 </div>
 
                 {seekNotice && (
-                  <div className="p-2.5 rounded-xl bg-amber-500/15 border border-amber-500/30 text-[11px] font-semibold text-amber-300">
+                  <div className="p-2.5 rounded-xl bg-amber-500/15 border border-amber-500/30 text-[11px] font-semibold text-amber-700 dark:text-amber-300">
                     {seekNotice}
                   </div>
                 )}
@@ -647,7 +1355,7 @@ export default function PlaylistTheater({
                     onChange={(e) => setTranscriptSearch(e.target.value)}
                     placeholder="Search transcript keywords..."
                     aria-label="Search transcript keywords"
-                    className="w-full pl-8 pr-3 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs text-slate-200 placeholder:text-slate-500"
+                    className="w-full pl-8 pr-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs text-slate-900 dark:text-slate-200 placeholder:text-slate-400 dark:placeholder:text-slate-500"
                   />
                 </div>
 
@@ -691,8 +1399,8 @@ export default function PlaylistTheater({
                             data-active={isActive ? 'true' : 'false'}
                             className={`group p-2.5 rounded-xl border transition-colors flex items-start justify-between gap-2 text-xs ${
                               isActive
-                                ? 'bg-indigo-500/20 border-indigo-500/50 text-white'
-                                : 'bg-slate-950/70 border-slate-800 hover:border-slate-700 text-slate-300'
+                                ? 'bg-indigo-500/20 border-indigo-500/50 text-slate-900 dark:text-white'
+                                : 'bg-slate-50 dark:bg-slate-950/70 border-slate-200 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700 text-slate-700 dark:text-slate-300'
                             }`}
                           >
                             <button
@@ -705,7 +1413,7 @@ export default function PlaylistTheater({
                                 className={`font-mono text-[11px] font-bold px-2 py-0.5 rounded-md shrink-0 mt-0.5 border ${
                                   isActive
                                     ? 'bg-indigo-600 text-white border-indigo-400'
-                                    : 'bg-indigo-500/20 text-indigo-300 border-indigo-500/30'
+                                    : 'bg-indigo-500/15 dark:bg-indigo-500/20 text-indigo-700 dark:text-indigo-300 border-indigo-500/30'
                                 }`}
                               >
                                 [{cue.displayTime}]
@@ -721,7 +1429,7 @@ export default function PlaylistTheater({
                                 });
                               }}
                               aria-label={`Quote ${cue.displayTime} to Note`}
-                              className="opacity-80 group-hover:opacity-100 inline-flex items-center gap-0.5 px-2 py-1 rounded-lg bg-slate-800 hover:bg-indigo-600 text-[10px] font-bold text-slate-200 shrink-0 cursor-pointer"
+                              className="opacity-80 group-hover:opacity-100 inline-flex items-center gap-0.5 px-2 py-1 rounded-lg bg-slate-200 dark:bg-slate-800 hover:bg-indigo-600 hover:text-white text-[10px] font-bold text-slate-700 dark:text-slate-200 shrink-0 cursor-pointer"
                             >
                               <Plus className="w-3 h-3" />
                               <span>Note</span>
@@ -730,76 +1438,42 @@ export default function PlaylistTheater({
                         );
                       })
                   ) : activeItem?.transcriptText ? (
-                    <p className="text-xs text-slate-300 leading-relaxed whitespace-pre-wrap p-3 rounded-xl bg-slate-950/70 border border-slate-800">
+                    <p className="text-xs text-slate-700 dark:text-slate-300 leading-relaxed whitespace-pre-wrap p-3 rounded-xl bg-slate-50 dark:bg-slate-950/70 border border-slate-200 dark:border-slate-800">
                       {activeItem.transcriptText}
                     </p>
                   ) : (
-                    <p className="text-xs text-slate-400 italic p-3">
+                    <p className="text-xs text-slate-500 dark:text-slate-400 italic p-3">
                       No transcript available for this lecture yet.
                     </p>
                   )}
                 </div>
               </section>
-            ) : (
-              <>
-            {/* Saved Notes for Current Video */}
-            <section className="bg-slate-900 border border-slate-800 rounded-3xl p-5 space-y-3">
-              <div className="flex items-center justify-between">
-                <h2 className="text-sm font-bold text-slate-100">
-                  Saved Notes ({videoNotes.length})
-                </h2>
-                <span className="text-[11px] text-slate-400">Current Video</span>
-              </div>
-
-              {videoNotes.length === 0 ? (
-                <p className="text-xs text-slate-400 p-3 rounded-2xl bg-slate-950/60 border border-slate-800">
-                  No saved notes for this video yet.
-                </p>
-              ) : (
-                <div className="space-y-2 max-h-52 overflow-y-auto pr-1">
-                  {videoNotes.map((n) => (
-                    <div
-                      key={n.id}
-                      data-crush-source
-                      className="p-3 rounded-2xl border bg-slate-950/70 border-slate-800 hover:border-slate-700 transition-colors flex items-start justify-between gap-2"
-                    >
-                      <div className="min-w-0 space-y-0.5">
-                        <p className="text-xs font-bold text-slate-100 truncate">{n.title}</p>
-                        <p className="text-[11px] text-slate-400">
-                          <span className="font-mono text-indigo-400">{n.timestampLabel}</span> •{' '}
-                          {new Date(n.updatedAt).toLocaleTimeString([], {
-                            hour: '2-digit',
-                            minute: '2-digit',
-                          })}
-                        </p>
-                      </div>
-                      <CrushDeleteButton
-                        previewTitle={n.title}
-                        aria-label={`Delete note ${n.title}`}
-                        onDelete={(e) => {
-                          e.stopPropagation();
-                          handleDeleteNote(n.id);
-                        }}
-                        className="p-1.5 rounded-lg text-slate-400 hover:text-rose-400 hover:bg-slate-800 cursor-pointer shrink-0"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </CrushDeleteButton>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </section>
+            )}
 
             {/* 2-Level Curriculum Tree: Main Module Folder -> Sub-Lecture -> Action Rows */}
-            <section className="bg-slate-900 border border-slate-800 rounded-3xl p-5 space-y-3 flex-1">
-              <h2 className="text-sm font-bold text-slate-100">Lecture Curriculum</h2>
+            {sidebarTab === 'curriculum' && (
+            <section className="bg-white dark:bg-slate-900/90 border border-slate-200 dark:border-slate-800 text-slate-900 dark:text-slate-100 rounded-3xl p-5 space-y-3 flex-1">
+              <h2 className="text-sm font-bold text-slate-900 dark:text-slate-100">Lecture Curriculum</h2>
 
               {items.length === 0 ? (
                 <p className="text-xs text-slate-400">No lectures in this course yet.</p>
               ) : (
                 <div className="space-y-3">
-                  {courseModules.map((mod) => {
-                    const isModExpanded = !collapsedModuleIds[mod.id];
+                  {courseModules.map((mod, modIdx) => {
+                    const prevMod = modIdx > 0 ? courseModules[modIdx - 1] : null;
+                    const unlockCheck = evaluateModuleUnlock({
+                      module: mod,
+                      prevModule: prevMod,
+                      prevModuleItems: prevMod?.lectures || [],
+                      progressMap,
+                      attempts: getCachedQuizAttempts(studentId || DEFAULT_STUDENT_ID),
+                      isPreviewMode,
+                    });
+                    const isLocked = !unlockCheck.unlocked;
+                    const isModExpanded = !isLocked && !collapsedModuleIds[mod.id];
+                    const modAssignments = listPracticalAssignments(activeCourseId).filter(
+                      (a) => !a.moduleId || a.moduleId === mod.id
+                    );
                     const modLectures = mod.lectures || [];
                     const folderCompletionPct =
                       modLectures.length > 0
@@ -840,22 +1514,30 @@ export default function PlaylistTheater({
                       <div
                         key={mod.id}
                         data-testid={`theater-module-folder-${mod.id}`}
-                        className="rounded-2xl bg-slate-950/50 border border-slate-800/90 overflow-hidden"
+                        className="rounded-2xl bg-slate-50 dark:bg-slate-950/50 border border-slate-200 dark:border-slate-800/90 overflow-hidden"
                       >
                         {/* Level 1: Main Module Folder Header + Compact 24x24 Folder Donut */}
                         <button
                           type="button"
                           aria-expanded={isModExpanded}
-                          onClick={() =>
+                          disabled={isLocked}
+                          onClick={() => {
+                            if (isLocked) return;
                             setCollapsedModuleIds((prev) => ({
                               ...prev,
                               [mod.id]: !prev[mod.id],
-                            }))
-                          }
-                          className="w-full px-3.5 py-2.5 flex items-center justify-between gap-2 text-left bg-slate-900/90 hover:bg-slate-800/70 border-b border-slate-800/80 cursor-pointer"
+                            }));
+                          }}
+                          className={`w-full px-3.5 py-2.5 flex items-center justify-between gap-2 text-left bg-slate-100/90 dark:bg-slate-900/90 border-b border-slate-200 dark:border-slate-800/80 ${
+                            isLocked ? 'opacity-65 cursor-not-allowed' : 'hover:bg-slate-200/70 dark:hover:bg-slate-800/70 cursor-pointer'
+                          }`}
                         >
-                          <span className="flex items-center gap-2 text-xs font-extrabold text-slate-100 truncate min-w-0">
-                            <Folder className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                          <span className="flex items-center gap-2 text-xs font-extrabold text-slate-900 dark:text-slate-100 truncate min-w-0">
+                            {isLocked ? (
+                              <Lock className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+                            ) : (
+                              <Folder className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                            )}
                             <span className="truncate">
                               {mod.number} {mod.title}
                             </span>
@@ -907,7 +1589,18 @@ export default function PlaylistTheater({
                           </span>
                         </button>
 
-                        {/* Level 2: Nested Sub-Lecture Rows */}
+                        {/* Locked Prerequisite / Drip Requirement Banner */}
+                        {isLocked && (
+                          <div
+                            data-testid={`module-locked-banner-${mod.id}`}
+                            className="px-3.5 py-2 bg-rose-500/10 text-[11px] font-semibold text-rose-300 flex items-center gap-1.5"
+                          >
+                            <Lock className="w-3 h-3 shrink-0" />
+                            <span>{unlockCheck.reason}</span>
+                          </div>
+                        )}
+
+                        {/* Level 2: Nested Sub-Lecture Rows + Practical Assignments */}
                         {isModExpanded && (
                           <div className="p-2 space-y-2">
                             {(mod.lectures || []).map((item) => {
@@ -932,7 +1625,7 @@ export default function PlaylistTheater({
                               return (
                                 <div
                                   key={itemId}
-                                  className="rounded-xl bg-slate-950/80 border border-slate-800 overflow-hidden"
+                                  className="rounded-xl bg-white dark:bg-slate-950/80 border border-slate-200 dark:border-slate-800 overflow-hidden"
                                 >
                                   <button
                                     type="button"
@@ -941,21 +1634,21 @@ export default function PlaylistTheater({
                                       setExpandedItemId(isExpanded ? '' : itemId);
                                       setActiveItemId(itemId);
                                     }}
-                                    className="w-full px-3 py-2.5 flex items-center justify-between gap-2 text-left hover:bg-slate-800/40 cursor-pointer"
+                                    className="w-full px-3 py-2.5 flex items-center justify-between gap-2 text-left hover:bg-slate-100 dark:hover:bg-slate-800/40 cursor-pointer"
                                   >
-                                    <span className="text-xs font-bold text-slate-100 truncate">
+                                    <span className="text-xs font-bold text-slate-900 dark:text-slate-100 truncate">
                                       {item.code ? `${item.code} ` : ''}
                                       {item.title}
                                     </span>
                                     {isExpanded ? (
-                                      <ChevronDown className="w-4 h-4 text-indigo-400 shrink-0" />
+                                      <ChevronDown className="w-4 h-4 text-indigo-500 dark:text-indigo-400 shrink-0" />
                                     ) : (
                                       <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
                                     )}
                                   </button>
 
                                   {isExpanded && (
-                                    <div className="px-3 pb-3 pt-1 space-y-1.5 border-t border-slate-800/80 text-xs">
+                                    <div className="px-3 pb-3 pt-1 space-y-1.5 border-t border-slate-200 dark:border-slate-800/80 text-xs">
                                       {/* 1. Lecture Video */}
                                       <button
                                         type="button"
@@ -963,13 +1656,13 @@ export default function PlaylistTheater({
                                           setActiveItemId(itemId);
                                           setViewMode('lecture');
                                         }}
-                                        className="w-full p-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-800 flex items-center justify-between gap-2 cursor-pointer"
+                                        className="w-full p-2 rounded-xl bg-slate-50 dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2 cursor-pointer"
                                       >
-                                        <span className="flex items-center gap-2 text-slate-200 font-semibold">
-                                          <Video className="w-3.5 h-3.5 text-indigo-400" />
+                                        <span className="flex items-center gap-2 text-slate-700 dark:text-slate-200 font-semibold">
+                                          <Video className="w-3.5 h-3.5 text-indigo-500 dark:text-indigo-400" />
                                           <span>Lecture Video</span>
                                         </span>
-                                        <span className="font-mono text-[11px] font-bold text-indigo-400">
+                                        <span className="font-mono text-[11px] font-bold text-indigo-600 dark:text-indigo-400">
                                           {videoDone ? '100%' : '0%'} • {itemNotesCount} Notes
                                         </span>
                                       </button>
@@ -979,13 +1672,13 @@ export default function PlaylistTheater({
                                         type="button"
                                         aria-label="Read PDF / Ref PDF"
                                         onClick={() => openPdfReaderForItem(item)}
-                                        className="w-full p-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-800 flex items-center justify-between gap-2 cursor-pointer"
+                                        className="w-full p-2 rounded-xl bg-slate-50 dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2 cursor-pointer"
                                       >
-                                        <span className="flex items-center gap-2 text-slate-200 font-semibold">
-                                          <BookOpen className="w-3.5 h-3.5 text-amber-400" />
+                                        <span className="flex items-center gap-2 text-slate-700 dark:text-slate-200 font-semibold">
+                                          <BookOpen className="w-3.5 h-3.5 text-amber-500 dark:text-amber-400" />
                                           <span>Read PDF</span>
                                         </span>
-                                        <span className="font-mono text-[11px] font-bold text-amber-300">
+                                        <span className="font-mono text-[11px] font-bold text-amber-600 dark:text-amber-300">
                                           {readPdfPages} / {totalPdfPages} Pages Read
                                         </span>
                                       </button>
@@ -995,15 +1688,15 @@ export default function PlaylistTheater({
                                         type="button"
                                         aria-label="Take a Quiz / Related Test"
                                         onClick={() => handleOpenQuiz(item)}
-                                        className="w-full p-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-800 flex items-center justify-between gap-2 cursor-pointer"
+                                        className="w-full p-2 rounded-xl bg-slate-50 dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2 cursor-pointer"
                                       >
-                                        <span className="flex items-center gap-2 text-slate-200 font-semibold">
-                                          <ClipboardCheck className="w-3.5 h-3.5 text-emerald-400" />
+                                        <span className="flex items-center gap-2 text-slate-700 dark:text-slate-200 font-semibold">
+                                          <ClipboardCheck className="w-3.5 h-3.5 text-emerald-500 dark:text-emerald-400" />
                                           <span>Take a Quiz</span>
                                         </span>
                                         <span
                                           className={`text-[11px] font-bold ${
-                                            activeQuizDone ? 'text-emerald-400' : 'text-amber-400'
+                                            activeQuizDone ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400'
                                           }`}
                                         >
                                           {activeQuizDone ? 'Mastered (>60%)' : 'Pending'}
@@ -1014,33 +1707,136 @@ export default function PlaylistTheater({
                                 </div>
                               );
                             })}
+
+                            {/* Practical Assignments inside Module Folder */}
+                            {modAssignments.map((asgn) => (
+                              <button
+                                key={asgn.id}
+                                type="button"
+                                onClick={() => {
+                                  setActiveAssignment(asgn);
+                                  setAssignmentDraft('');
+                                  setAssignmentFileName('');
+                                  setAssignmentNotice('');
+                                  setViewMode('assignment');
+                                }}
+                                className="w-full px-3 py-2 rounded-xl bg-indigo-500/10 hover:bg-indigo-500/20 border border-indigo-500/30 flex items-center justify-between gap-2 text-left text-xs cursor-pointer"
+                              >
+                                <span className="flex items-center gap-2 font-bold text-indigo-300 truncate">
+                                  <ClipboardCheck className="w-3.5 h-3.5 shrink-0" />
+                                  <span className="truncate">{asgn.title}</span>
+                                </span>
+                                <span className="text-[10px] font-mono text-indigo-400 shrink-0">
+                                  Assignment
+                                </span>
+                              </button>
+                            ))}
                           </div>
                         )}
                       </div>
                     );
                   })}
+
+                  {/* Pinned Terminal Module Slot: Final Course Exam */}
+                  {(() => {
+                    const examCfg = getCourseExamConfig(activeCourseId);
+                    const unlocked =
+                      isPreviewMode || Boolean(certificateEligibility?.isCourseExamUnlocked);
+                    const passed = Boolean(certificateEligibility?.isCourseExamPassed);
+
+                    return (
+                      <div
+                        data-testid="student-final-course-exam-card"
+                        className="p-4 rounded-2xl bg-gradient-to-r from-indigo-500/15 via-purple-500/10 to-transparent border border-indigo-500/35 space-y-2.5"
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div>
+                            <p className="text-xs font-extrabold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
+                              <span aria-hidden="true">🎓</span>
+                              <span>Final Course Exam</span>
+                            </p>
+                            <p className="text-[11px] text-slate-600 dark:text-slate-300 mt-0.5">
+                              All Modules (Proportional) • {examCfg.targetCount} MCQs • {examCfg.timeLimitMinutes} Mins • &gt;60% Pass
+                            </p>
+                          </div>
+                          {passed ? (
+                            <span className="px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-[10px] font-bold shrink-0">
+                              Passed ({certificateEligibility?.courseExamBestScore || 0}%)
+                            </span>
+                          ) : !unlocked ? (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-slate-200 dark:bg-slate-800 text-slate-600 dark:text-slate-400 text-[10px] font-bold shrink-0">
+                              <Lock className="w-3 h-3" />
+                              Locked
+                            </span>
+                          ) : null}
+                        </div>
+
+                        <button
+                          type="button"
+                          disabled={!unlocked}
+                          onClick={() => {
+                            const built = buildProportionalCourseExam(activeCourseId);
+                            setCourseExamQuestions(built.questions);
+                            setViewMode('course_exam');
+                          }}
+                          className="w-full inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-45 text-white text-xs font-bold cursor-pointer transition-colors"
+                        >
+                          <Award className="w-3.5 h-3.5" />
+                          <span>
+                            {passed
+                              ? 'Retake Final Course Exam'
+                              : unlocked
+                                ? 'Start Final Course Exam'
+                                : 'Complete ≥75% Passive & 100% Active to Unlock'}
+                          </span>
+                        </button>
+                      </div>
+                    );
+                  })()}
                 </div>
               )}
             </section>
-              </>
             )}
           </aside>
           )}
         </div>
       )}
 
-      {/* Persistent Notes Floating Pill in Full Video / Collapsed Sidebar Mode */}
-      {viewMode === 'lecture' && (isSidebarCollapsed || isVideoFullscreen) && (
-        <button
-          type="button"
-          data-testid="persistent-notes-pill"
-          onClick={() => setIsNotepadFloating(true)}
-          className="fixed bottom-6 right-6 z-[70] pointer-events-auto inline-flex items-center gap-2 px-4 py-2.5 rounded-full bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold shadow-xl shadow-indigo-600/30 cursor-pointer"
-        >
-          <FileText className="w-3.5 h-3.5" />
-          <span>Notes</span>
-        </button>
-      )}
+      {/* Single Unified Floating Notes Trigger (Full Video / Collapsed Sidebar, Hidden While Open or in Preview Mode) */}
+      {viewMode === 'lecture' &&
+        !isPreviewMode &&
+        (isSidebarCollapsed || isVideoFullscreen) &&
+        !isNotepadFloating &&
+        (() => {
+          const triggerBtn = (
+            <button
+              type="button"
+              data-testid="persistent-notes-pill"
+              data-unified-notepad-trigger="true"
+              onClick={() => setIsNotepadFloating(true)}
+              className="fixed bottom-6 right-6 z-[70] pointer-events-auto inline-flex items-center gap-2 px-4 py-2.5 rounded-full bg-indigo-600 hover:bg-indigo-500 text-white border border-indigo-400/40 text-xs font-bold shadow-xl shadow-indigo-600/30 transition-colors cursor-pointer"
+            >
+              <FileText className="w-3.5 h-3.5" />
+              <span>Notes</span>
+            </button>
+          );
+          const portalTarget =
+            typeof document !== 'undefined'
+              ? document.fullscreenElement ||
+                (isVideoFullscreen ? fullscreenRef.current : null) ||
+                document.body
+              : null;
+          return portalTarget ? createPortal(triggerBtn, portalTarget) : triggerBtn;
+        })()}
+      <CourseCompletionModal
+        isOpen={completionModalOpen}
+        onClose={() => setCompletionModalOpen(false)}
+        certificate={listUserCertificates(studentId || DEFAULT_STUDENT_ID).find(
+          (c) => (c.course_id || c.courseId) === activeCourseId && c.status !== 'revoked'
+        )}
+        initialView="celebration"
+        userId={studentId || DEFAULT_STUDENT_ID}
+      />
     </div>
   );
 }

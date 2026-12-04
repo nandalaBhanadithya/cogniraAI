@@ -91,6 +91,21 @@ export default function CohortStandingsCard({
       ? `${relativeDelta}% vs Cohort Avg`
       : 'On par with Cohort Avg';
 
+  const isConsistentLearner = safeStreak >= 2 || safeConsistency >= 20;
+  const studentScoreList = Array.isArray(attempts)
+    ? attempts
+        .filter((a) => !studentId || !a?.studentId || a.studentId === studentId)
+        .map((a) =>
+          Number(a?.scorePercentage ?? a?.score_percentage ?? a?.score_pct ?? a?.score ?? NaN)
+        )
+        .filter((n) => !Number.isNaN(n))
+    : [];
+  const avgScorePct =
+    studentScoreList.length > 0
+      ? Math.round(studentScoreList.reduce((s, x) => s + x, 0) / studentScoreList.length)
+      : safeBest;
+  const avgRatingOutOfTen = avgScorePct !== null ? (avgScorePct / 10).toFixed(1) : null;
+
   return (
     <div
       className={`lg:col-span-4 bg-white dark:bg-slate-900 border rounded-3xl p-6 flex flex-col justify-between gap-4 transition-all ${
@@ -108,12 +123,23 @@ export default function CohortStandingsCard({
             Personal Best & Benchmarks
           </h3>
         </div>
-        {unlocked21 && (
-          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-500/15 text-amber-600 dark:text-amber-300 border border-amber-400/50">
-            <Sparkles className="w-3 h-3" />
-            <span>21d+ Glow Unlocked</span>
-          </span>
-        )}
+        <div className="flex flex-wrap items-center justify-end gap-1.5">
+          {isConsistentLearner && (
+            <span
+              data-testid="consistent-learner-badge"
+              className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/15 text-emerald-600 dark:text-emerald-300 border border-emerald-500/30"
+            >
+              <Sparkles className="w-3 h-3" />
+              <span>Consistent Learner</span>
+            </span>
+          )}
+          {unlocked21 && (
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-500/15 text-amber-600 dark:text-amber-300 border border-amber-400/50">
+              <Sparkles className="w-3 h-3" />
+              <span>21d+ Glow Unlocked</span>
+            </span>
+          )}
+        </div>
       </div>
 
       <div className="space-y-2.5">
@@ -172,6 +198,17 @@ export default function CohortStandingsCard({
             {safeBest !== null ? `${safeBest}%` : '--'}
           </span>
         </div>
+
+        {avgRatingOutOfTen !== null && (
+          <div className="p-3 rounded-2xl bg-slate-50 dark:bg-slate-950/70 border border-slate-200 dark:border-slate-800 flex items-center justify-between">
+            <span className="text-[11px] font-semibold text-slate-600 dark:text-slate-400">
+              Course Avg Rating
+            </span>
+            <span className="text-xs font-extrabold text-indigo-600 dark:text-indigo-400">
+              {avgRatingOutOfTen} / 10
+            </span>
+          </div>
+        )}
 
         <div className="p-3 rounded-2xl bg-slate-50 dark:bg-slate-950/70 border border-slate-200 dark:border-slate-800 flex items-center justify-between">
           <div className="flex items-center space-x-2">
