@@ -90,6 +90,12 @@ export default function LectureEditorModal({
   const [uploadedVideoName, setUploadedVideoName] = useState('');
   const [autoGenerateVtt, setAutoGenerateVtt] = useState(false);
   const [isDraggingVideo, setIsDraggingVideo] = useState(false);
+  const [showAdvanced, setShowAdvanced] = useState(false);
+  const [customQText, setCustomQText] = useState('');
+  const [customOpts, setCustomOpts] = useState(['', '', '', '']);
+  const [customCorrectIdx, setCustomCorrectIdx] = useState(0);
+  const [customExplanation, setCustomExplanation] = useState('');
+  const [csvImportText, setCsvImportText] = useState('');
 
   useEffect(() => {
     setActiveTab(initialTab);
@@ -135,30 +141,40 @@ export default function LectureEditorModal({
     ? liveLecture.cached_mcqs.length
     : 0;
 
-  const handleRegenerateTranscript = async () => {
+  const handleRegenerateTranscript = async (overrideUrl = videoUrl, overrideTitle = title) => {
     setTranscribing(true);
     setTranscriptionStatus('processing');
-    const result = await transcribeVideoToVtt({
-      videoUrl,
-      lectureTitle: title,
-      existingNotes: notesText,
-    });
-    setTranscriptText(result.transcriptText || '');
-    setSubtitlesVtt(result.subtitlesVtt || '');
-    setTranscriptSegments(result.transcriptSegments || []);
-    setTranscriptionStatus(result.status || 'ready');
-    await updateLectureItem({
-      itemId: effectiveLectureId,
-      transcriptText: result.transcriptText || '',
-      subtitlesVtt: result.subtitlesVtt || '',
-      transcriptSegments: result.transcriptSegments || [],
-      transcriptionStatus: result.status || 'ready',
-      userRole,
-    });
-    setTranscribing(false);
-    syncFromStore();
-    setStatusMsg('Transcript & WebVTT subtitles generated.');
-    onSaved?.();
+    try {
+      const result = await transcribeVideoToVtt({
+        videoUrl: overrideUrl,
+        lectureTitle: overrideTitle,
+        existingNotes: notesText,
+      });
+      setTranscriptText(result.transcriptText || '');
+      setSubtitlesVtt(result.subtitlesVtt || '');
+      setTranscriptSegments(result.transcriptSegments || []);
+      setTranscriptionStatus(result.status || 'ready');
+      await updateLectureItem({
+        itemId: effectiveLectureId,
+        transcriptText: result.transcriptText || '',
+        subtitlesVtt: result.subtitlesVtt || '',
+        transcriptSegments: result.transcriptSegments || [],
+        transcriptionStatus: result.status || 'ready',
+        userRole,
+      });
+      syncFromStore();
+      setStatusMsg('Transcript & WebVTT subtitles generated.');
+      onSaved?.();
+    } catch {
+      setTranscriptionStatus('idle');
+      setStatusMsg('Unable to generate transcript right now.');
+    } finally {
+      setTranscribing(false);
+    }
+  };
+
+  const handleAutoTranscribe = async (overrideUrl = videoUrl, overrideTitle = title) => {
+    await handleRegenerateTranscript(overrideUrl, overrideTitle);
   };
 
   const handleVideoFileSelected = async (file) => {
@@ -172,14 +188,15 @@ export default function LectureEditorModal({
       typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function'
         ? URL.createObjectURL(file)
         : `local-video://${file.name}`;
+    const nextTitle = title.trim() || file.name.replace(/\.[^.]+$/, '');
     setVideoUrl(objectUrl);
     setUploadedVideoName(file.name);
     if (!title.trim()) {
-      setTitle(file.name.replace(/\.[^.]+$/, ''));
+      setTitle(nextTitle);
     }
     setStatusMsg(`Video ready: "${file.name}"`);
     if (autoGenerateVtt) {
-      await handleAutoTranscribe();
+      await handleAutoTranscribe(objectUrl, nextTitle);
     }
   };
 
@@ -286,7 +303,7 @@ export default function LectureEditorModal({
       topicIndex: pageBatches.map((b, idx) => ({
         sectionTitle: b.pageRange || `Section ${idx + 1}`,
         pageRef: b.pageRange || `Page ${idx + 1}`,
-        highlightSnippet: String(b.text || '').slice(0, 300),
+        highlightSnippet: String(b.text || '').slice(0, 600),
       })),
       pageCount: pageList.length || pageBatches.length || 1,
     });
@@ -366,13 +383,6 @@ export default function LectureEditorModal({
     onSaved?.();
   };
 
-  const [showAdvanced, setShowAdvanced] = useState(false);
-  const [customQText, setCustomQText] = useState('');
-  const [customOpts, setCustomOpts] = useState(['', '', '', '']);
-  const [customCorrectIdx, setCustomCorrectIdx] = useState(0);
-  const [customExplanation, setCustomExplanation] = useState('');
-  const [csvImportText, setCsvImportText] = useState('');
-
   const handleAddCustomMcq = async () => {
     const stem = customQText.trim();
     const opts = customOpts.map((o) => o.trim());
@@ -394,13 +404,14 @@ export default function LectureEditorModal({
     const next = [...existing, newMcq];
     await updateLectureItem({
       itemId: effectiveLectureId,
-      patch: { cached_mcqs: next },
+      cached_mcqs: next,
       userRole,
     });
     setCustomQText('');
     setCustomOpts(['', '', '', '']);
     setCustomCorrectIdx(0);
     setCustomExplanation('');
+    syncFromStore();
     setStatusMsg(`Added question! Total MCQs: ${next.length}`);
     onSaved?.();
   };
@@ -437,10 +448,11 @@ export default function LectureEditorModal({
     const next = [...existing, ...parsed];
     await updateLectureItem({
       itemId: effectiveLectureId,
-      patch: { cached_mcqs: next },
+      cached_mcqs: next,
       userRole,
     });
     setCsvImportText('');
+    syncFromStore();
     setStatusMsg(`Imported ${parsed.length} custom MCQs! Total: ${next.length}`);
     onSaved?.();
   };
@@ -928,7 +940,7 @@ export default function LectureEditorModal({
                     <button
                       type="button"
                       disabled={transcribing}
-                      onClick={handleRegenerateTranscript}
+                      onClick={() => handleRegenerateTranscript()}
                       className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-[11px] font-bold disabled:opacity-50 cursor-pointer"
                     >
                       <Sparkles className="w-3 h-3" />

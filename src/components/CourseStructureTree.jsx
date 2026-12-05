@@ -20,6 +20,15 @@ import ActionOverflowMenu from './ActionOverflowMenu';
 import { resolveVideoLink } from '../utils/videoLinkResolver';
 import { getCourseExamConfig } from '../services/courseExamSampler';
 
+function resolveLessonIndexCode(lecture, modIndex, lecIndex) {
+  const modNum = String(lecture?.moduleNumber || lecture?.modNumber || modIndex + 1).trim();
+  const explicitCode = String(lecture?.code || '').trim();
+  if (/^\d+\.\d+$/.test(explicitCode) && explicitCode.startsWith(`${modNum}.`)) {
+    return explicitCode;
+  }
+  return `${modNum}.${lecIndex + 1}`;
+}
+
 export default function CourseStructureTree({
   course,
   modules = [],
@@ -85,8 +94,9 @@ export default function CourseStructureTree({
         </p>
       ) : (
         <div className="space-y-4">
-          {modules.map((mod) => {
-            const lectures = mod.lectures || [];
+          {modules.map((mod, modIdx) => {
+            const lectures = Array.isArray(mod.lectures) ? mod.lectures : [];
+            const displayModNum = String(mod.number || modIdx + 1);
             return (
               <div
                 key={mod.id}
@@ -121,7 +131,7 @@ export default function CourseStructureTree({
                     <div className="flex items-center gap-2 min-w-0 flex-1">
                       <Folder className="w-4 h-4 text-amber-500 shrink-0" />
                       <span className="text-xs sm:text-sm font-extrabold text-slate-900 dark:text-slate-100 truncate">
-                        {mod.number}. {mod.title}
+                        {displayModNum}. {mod.title}
                       </span>
                     </div>
                   )}
@@ -212,8 +222,13 @@ export default function CourseStructureTree({
 
                 {/* Indented Tree Connector & Lesson Rows */}
                 <div className="ml-3 pl-4 border-l-2 border-slate-200 dark:border-slate-800 space-y-1.5">
-                  {lectures.map((it) => {
+                  {lectures.map((it, lecIdx) => {
                     const iid = it.id || it._id;
+                    const lessonCode = resolveLessonIndexCode(
+                      { ...it, moduleNumber: displayModNum },
+                      modIdx,
+                      lecIdx
+                    );
                     const mcqLen = (it.cached_mcqs || []).length;
                     const resolvedVid = resolveVideoLink(it.embedUrl || it.video_url || '');
                     const providerLabel =
@@ -242,7 +257,7 @@ export default function CourseStructureTree({
                           <div className="flex items-center gap-2 flex-wrap">
                             <span className="text-xs font-bold text-slate-900 dark:text-slate-100 truncate">
                               <span className="font-mono text-indigo-600 dark:text-indigo-400 mr-1.5">
-                                {it.code || `${mod.number}.1`}
+                                {lessonCode}
                               </span>
                               {it.title}
                             </span>

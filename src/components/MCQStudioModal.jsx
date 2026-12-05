@@ -29,7 +29,7 @@ const {
 } = dbClient;
 
 const getPdfFromVault =
-  dbClient.getPdfFromVault || dbClient.idbGetPdfVault || (async () => null);
+  dbClient.idbGetPdfVault || (async () => null);
 import { generateKnowledgeFromChunks } from '../services/mcqGenerator';
 import { chunkPdfPages } from '../services/quizEngine';
 import { computeQuestionsPerQuiz, MAX_QUIZ_ATTEMPTS } from '../services/quizSampler';

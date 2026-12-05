@@ -7,8 +7,11 @@ import {
   idbDeletePdfVault,
   getCachedMaterials,
   getPdfBinaryFromVault,
-  deleteDocumentCascade,
 } from './dbClient';
+
+function normalizeNewlines(str = '') {
+  return String(str || '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+}
 
 /**
  * Saves full binary, 1..N pages[], and chunks[] exclusively into IndexedDB (cognira_pdf_vault)
@@ -33,8 +36,13 @@ export async function savePdfToVault({
   if (!id) throw new Error('Missing PDF vault document id.');
   const normalizedPages = (Array.isArray(pages) ? pages : []).map((p, idx) => ({
     pageNumber: Number(p?.pageNumber || idx + 1),
-    text: typeof p?.text === 'string' ? p.text : String(p?.text || ''),
+    text: normalizeNewlines(typeof p?.text === 'string' ? p.text : String(p?.text || '')),
     headings: Array.isArray(p?.headings) ? p.headings : [],
+  }));
+  const normalizedChunks = (Array.isArray(chunks) ? chunks : []).map((ch, idx) => ({
+    ...ch,
+    chunkIndex: Number(ch?.chunkIndex ?? idx),
+    text: normalizeNewlines(typeof ch?.text === 'string' ? ch.text : String(ch?.text || '')),
   }));
   const totalPages = Math.max(1, normalizedPages.length || 1);
 
@@ -49,9 +57,9 @@ export async function savePdfToVault({
     lectureId,
     totalPages,
     storedPageCount: normalizedPages.length,
-    chunkCount: Array.isArray(chunks) ? chunks.length : 0,
+    chunkCount: normalizedChunks.length,
     pages: normalizedPages,
-    chunks: Array.isArray(chunks) ? chunks : [],
+    chunks: normalizedChunks,
     arrayBuffer: arrayBuffer || null,
     pdfBuffer: arrayBuffer || null,
     pdfBase64: pdfBase64 || null,
@@ -119,36 +127,43 @@ function cleanOrphanedPdfProgress(documentId) {
 }
 
 function isVaultRecordInvalid(mat, vaultRecord) {
-  const expectedTotal = Math.max(1, Number(mat?.totalPages || mat?.pageCount || vaultRecord?.totalPages || 1));
+  const expectedTotal = Math.max(
+    1,
+    Number(mat?.totalPages || mat?.pageCount || vaultRecord?.totalPages || 1)
+  );
 
-  // Only audit materials that claim to be stored PDFs/documents or have a vault record
-  const isStoredDoc =
+  // Only audit records that explicitly claim binary/vault storage or are marked invalid
+  const claimsBinaryVault =
     Boolean(mat?.hasBinary) ||
-    Number(mat?.storedPageCount || 0) > 0 ||
+    Boolean(mat?.pdfBase64) ||
+    Boolean(mat?.pdfBuffer) ||
     mat?.isValid === false ||
-    vaultRecord !== null;
+    vaultRecord?.isValid === false;
 
-  if (!isStoredDoc) return false;
+  if (!claimsBinaryVault) return false;
+  if (vaultRecord?.isValid === false || mat?.isValid === false) return true;
   if (!vaultRecord) return true;
-  if (vaultRecord.isValid === false || mat?.isValid === false) return true;
+
+  const hasBinaryOrHtml = Boolean(
+    vaultRecord.arrayBuffer ||
+      vaultRecord.pdfBuffer ||
+      vaultRecord.pdfBase64 ||
+      vaultRecord.pdfUrl ||
+      vaultRecord.htmlContent
+  );
+  const hasExtractedTextPages =
+    Array.isArray(vaultRecord.pages) &&
+    vaultRecord.pages.some((p) => String(p?.text || '').trim().length > 0);
+  const hasExtractedChunks =
+    Array.isArray(vaultRecord.chunks) &&
+    vaultRecord.chunks.some((c) => String(c?.text || '').trim().length > 0);
+
+  if (!hasBinaryOrHtml && !hasExtractedTextPages && !hasExtractedChunks) {
+    return true;
+  }
 
   const storedPages = Array.isArray(vaultRecord.pages) ? vaultRecord.pages : null;
-  if (storedPages) {
-    if (expectedTotal > 1 && storedPages.length < expectedTotal) {
-      return true;
-    }
-    if (storedPages.length > 0 && storedPages.every((p) => !String(p?.text || '').trim())) {
-      return true;
-    }
-  } else if (typeof vaultRecord.storedPageCount === 'number' && expectedTotal > 1 && vaultRecord.storedPageCount < expectedTotal) {
-    return true;
-  } else if (
-    expectedTotal > 1 &&
-    !vaultRecord.arrayBuffer &&
-    !vaultRecord.pdfBuffer &&
-    !vaultRecord.pdfBase64 &&
-    !vaultRecord.htmlContent
-  ) {
+  if (storedPages && expectedTotal > 1 && storedPages.length < expectedTotal && !hasBinaryOrHtml) {
     return true;
   }
 
@@ -157,8 +172,8 @@ function isVaultRecordInvalid(mat, vaultRecord) {
 
 /**
  * Startup Integrity Audit & Automatic Cleanup:
- * Cross-checks every PDF metadata entry against IndexedDB cognira_pdf_vault,
- * deletes broken/partial stubs, and strictly preserves complete valid PDFs.
+ * Cross-checks binary/flagged PDF entries against IndexedDB cognira_pdf_vault,
+ * deletes broken/corrupted vault entries, and strictly preserves valid PDFs and reference text.
  */
 export async function auditAndPurgeInvalidPdfs({ onPurged } = {}) {
   const materials = getCachedMaterials();
@@ -171,7 +186,6 @@ export async function auditAndPurgeInvalidPdfs({ onPurged } = {}) {
     const vaultRecord = await getPdfFromVault(id);
     if (isVaultRecordInvalid(mat, vaultRecord)) {
       await idbDeletePdfVault(id);
-      await deleteDocumentCascade({ documentId: id, userRole: 'teacher' });
       cleanOrphanedPdfProgress(id);
       purged.push({ id, title: mat.title || mat.filename || id });
     } else {

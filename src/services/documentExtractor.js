@@ -9,6 +9,8 @@ export const DEFAULT_CHUNK_OVERLAP_CHARS = 150;
 export function normalizeUnicodeAndLigatures(raw = '') {
   return String(raw || '')
     .replace(/\u0000/g, '')
+    .replace(/\r\n/g, '\n')
+    .replace(/\r/g, '\n')
     .replace(/\uFB00/g, 'ff')
     .replace(/\uFB01/g, 'fi')
     .replace(/\uFB02/g, 'fl')
@@ -18,10 +20,24 @@ export function normalizeUnicodeAndLigatures(raw = '') {
     .replace(/\uFB06/g, 'st');
 }
 
+function preserveLinesWithoutFlattening(rawText = '') {
+  const normalized = normalizeUnicodeAndLigatures(rawText);
+  if (!normalized.trim()) return '';
+  const stripped = stripBoilerplateText(normalized);
+  if (!stripped || !stripped.trim()) return normalized.replace(/\n+$/, '');
+  // If stripBoilerplateText collapsed newlines on multi-line text, keep normalized line structure
+  const origLines = normalized.split('\n').filter((l) => l.trim().length > 0);
+  const strippedLines = stripped.split('\n').filter((l) => l.trim().length > 0);
+  if (origLines.length > 2 && strippedLines.length <= 1) {
+    return normalized.replace(/\n+$/, '');
+  }
+  return stripped.replace(/\n+$/, '');
+}
+
 /**
  * Reconstruct clean reading order from PDF.js textContent items:
  * sort top-to-bottom by Y (transform[5]) within a 3px line tolerance,
- * then left-to-right by X (transform[4]).
+ * then left-to-right by X (transform[4]), preserving line breaks and indentation.
  */
 export function reconstructPageTextFromItems(items = []) {
   if (!Array.isArray(items) || items.length === 0) return { text: '', headings: [] };
@@ -37,7 +53,7 @@ export function reconstructPageTextFromItems(items = []) {
         height: Math.abs(Number(tr[3] || item?.height || 10)),
       };
     })
-    .filter((it) => it.str.length > 0);
+    .filter((it) => it.str.trim().length > 0);
 
   if (normalized.length === 0) return { text: '', headings: [] };
 
@@ -49,6 +65,7 @@ export function reconstructPageTextFromItems(items = []) {
     return a.x - b.x;
   });
 
+  const minX = Math.min(...normalized.map((it) => it.x));
   const lines = [];
   let currentLine = [];
   let currentY = normalized[0].y;
@@ -67,27 +84,43 @@ export function reconstructPageTextFromItems(items = []) {
   const headings = [];
   const lineTexts = lines.map((lineItems) => {
     lineItems.sort((a, b) => a.x - b.x);
+    const indentSpaces = Math.max(
+      0,
+      Math.min(16, Math.round((lineItems[0].x - minX) / 8))
+    );
+    const indentPrefix = ' '.repeat(indentSpaces);
+
     let lineOut = '';
     let prevEndX = null;
     for (const part of lineItems) {
       const txt = part.str;
-      if (prevEndX !== null && part.x - prevEndX > 4 && !lineOut.endsWith(' ') && !txt.startsWith(' ')) {
+      if (
+        prevEndX !== null &&
+        part.x - prevEndX > 4 &&
+        !lineOut.endsWith(' ') &&
+        !txt.startsWith(' ')
+      ) {
         lineOut += ' ';
       }
       lineOut += txt;
       prevEndX = part.x + txt.length * 4;
     }
-    const cleanLine = lineOut.replace(/[ \t]+/g, ' ').trim();
+
+    const collapsed = lineOut.replace(/[ \t]{2,}/g, ' ').trim();
     const maxHeight = Math.max(...lineItems.map((i) => i.height || 10));
-    if (cleanLine.length >= 3 && cleanLine.length <= 90 && maxHeight >= 13) {
-      headings.push(cleanLine);
+    if (collapsed.length >= 3 && collapsed.length <= 90 && maxHeight >= 13) {
+      headings.push(collapsed);
     }
-    return cleanLine;
+    return `${indentPrefix}${collapsed}`;
   });
 
-  const joined = lineTexts.filter(Boolean).join('\n').trim();
+  const joined = lineTexts
+    .filter((l) => l.trim().length > 0)
+    .join('\n')
+    .replace(/\n+$/, '');
+
   return {
-    text: stripBoilerplateText(joined) || joined,
+    text: preserveLinesWithoutFlattening(joined),
     headings,
   };
 }
@@ -109,7 +142,7 @@ export async function extractPdfLossless(file, { onProgress } = {}) {
   const pageCount = Math.max(0, Number(pdf.numPages || 0));
   const pages = [];
   let totalRawChars = 0;
-  let previewText = '';
+  let fullExtractedText = '';
 
   for (let pageNum = 1; pageNum <= pageCount; pageNum += 1) {
     const page = await pdf.getPage(pageNum);
@@ -122,8 +155,8 @@ export async function extractPdfLossless(file, { onProgress } = {}) {
     };
     pages.push(pageObj);
     totalRawChars += pageObj.text.length;
-    if (previewText.length < 6000 && pageObj.text) {
-      previewText += `[Page ${pageNum}] ${pageObj.text}\n\n`;
+    if (pageObj.text) {
+      fullExtractedText += `${fullExtractedText ? '\n\n' : ''}[Page ${pageNum}]\n${pageObj.text}`;
     }
     onProgress?.({
       pageNumber: pageNum,
@@ -132,17 +165,22 @@ export async function extractPdfLossless(file, { onProgress } = {}) {
     });
   }
 
-  const chunks = buildSemanticChunks(pages);
+  const hasText = totalRawChars > 0;
+  const chunks = hasText ? buildSemanticChunks(pages) : [];
   return {
     fileType: 'pdf',
     arrayBuffer,
-    text: previewText.trim(),
+    text: fullExtractedText.trim(),
     pages,
     chunks,
     pageCount,
     totalRawChars,
     extractedChars: totalRawChars,
     truncated: false,
+    extractionStatus: hasText ? 'extracted' : 'empty_text',
+    extractionError: hasText
+      ? ''
+      : 'No selectable text layer found in PDF; chunking skipped to prevent empty/summary fallback.',
   };
 }
 
@@ -173,8 +211,8 @@ async function inflateRawBytes(compressed) {
 }
 
 function paginateTextIntoPages(rawText, charsPerPage = 1800) {
-  const clean = normalizeUnicodeAndLigatures(rawText).replace(/\r\n/g, '\n').trim();
-  if (!clean) return [{ pageNumber: 1, text: '', headings: [] }];
+  const clean = normalizeUnicodeAndLigatures(rawText).replace(/\n+$/, '');
+  if (!clean.trim()) return [{ pageNumber: 1, text: '', headings: [] }];
 
   const pages = [];
   let cursor = 0;
@@ -186,8 +224,8 @@ function paginateTextIntoPages(rawText, charsPerPage = 1800) {
       const breakAt = nl > cursor + 400 ? nl : sp > cursor + 400 ? sp : end;
       end = breakAt;
     }
-    const slice = clean.slice(cursor, end).trim();
-    if (slice) {
+    const slice = clean.slice(cursor, end).replace(/^\n+|\n+$/g, '');
+    if (slice.trim()) {
       const headings = slice
         .split('\n')
         .map((l) => l.trim())
@@ -201,7 +239,7 @@ function paginateTextIntoPages(rawText, charsPerPage = 1800) {
     }
     cursor = Math.max(end + 1, cursor + 1);
   }
-  return pages.length > 0 ? pages : [{ pageNumber: 1, text: clean, headings: [] }];
+  return pages.length > 0 ? pages : [{ pageNumber: 1, text: clean.trim(), headings: [] }];
 }
 
 /**
@@ -247,7 +285,6 @@ export async function extractDocxLossless(file) {
     }
   }
 
-  // Fallback for mocked/plain test blobs where arrayBuffer is plain XML/text
   if (!xmlText) {
     xmlText = new TextDecoder().decode(bytes);
   }
@@ -260,23 +297,23 @@ export async function extractDocxLossless(file) {
       const line = runs
         .map((r) => r.replace(/<w:t[^>]*>/, '').replace(/<\/w:t>/, ''))
         .join('')
-        .trim();
-      if (line) paragraphs.push(line);
+        .replace(/\s+$/g, '');
+      if (line.trim()) paragraphs.push(line);
     }
   } else {
-    const stripped = xmlText.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+    const stripped = xmlText.replace(/<[^>]+>/g, ' ').replace(/[ \t]+/g, ' ').trim();
     if (stripped) paragraphs.push(stripped);
   }
 
-  const fullText = paragraphs.join('\n\n').trim();
+  const fullText = paragraphs.join('\n\n').replace(/\n+$/, '');
   const pages = paginateTextIntoPages(fullText, 1800);
-  const chunks = buildSemanticChunks(pages);
+  const chunks = fullText.trim() ? buildSemanticChunks(pages) : [];
   const htmlContent = paragraphs.map((p) => `<p>${p}</p>`).join('\n');
 
   return {
     fileType: 'docx',
     arrayBuffer,
-    text: fullText.slice(0, 6000),
+    text: fullText,
     htmlContent,
     pages,
     chunks,
@@ -284,31 +321,33 @@ export async function extractDocxLossless(file) {
     totalRawChars: fullText.length,
     extractedChars: fullText.length,
     truncated: false,
+    extractionStatus: fullText.trim() ? 'extracted' : 'empty_text',
   };
 }
 
 export async function extractTextDocumentLossless(file, fileType = 'txt') {
   const raw = await file.text();
-  const clean = normalizeUnicodeAndLigatures(raw).trim();
+  const clean = normalizeUnicodeAndLigatures(raw).replace(/\n+$/, '');
   const pages = paginateTextIntoPages(clean, 1800);
-  const chunks = buildSemanticChunks(pages);
+  const chunks = clean.trim() ? buildSemanticChunks(pages) : [];
   return {
     fileType,
     arrayBuffer: await file.arrayBuffer(),
-    text: clean.slice(0, 6000),
+    text: clean,
     pages,
     chunks,
     pageCount: pages.length,
     totalRawChars: clean.length,
     extractedChars: clean.length,
     truncated: false,
+    extractionStatus: clean.trim() ? 'extracted' : 'empty_text',
   };
 }
 
 /**
  * Overlapping Semantic Chunker:
  * Partitions extracted pages into { chunkIndex, pageNumber, startPage, endPage, pageRef, heading, text, tokenEstimate }
- * with 150-char overlap across boundaries so zero sentences are lost.
+ * with overlap across boundaries while preserving line breaks and indentation.
  */
 export function buildSemanticChunks(
   pages = [],
@@ -320,13 +359,13 @@ export function buildSemanticChunks(
   const validPages = (Array.isArray(pages) ? pages : [])
     .map((p, idx) => ({
       pageNumber: Number(p.pageNumber || idx + 1),
-      text: normalizeUnicodeAndLigatures(p.text || '').trim(),
+      text: normalizeUnicodeAndLigatures(p.text || '').replace(/\n+$/, ''),
       heading:
         (Array.isArray(p.headings) && p.headings[0]) ||
         p.heading ||
         `Page ${Number(p.pageNumber || idx + 1)}`,
     }))
-    .filter((p) => p.text.length > 0);
+    .filter((p) => p.text.trim().length > 0);
 
   if (validPages.length === 0) return [];
 
@@ -337,8 +376,8 @@ export function buildSemanticChunks(
   let currentHeading = validPages[0].heading;
 
   const flushChunk = () => {
-    const trimmed = bufferText.trim();
-    if (!trimmed) return;
+    const trimmed = bufferText.replace(/\n+$/, '');
+    if (!trimmed.trim()) return;
     const chunkIndex = chunks.length;
     chunks.push({
       chunkIndex,
@@ -360,8 +399,8 @@ export function buildSemanticChunks(
 
     if (bufferText && bufferText.length + page.text.length + 2 > targetChars) {
       flushChunk();
-      const tail = overlapChars > 0 ? bufferText.slice(-overlapChars).trim() : '';
-      bufferText = tail ? `${tail}\n${page.text}` : page.text;
+      const tail = overlapChars > 0 ? bufferText.slice(-overlapChars).replace(/^\n+|\n+$/g, '') : '';
+      bufferText = tail.trim() ? `${tail}\n${page.text}` : page.text;
       startPage = page.pageNumber;
       endPage = page.pageNumber;
       currentHeading = page.heading;

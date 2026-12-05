@@ -54,6 +54,10 @@ export default function PDFReferenceReader({
 
   const cleanTitle = sanitizeStudyText(title) || title || 'Reference Material';
 
+  useEffect(() => {
+    setActivePage((prev) => Math.min(safeTotal, Math.max(1, prev)));
+  }, [safeTotal]);
+
   // Hybrid PDF loader: IndexedDB O(1) cache first, then HTTPS fetch + local IndexedDB caching
   useEffect(() => {
     if (!pdfId) {
@@ -107,6 +111,13 @@ export default function PDFReferenceReader({
 
   useEffect(() => {
     let active = true;
+    getPdfPageProgress(pdfId, safeTotal, userId)
+      .then((prog) => {
+        if (!active) return;
+        const pages = Array.isArray(prog?.readPages) ? prog.readPages : [];
+        if (pages.length > 0) setReadPages(pages);
+      })
+      .catch(() => {});
     markPdfPageRead(pdfId, activePage, safeTotal, userId)
       .then((prog) => {
         if (!active) return;
@@ -317,7 +328,7 @@ export default function PDFReferenceReader({
               </div>
 
               <div className="space-y-4">
-                <p className="text-slate-700 dark:text-slate-300 leading-relaxed">
+                <p className="whitespace-pre-wrap text-slate-700 dark:text-slate-300 leading-relaxed">
                   {activeConcept?.summary ||
                     'Structured concept summary extracted for distraction-free reading.'}
                 </p>
@@ -329,7 +340,9 @@ export default function PDFReferenceReader({
                     </p>
                     <ul className="list-disc pl-5 space-y-1.5 text-xs sm:text-sm text-slate-700 dark:text-slate-300">
                       {activeConcept.keyConcepts.map((kc, idx) => (
-                        <li key={idx}>{sanitizeStudyText(kc)}</li>
+                        <li key={idx} className="whitespace-pre-wrap">
+                          {sanitizeStudyText(kc)}
+                        </li>
                       ))}
                     </ul>
                   </div>

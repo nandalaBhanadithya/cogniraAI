@@ -88,6 +88,23 @@ function formatSecs(sec = 0) {
   return `${String(m).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
 }
 
+function loadTheaterPlaylistSnapshot(playlistId, studentId) {
+  const sid = studentId || DEFAULT_STUDENT_ID;
+  const assigned = listAssignedPlaylistsForStudent(sid);
+  const full = listTeacherPlaylists();
+  const hasMatch =
+    playlistId &&
+    (assigned?.playlists || []).some((p) => String(p?.id || p?._id) === String(playlistId));
+  if (hasMatch || (assigned?.playlists?.length || 0) > 0) {
+    const items =
+      (assigned?.items?.length || 0) > 0 ? assigned.items : full?.items || [];
+    const modules =
+      (assigned?.modules?.length || 0) > 0 ? assigned.modules : full?.modules || [];
+    return { ...assigned, items, modules };
+  }
+  return full;
+}
+
 export default function PlaylistTheater({
   playlistId = null,
   initialItemId = null,
@@ -96,35 +113,34 @@ export default function PlaylistTheater({
   isPreviewMode = false,
   theme = 'dark',
 }) {
-  const [playlistData] = useState(() => {
-    const assigned = listAssignedPlaylistsForStudent(studentId || DEFAULT_STUDENT_ID);
-    const full = listTeacherPlaylists();
-    const hasMatch =
-      playlistId &&
-      (assigned?.playlists || []).some((p) => (p?.id || p?._id) === playlistId);
-    if (hasMatch || (assigned?.playlists?.length || 0) > 0) {
-      // Merge any items from full store matching playlistId in case localStorage had older IDs
-      const items =
-        (assigned?.items?.length || 0) > 0 ? assigned.items : full?.items || [];
-      const modules =
-        (assigned?.modules?.length || 0) > 0 ? assigned.modules : full?.modules || [];
-      return { ...assigned, items, modules };
-    }
-    return full;
-  });
+  const [playlistData, setPlaylistData] = useState(() =>
+    loadTheaterPlaylistSnapshot(playlistId, studentId)
+  );
   const [progressMap, setProgressMap] = useState(() =>
     getStudentLessonProgress(studentId || DEFAULT_STUDENT_ID)
   );
   const [materials] = useState(() => getCachedMaterials() || []);
 
+  useEffect(() => {
+    const sid = studentId || DEFAULT_STUDENT_ID;
+    const syncSnapshot = () => {
+      setPlaylistData(loadTheaterPlaylistSnapshot(playlistId, sid));
+      setProgressMap(getStudentLessonProgress(sid));
+    };
+    syncSnapshot();
+    window.addEventListener('cognira-playlist-updated', syncSnapshot);
+    return () => window.removeEventListener('cognira-playlist-updated', syncSnapshot);
+  }, [playlistId, studentId]);
+
   const playlists = Array.isArray(playlistData?.playlists) ? playlistData.playlists : [];
   const activePlaylist =
-    playlists.find((p) => (p?.id || p?._id) === playlistId) ||
+    playlists.find((p) => String(p?.id || p?._id) === String(playlistId)) ||
     playlists[0] || { title: 'Course Theater' };
+  const activePlaylistIdKey = String(activePlaylist?.id || activePlaylist?._id || '');
   const items = (Array.isArray(playlistData?.items) ? playlistData.items : []).filter(
     (it) =>
-      !activePlaylist?.id ||
-      (it?.playlist_id || it?.playlistId) === (activePlaylist?.id || activePlaylist?._id)
+      !activePlaylistIdKey ||
+      String(it?.playlist_id || it?.playlistId || it?.courseId || '') === activePlaylistIdKey
   );
   const itemChunks = Array.isArray(playlistData?.itemChunks) ? playlistData.itemChunks : [];
 
@@ -141,6 +157,10 @@ export default function PlaylistTheater({
 
   const activeCourseId = activePlaylist?.id || activePlaylist?._id || playlistId || 'general';
   const courseModules = normalizeCourseModules(activeCourseId, playlistData);
+  const totalModuleLectures = courseModules.reduce(
+    (sum, mod) => sum + (Array.isArray(mod?.lectures) ? mod.lectures.length : 0),
+    0
+  );
   const activeItem = items.find((it) => (it?.id || it?._id) === activeItemId) || items[0] || null;
   const activeVideoId = activeItem?.id || activeItem?._id || 'default-video';
 
@@ -183,6 +203,8 @@ export default function PlaylistTheater({
   const [courseExamQuestions, setCourseExamQuestions] = useState([]);
   const durationSecs = 600;
 
+  const resolvedStudentName = getCurrentSession()?.name || 'Student';
+
   const certificateEligibility = React.useMemo(() => {
     if (isPreviewMode || !activeCourseId) return null;
     return evaluateCertificateEligibility(studentId || DEFAULT_STUDENT_ID, activeCourseId);
@@ -193,7 +215,7 @@ export default function PlaylistTheater({
     const sid = studentId || DEFAULT_STUDENT_ID;
     issueCertificateIfEligible({
       userId: sid,
-      studentName: 'Student',
+      studentName: resolvedStudentName,
       courseId: activeCourseId,
       courseName: activePlaylist?.title || certificateEligibility.courseTitle,
     }).then((res) => {
@@ -202,7 +224,14 @@ export default function PlaylistTheater({
         setCompletionModalOpen(true);
       }
     });
-  }, [isPreviewMode, activeCourseId, studentId, certificateEligibility, activePlaylist?.title]);
+  }, [
+    isPreviewMode,
+    activeCourseId,
+    studentId,
+    certificateEligibility,
+    activePlaylist?.title,
+    resolvedStudentName,
+  ]);
 
   useEffect(() => {
     const onFullscreenChange = () => {
@@ -782,7 +811,7 @@ export default function PlaylistTheater({
                       assignmentId: activeAssignment.id,
                       courseId: activeCourseId,
                       studentId: studentId || DEFAULT_STUDENT_ID,
-                      studentName: 'Student',
+                      studentName: resolvedStudentName,
                       submissionMode: activeAssignment.submissionMode,
                       content: assignmentDraft,
                       fileName: assignmentFileName,
@@ -1143,7 +1172,6 @@ export default function PlaylistTheater({
               const session = getCurrentSession();
               const resolvedStudentCode =
                 session?.studentCode || getStudentCodeForUser(effectiveStudentId) || '';
-              const resolvedStudentName = session?.name || 'Student';
               const policy = getCourseDoubtPolicy(activeCourseId);
               const messages = listDoubtMessages({
                 courseId: activeCourseId,
@@ -1455,7 +1483,7 @@ export default function PlaylistTheater({
             <section className="bg-white dark:bg-slate-900/90 border border-slate-200 dark:border-slate-800 text-slate-900 dark:text-slate-100 rounded-3xl p-5 space-y-3 flex-1">
               <h2 className="text-sm font-bold text-slate-900 dark:text-slate-100">Lecture Curriculum</h2>
 
-              {items.length === 0 ? (
+              {items.length === 0 && totalModuleLectures === 0 ? (
                 <p className="text-xs text-slate-400">No lectures in this course yet.</p>
               ) : (
                 <div className="space-y-3">

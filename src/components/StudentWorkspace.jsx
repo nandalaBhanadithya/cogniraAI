@@ -224,7 +224,7 @@ export default function StudentWorkspace({
     } catch {
       setLessonProgress({});
     }
-  }, []);
+  }, [studentId, onSavedNotesHydrated]);
 
   useEffect(() => {
     if (!requestedView?.tab) return;
@@ -382,15 +382,30 @@ export default function StudentWorkspace({
       setMaterials(getCachedMaterials());
       setActivityTick((t) => t + 1);
     };
+    const onPlaylistSync = () => {
+      try {
+        const playlistRes = listAssignedPlaylistsForStudent(sid);
+        const playlistsList = Array.isArray(playlistRes?.playlists) ? playlistRes.playlists : [];
+        const itemsList = Array.isArray(playlistRes?.items) ? playlistRes.items : [];
+        const chunksList = Array.isArray(playlistRes?.itemChunks) ? playlistRes.itemChunks : [];
+        setAssignedPlaylistData({ playlists: playlistsList, items: itemsList, itemChunks: chunksList });
+        setLessonProgress(getStudentLessonProgress(sid));
+      } catch {
+        // ignore
+      }
+      setActivityTick((t) => t + 1);
+    };
     window.addEventListener('cognira-activity-updated', onActivity);
     window.addEventListener('cognira-pdf-progress-updated', onActivity);
     window.addEventListener('cognira-materials-updated', onMaterialsSync);
     window.addEventListener('cognira-quiz-telemetry-updated', onTelemetrySync);
+    window.addEventListener('cognira-playlist-updated', onPlaylistSync);
     return () => {
       window.removeEventListener('cognira-activity-updated', onActivity);
       window.removeEventListener('cognira-pdf-progress-updated', onActivity);
       window.removeEventListener('cognira-materials-updated', onMaterialsSync);
       window.removeEventListener('cognira-quiz-telemetry-updated', onTelemetrySync);
+      window.removeEventListener('cognira-playlist-updated', onPlaylistSync);
     };
   }, [studentId]);
 
@@ -727,7 +742,7 @@ export default function StudentWorkspace({
       setPastAttempts((prev) => [savedAtt.data, ...prev]);
       isSubmittingRef.current = false;
     },
-    [activeQuiz, activeExamQuestions, quizAnswers]
+    [activeQuiz, activeExamQuestions, quizAnswers, studentId]
   );
 
   // --- Start Fullscreen Exam (Draws 6 Unique Stratified Questions) ---
@@ -1561,7 +1576,7 @@ export default function StudentWorkspace({
           onBack={handleExitExamToRevision}
           onRetake={() => handleStartExam(activeQuiz)}
           onCompleted={() => {
-            setAttempts(getCachedQuizAttempts(studentId || DEFAULT_STUDENT_ID));
+            setPastAttempts(getCachedQuizAttempts(studentId || DEFAULT_STUDENT_ID));
             setFlashcards(getCachedFlashcards(studentId || DEFAULT_STUDENT_ID));
           }}
         />

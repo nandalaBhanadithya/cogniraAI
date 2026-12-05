@@ -31,3 +31,4 @@ uploads/
 *.njsproj
 *.sln
 *.sw?
+.aider*

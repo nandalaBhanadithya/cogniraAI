@@ -1,5 +1,5 @@
 // src/components/TeacherAssignmentHub.jsx
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import {
   UserPlus,
   BookOpen,
@@ -26,18 +26,29 @@ import {
 } from '../services/assignmentService';
 import { getCachedMaterials, getCachedQuizAttempts } from '../services/dbClient';
 
+const getId = (obj) => String(obj?.id || obj?._id || '');
+const getCourseRef = (obj) =>
+  String(obj?.playlist_id || obj?.playlistId || obj?.courseId || '');
+
+function matchesStudentAlias(a, b) {
+  if (!a || !b) return false;
+  if (a === b) return true;
+  const alexIds = new Set(['usr-student-alex', 'student-alex-liu-2026']);
+  return alexIds.has(a) && alexIds.has(b);
+}
+
 export default function TeacherAssignmentHub({
   userRole = 'teacher',
   teacherName = 'Dr. Aris Thorne',
 }) {
-  const [playlistStore] = useState(() => listTeacherPlaylists());
-  const [materials] = useState(() => getCachedMaterials());
-  const courses = playlistStore?.playlists || [];
-  const allItems = playlistStore?.items || [];
-  const allChunks = playlistStore?.itemChunks || [];
+  const [playlistStore, setPlaylistStore] = useState(() => listTeacherPlaylists());
+  const [materials, setMaterials] = useState(() => getCachedMaterials());
+  const courses = Array.isArray(playlistStore?.playlists) ? playlistStore.playlists : [];
+  const allItems = Array.isArray(playlistStore?.items) ? playlistStore.items : [];
+  const allChunks = Array.isArray(playlistStore?.itemChunks) ? playlistStore.itemChunks : [];
 
   const [selectedCourseId, setSelectedCourseId] = useState(
-    () => courses[0]?.id || courses[0]?._id || ''
+    () => getId(courses[0]) || ''
   );
   const [assignments, setAssignments] = useState([]);
   const [enrollmentRequests, setEnrollmentRequests] = useState([]);
@@ -47,7 +58,11 @@ export default function TeacherAssignmentHub({
   const [unassignConfirmTarget, setUnassignConfirmTarget] = useState(null);
   const [toast, setToast] = useState('');
 
-  const refreshHub = async () => {
+  const refreshHub = useCallback(async () => {
+    const latestStore = listTeacherPlaylists();
+    setPlaylistStore(latestStore);
+    setMaterials(getCachedMaterials());
+
     const [asgList, activeStudents, reqList] = await Promise.all([
       listCourseAssignments(),
       listActiveStudents(),
@@ -60,20 +75,35 @@ export default function TeacherAssignmentHub({
       map[s.id] = s;
     });
     setStudentsById(map);
-  };
+  }, []);
 
   useEffect(() => {
     refreshHub();
-  }, []);
+    const onStoreChange = () => {
+      setPlaylistStore(listTeacherPlaylists());
+      setMaterials(getCachedMaterials());
+    };
+    window.addEventListener('cognira-playlist-updated', onStoreChange);
+    return () => window.removeEventListener('cognira-playlist-updated', onStoreChange);
+  }, [refreshHub]);
+
+  useEffect(() => {
+    if (!selectedCourseId && courses.length > 0) {
+      setSelectedCourseId(getId(courses[0]));
+    }
+  }, [courses, selectedCourseId]);
 
   const showToast = (msg) => {
     setToast(msg);
     setTimeout(() => setToast(''), 3000);
   };
 
-  const courseRosterAssignments = assignments.filter((a) => a.courseId === selectedCourseId);
+  const activeCourseKey = String(selectedCourseId || '');
+  const courseRosterAssignments = assignments.filter(
+    (a) => String(a.courseId || '') === activeCourseKey
+  );
   const selectedCourseItems = allItems.filter(
-    (it) => (it.playlist_id || it.playlistId) === selectedCourseId
+    (it) => getCourseRef(it) === activeCourseKey
   );
 
   const handleConfirmUnassign = async () => {
@@ -115,7 +145,7 @@ export default function TeacherAssignmentHub({
             <button
               type="button"
               onClick={() => {
-                setModalCourseId(selectedCourseId || courses[0]?.id || '');
+                setModalCourseId(selectedCourseId || getId(courses[0]) || '');
                 setAssignModalOpen(true);
               }}
               className="shrink-0 inline-flex items-center gap-2 px-4 py-2.5 rounded-2xl bg-indigo-500 hover:bg-indigo-600 text-white text-xs font-bold transition-colors cursor-pointer"
@@ -128,12 +158,12 @@ export default function TeacherAssignmentHub({
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           {courses.map((c) => {
-            const cId = c.id || c._id;
-            const cItems = allItems.filter((it) => (it.playlist_id || it.playlistId) === cId);
-            const cItemIds = new Set(cItems.map((it) => it.id || it._id));
-            const cChunks = allChunks.filter((ch) => cItemIds.has(ch.playlist_item_id));
-            const assignedCount = assignments.filter((a) => a.courseId === cId).length;
-            const isSelected = selectedCourseId === cId;
+            const cId = getId(c);
+            const cItems = allItems.filter((it) => getCourseRef(it) === cId);
+            const cItemIds = new Set(cItems.map((it) => getId(it)));
+            const cChunks = allChunks.filter((ch) => cItemIds.has(String(ch.playlist_item_id || '')));
+            const assignedCount = assignments.filter((a) => String(a.courseId || '') === cId).length;
+            const isSelected = activeCourseKey === cId;
 
             return (
               <div
@@ -207,7 +237,8 @@ export default function TeacherAssignmentHub({
               >
                 <div>
                   <p className="font-bold text-slate-900 dark:text-slate-100">
-                    {req.studentName} <span className="text-slate-400 font-normal">({req.studentEmail})</span>
+                    {req.studentName}{' '}
+                    <span className="text-slate-400 font-normal">({req.studentEmail})</span>
                   </p>
                   <p className="text-indigo-500 dark:text-indigo-400 font-semibold">
                     Requested Course: {req.courseTitle}
@@ -257,7 +288,7 @@ export default function TeacherAssignmentHub({
             </p>
           </div>
           <span className="text-xs font-bold text-indigo-500 dark:text-indigo-400">
-            {courses.find((c) => (c.id || c._id) === selectedCourseId)?.title || 'Selected Course'} •{' '}
+            {courses.find((c) => getId(c) === activeCourseKey)?.title || 'Selected Course'} •{' '}
             {courseRosterAssignments.length} Student{courseRosterAssignments.length === 1 ? '' : 's'}
           </span>
         </div>
@@ -284,15 +315,22 @@ export default function TeacherAssignmentHub({
                 </tr>
               ) : (
                 courseRosterAssignments.map((asg) => {
-                  const stu = studentsById[asg.studentId] || {
+                  const matchedEntry = Object.entries(studentsById).find(([sid]) =>
+                    matchesStudentAlias(sid, asg.studentId)
+                  );
+                  const stu = matchedEntry?.[1] || {
                     id: asg.studentId,
-                    name: asg.studentId === 'usr-student-alex' ? 'Alex Liu' : asg.studentId,
-                    email: asg.studentId === 'usr-student-alex' ? 'alex.liu@cognira.ai' : 'student@cognira.ai',
+                    name: matchesStudentAlias('usr-student-alex', asg.studentId)
+                      ? 'Alex Liu'
+                      : asg.studentId,
+                    email: matchesStudentAlias('usr-student-alex', asg.studentId)
+                      ? 'alex.liu@cognira.ai'
+                      : 'student@cognira.ai',
                   };
                   const lpMap = getStudentLessonProgress(asg.studentId);
                   const totalLessons = selectedCourseItems.length || 1;
                   const completedLessons = selectedCourseItems.filter(
-                    (it) => lpMap[it.id || it._id]?.video_completed
+                    (it) => lpMap[getId(it)]?.video_completed
                   ).length;
                   const lessonPct = Math.round((completedLessons / totalLessons) * 100);
 
