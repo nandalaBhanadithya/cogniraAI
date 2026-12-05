@@ -53,6 +53,7 @@ import {
 } from '../services/quizEngine';
 import {
   listTeacherPlaylists,
+  hydratePlaylistsFromCloud,
   createPlaylist,
   addPlaylistItem,
   attachExistingPdfToLecture,
@@ -121,7 +122,7 @@ export default function TeacherStudio({
   const [teacherCerts, setTeacherCerts] = useState(() => listAllCertificates());
   const [sigDrafts, setSigDrafts] = useState({});
 
-  const [activeTab, setActiveTab] = useState('courses'); // 'courses' | 'quizzes' | 'pdfs' | 'doubts' | 'certificates' | 'assignments' | 'radar'
+  const [activeTab, setActiveTab] = useState('courses');
   const [selectedCourseId, setSelectedCourseId] = useState(null);
   const [courseSearch, setCourseSearch] = useState('');
   const [uploadModalOpen, setUploadModalOpen] = useState(false);
@@ -132,7 +133,7 @@ export default function TeacherStudio({
   const [newCourseCoverUrl, setNewCourseCoverUrl] = useState('');
 
   const [isDragging, setIsDragging] = useState(false);
-  const [uploadStage, setUploadStage] = useState('idle'); // 'idle' | 'uploading' | 'processing' | 'done'
+  const [uploadStage, setUploadStage] = useState('idle');
   const [currentFile, setCurrentFile] = useState(null);
   const [generatedAiResult, setGeneratedAiResult] = useState(null);
   const [guardrailAlert, setGuardrailAlert] = useState(null);
@@ -144,12 +145,10 @@ export default function TeacherStudio({
   const [persistedQuizzes, setPersistedQuizzes] = useState(() => getCachedQuizzesWithMaterials());
   const [materials, setMaterials] = useState(() => getCachedMaterials());
 
-  // Unified Course & Enrollment State
   const [playlistStore, setPlaylistStore] = useState(() => listTeacherPlaylists());
   const [assignments, setAssignments] = useState([]);
   const [activeStudents, setActiveStudents] = useState([]);
 
-  // Add Lecture & Main Module quick form state
   const [addLectureCourseId, setAddLectureCourseId] = useState(null);
   const [addLectureModuleId, setAddLectureModuleId] = useState(null);
   const [lectureCode, setLectureCode] = useState('1.3');
@@ -160,12 +159,10 @@ export default function TeacherStudio({
   const [renamingModuleId, setRenamingModuleId] = useState(null);
   const [renameModuleTitle, setRenameModuleTitle] = useState('');
 
-  // Course-scoped Upload PDF targets
   const [uploadCourseId, setUploadCourseId] = useState('');
   const [uploadModuleId, setUploadModuleId] = useState('');
   const [uploadLectureId, setUploadLectureId] = useState('');
 
-  // Drawers & Modals
   const [drawerState, setDrawerState] = useState({
     isOpen: false,
     course: null,
@@ -223,7 +220,6 @@ export default function TeacherStudio({
   const [renameMatDraft, setRenameMatDraft] = useState('');
   const [linkTargetByMat, setLinkTargetByMat] = useState({});
 
-  // Dual-Confirmation Delete Modal State
   const [deleteTarget, setDeleteTarget] = useState(null);
   const [deleteConfirmChecked, setDeleteConfirmChecked] = useState(false);
   const [deleteConfirmText, setDeleteConfirmText] = useState('');
@@ -245,6 +241,7 @@ export default function TeacherStudio({
   }, []);
 
   const refreshWorkspaceData = async () => {
+    await hydratePlaylistsFromCloud().catch(() => null);
     setPlaylistStore(listTeacherPlaylists());
     setMaterials(getCachedMaterials());
     const [qzRes, asgList, stuList] = await Promise.all([
@@ -520,7 +517,6 @@ export default function TeacherStudio({
       getEntityId(playlistStore?.playlists?.[0]) ||
       null;
 
-    // Stage 1: Save Exact Intact PDF FIRST so students have immediate access
     const matRes = await saveCourseMaterial({
       documentId,
       title: titleClean,
@@ -562,7 +558,6 @@ export default function TeacherStudio({
       }
     }
 
-    // Stage 3: Generate High-Yield Flashcards & MCQs Across Every Chunk
     setBankProgress({ batch: 1, totalBatches: Math.max(1, Math.ceil(chunks.length / 3)), count: 0 });
     const knowledge = await generateKnowledgeFromChunks({
       chunks,
@@ -689,41 +684,6 @@ export default function TeacherStudio({
     setTimeout(() => setToastMessage(null), 3500);
   };
 
-  const handleAddLectureSubmit = async (e, courseId) => {
-    e.preventDefault();
-    if (!lectureTitle.trim()) return;
-    await addPlaylistItem({
-      playlistId: courseId,
-      moduleId: addLectureModuleId || null,
-      code: lectureCode.trim() || undefined,
-      title: lectureTitle.trim(),
-      videoUrl: lectureVideoUrl.trim(),
-      userRole,
-    });
-    setAddLectureCourseId(null);
-    setAddLectureModuleId(null);
-    setLectureTitle('');
-    setLectureVideoUrl('');
-    setPlaylistStore(listTeacherPlaylists());
-    setToastMessage(`Added sub-lecture "${lectureTitle.trim()}".`);
-    setTimeout(() => setToastMessage(null), 3500);
-  };
-
-  const handleAddModuleSubmit = async (e, courseId) => {
-    e.preventDefault();
-    if (!newModuleTitle.trim()) return;
-    await createMainModule({
-      playlistId: courseId,
-      title: newModuleTitle.trim(),
-      userRole,
-    });
-    setAddModuleCourseId(null);
-    setNewModuleTitle('');
-    setPlaylistStore(listTeacherPlaylists());
-    setToastMessage(`Added Main Module "${newModuleTitle.trim()}".`);
-    setTimeout(() => setToastMessage(null), 3500);
-  };
-
   const playlists = Array.isArray(playlistStore?.playlists) ? playlistStore.playlists : [];
   const allItems = Array.isArray(playlistStore?.items) ? playlistStore.items : [];
   const activeStudentById = new Map(activeStudents.map((s) => [s.id, s]));
@@ -799,8 +759,8 @@ export default function TeacherStudio({
 
       {/* Unified Course & Material Manager */}
       <div className="bg-white dark:bg-slate-900 rounded-3xl p-6 border border-slate-200 dark:border-slate-800 space-y-5">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-slate-200 dark:border-slate-800">
-          <div>
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 pb-4 border-b border-slate-200 dark:border-slate-800">
+          <div className="min-w-0">
             <h2 className="text-base sm:text-lg font-extrabold text-slate-900 dark:text-slate-100">
               Course &amp; Material Manager
             </h2>
@@ -809,11 +769,11 @@ export default function TeacherStudio({
             </p>
           </div>
 
-          <div className="inline-flex flex-wrap p-1 rounded-2xl bg-slate-100 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 self-start">
+          <div className="inline-flex items-center gap-1 p-1 rounded-2xl bg-slate-100 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 overflow-x-auto max-w-full shrink-0">
             <button
               type="button"
               onClick={() => setActiveTab('courses')}
-              className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition-colors cursor-pointer ${
+              className={`px-3 py-1.5 rounded-xl text-xs font-bold whitespace-nowrap transition-colors cursor-pointer ${
                 activeTab === 'courses'
                   ? 'bg-indigo-600 text-white shadow-sm'
                   : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
@@ -824,7 +784,7 @@ export default function TeacherStudio({
             <button
               type="button"
               onClick={() => setActiveTab('quizzes')}
-              className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition-colors cursor-pointer ${
+              className={`px-3 py-1.5 rounded-xl text-xs font-bold whitespace-nowrap transition-colors cursor-pointer ${
                 activeTab === 'quizzes'
                   ? 'bg-indigo-600 text-white shadow-sm'
                   : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
@@ -835,7 +795,7 @@ export default function TeacherStudio({
             <button
               type="button"
               onClick={() => setActiveTab('pdfs')}
-              className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition-colors cursor-pointer ${
+              className={`px-3 py-1.5 rounded-xl text-xs font-bold whitespace-nowrap transition-colors cursor-pointer ${
                 activeTab === 'pdfs'
                   ? 'bg-indigo-600 text-white shadow-sm'
                   : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
@@ -849,7 +809,7 @@ export default function TeacherStudio({
                 setDoubtVersion((v) => v + 1);
                 setActiveTab('doubts');
               }}
-              className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition-colors cursor-pointer ${
+              className={`px-3 py-1.5 rounded-xl text-xs font-bold whitespace-nowrap transition-colors cursor-pointer ${
                 activeTab === 'doubts'
                   ? 'bg-indigo-600 text-white shadow-sm'
                   : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
@@ -863,7 +823,7 @@ export default function TeacherStudio({
                 setTeacherCerts(listAllCertificates());
                 setActiveTab('certificates');
               }}
-              className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition-colors cursor-pointer ${
+              className={`px-3 py-1.5 rounded-xl text-xs font-bold whitespace-nowrap transition-colors cursor-pointer ${
                 activeTab === 'certificates'
                   ? 'bg-indigo-600 text-white shadow-sm'
                   : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
@@ -877,7 +837,7 @@ export default function TeacherStudio({
                 setSubmissionVersion((v) => v + 1);
                 setActiveTab('assignments');
               }}
-              className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition-colors cursor-pointer ${
+              className={`px-3 py-1.5 rounded-xl text-xs font-bold whitespace-nowrap transition-colors cursor-pointer ${
                 activeTab === 'assignments'
                   ? 'bg-indigo-600 text-white shadow-sm'
                   : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
@@ -888,7 +848,7 @@ export default function TeacherStudio({
             <button
               type="button"
               onClick={() => setActiveTab('radar')}
-              className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition-colors cursor-pointer ${
+              className={`px-3 py-1.5 rounded-xl text-xs font-bold whitespace-nowrap transition-colors cursor-pointer ${
                 activeTab === 'radar'
                   ? 'bg-indigo-600 text-white shadow-sm'
                   : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
@@ -930,7 +890,7 @@ export default function TeacherStudio({
                   className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold shadow-sm shadow-indigo-500/20 transition-colors cursor-pointer self-start sm:self-auto"
                 >
                   <Plus className="w-3.5 h-3.5" />
-                  <span>+ Create New Course</span>
+                  <span>Create New Course</span>
                 </button>
               )}
             </div>
@@ -942,7 +902,7 @@ export default function TeacherStudio({
                 </p>
                 <p className="text-xs text-slate-500 dark:text-slate-400">
                   {playlists.length === 0
-                    ? 'Click "+ Create New Course" to build your first course.'
+                    ? 'Click "Create New Course" to build your first course.'
                     : 'Try clearing the search filter.'}
                 </p>
               </div>
@@ -2445,7 +2405,6 @@ export default function TeacherStudio({
         </div>
       )}
 
-      {/* Course Management Drawer */}
       <CourseManagementDrawer
         isOpen={drawerState.isOpen}
         onClose={() => setDrawerState((prev) => ({ ...prev, isOpen: false }))}
@@ -2455,7 +2414,6 @@ export default function TeacherStudio({
         onAssignmentsChanged={refreshWorkspaceData}
       />
 
-      {/* Published Content Editor */}
       <PublishedContentEditor
         isOpen={editorState.isOpen}
         onClose={() => setEditorState((prev) => ({ ...prev, isOpen: false }))}
@@ -2468,7 +2426,6 @@ export default function TeacherStudio({
         onSaved={refreshWorkspaceData}
       />
 
-      {/* Dual-Confirmation Delete Modal */}
       {deleteTarget && isTeacher && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/65 backdrop-blur-xs">
           <div className="bg-white dark:bg-slate-900 rounded-3xl max-w-md w-full p-6 border border-rose-200 dark:border-rose-800 shadow-2xl space-y-4">
@@ -2529,7 +2486,6 @@ export default function TeacherStudio({
         </div>
       )}
 
-      {/* Focused Edit / Add Lesson Slide-Over Drawer */}
       <EditLessonDrawer
         isOpen={editLessonDrawerState.isOpen}
         onClose={() => setEditLessonDrawerState((prev) => ({ ...prev, isOpen: false }))}
@@ -2568,7 +2524,6 @@ export default function TeacherStudio({
         }}
       />
 
-      {/* Unified Hook-Safe MCQ Studio & Manual Quiz Builder */}
       <MCQStudioModal
         isOpen={mcqStudioState.isOpen}
         onClose={() => setMcqStudioState((prev) => ({ ...prev, isOpen: false }))}
@@ -2580,7 +2535,6 @@ export default function TeacherStudio({
         }}
       />
 
-      {/* Teacher Course Exam Studio Modal */}
       <CourseExamModal
         isOpen={courseExamModalState.isOpen}
         onClose={() => setCourseExamModalState({ isOpen: false, course: null })}
@@ -2592,7 +2546,6 @@ export default function TeacherStudio({
         }}
       />
 
-      {/* Clean Tabbed Add Video Modal */}
       <VideoUploadModal
         isOpen={videoUploadModalState.isOpen}
         onClose={() => setVideoUploadModalState((prev) => ({ ...prev, isOpen: false }))}
@@ -2609,7 +2562,6 @@ export default function TeacherStudio({
         }}
       />
 
-      {/* Per-Lecture Editor & Notes-to-MCQ Generator */}
       <LectureEditorModal
         isOpen={lectureEditorState.isOpen}
         onClose={() => setLectureEditorState((prev) => ({ ...prev, isOpen: false }))}
@@ -2652,7 +2604,6 @@ export default function TeacherStudio({
         }}
       />
 
-      {/* Teacher Student-View Preview Modal */}
       <LecturePreviewModal
         isOpen={lecturePreviewState.isOpen}
         onClose={() => setLecturePreviewState((prev) => ({ ...prev, isOpen: false }))}

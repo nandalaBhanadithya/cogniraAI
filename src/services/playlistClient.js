@@ -15,6 +15,7 @@ import {
 
 const PLAYLIST_STORAGE_KEY = 'cogniraai_playlists_v1';
 const DB_FALLBACK_STORAGE_KEY = 'cogniraai_db_fallback_v2';
+const DB_GATEWAY_URL = '/.netlify/functions/db-gateway';
 
 export const DEMO_STUDENTS = [
   { id: 'student-alex-liu-2026', name: 'Alex Liu', cohort: 'Fall 2026' },
@@ -22,10 +23,24 @@ export const DEMO_STUDENTS = [
   { id: 'student-liam-chen-2026', name: 'Liam Chen', cohort: 'Spring 2027' },
 ];
 
-/**
- * Normalizes Google Drive share links, YouTube URLs, and direct MP4/WebM URLs for embedded playback.
- * Returns { type: 'iframe' | 'video' | 'none', embedUrl: string, provider: 'gdrive' | 'youtube' | 'direct' | 'none' }.
- */
+function safeGetStorage(key) {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return null;
+    return window.localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function safeSetStorage(key, value) {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    window.localStorage.setItem(key, value);
+  } catch {
+    // ignore storage quota or privacy mode errors
+  }
+}
+
 export function getEmbedVideoUrl(rawUrl) {
   const resolved = resolveVideoLink(rawUrl);
   if (!resolved.valid) {
@@ -124,6 +139,7 @@ function getInitialPlaylistStore() {
         created_at: new Date().toISOString(),
       },
     ],
+    modules: [],
     items: [
       {
         _id: itemId1,
@@ -265,10 +281,10 @@ function getInitialPlaylistStore() {
 
 function readPlaylistStore() {
   try {
-    const raw = localStorage.getItem(PLAYLIST_STORAGE_KEY);
+    const raw = safeGetStorage(PLAYLIST_STORAGE_KEY);
     if (!raw) {
       const seeded = getInitialPlaylistStore();
-      localStorage.setItem(PLAYLIST_STORAGE_KEY, JSON.stringify(seeded));
+      safeSetStorage(PLAYLIST_STORAGE_KEY, JSON.stringify(seeded));
       return seeded;
     }
     return JSON.parse(raw);
@@ -277,15 +293,104 @@ function readPlaylistStore() {
   }
 }
 
-function writePlaylistStore(store) {
-  try {
-    localStorage.setItem(PLAYLIST_STORAGE_KEY, JSON.stringify(store));
-  } catch {
-    // ignore quota errors
-  }
-  if (typeof window !== 'undefined') {
+function writePlaylistStore(store, { emitEvent = true } = {}) {
+  safeSetStorage(PLAYLIST_STORAGE_KEY, JSON.stringify(store));
+  if (emitEvent && typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
     window.dispatchEvent(new CustomEvent('cognira-playlist-updated'));
   }
+}
+
+async function postPlaylistApi(path, body, userRole = 'teacher') {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return null;
+  try {
+    const res = await fetch(path, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-user-role': userRole,
+      },
+      body: JSON.stringify({ ...body, userRole }),
+    });
+    if (!res.ok) return null;
+    const data = await res.json().catch(() => null);
+    return data?.configured ? data : null;
+  } catch {
+    return null;
+  }
+}
+
+async function postGatewayPlaylistAction(payload) {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return null;
+  try {
+    const res = await fetch(DB_GATEWAY_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) return null;
+    const data = await res.json().catch(() => null);
+    return data?.configured ? data : null;
+  } catch {
+    return null;
+  }
+}
+
+function mergeRemoteStoreIntoLocal(remoteData) {
+  if (!remoteData) return readPlaylistStore();
+  const local = readPlaylistStore();
+  const next = {
+    ...local,
+    ...(Array.isArray(remoteData.playlists) && remoteData.playlists.length > 0
+      ? { playlists: remoteData.playlists }
+      : {}),
+    ...(Array.isArray(remoteData.modules) && remoteData.modules.length > 0
+      ? { modules: remoteData.modules }
+      : {}),
+    ...(Array.isArray(remoteData.items) && remoteData.items.length > 0
+      ? { items: remoteData.items }
+      : {}),
+    ...(Array.isArray(remoteData.itemChunks) && remoteData.itemChunks.length > 0
+      ? { itemChunks: remoteData.itemChunks }
+      : {}),
+    ...(Array.isArray(remoteData.assignments) && remoteData.assignments.length > 0
+      ? { assignments: remoteData.assignments }
+      : {}),
+  };
+  writePlaylistStore(next, { emitEvent: false });
+  return next;
+}
+
+export async function hydratePlaylistsFromCloud(studentId = null) {
+  const remoteGw = await postGatewayPlaylistAction({ action: 'get_playlist_store' });
+  if (remoteGw?.playlists?.length) {
+    return mergeRemoteStoreIntoLocal(remoteGw);
+  }
+  try {
+    const query = studentId ? `?student_id=${encodeURIComponent(studentId)}` : '';
+    const res = await fetch(`/api/playlists${query}`, { method: 'GET' });
+    if (res.ok) {
+      const data = await res.json().catch(() => null);
+      if (data?.configured && data?.playlists?.length) {
+        return mergeRemoteStoreIntoLocal(data);
+      }
+    }
+  } catch {
+    // ignore network errors
+  }
+  return readPlaylistStore();
+}
+
+export async function syncPlaylistStoreToCloud(userRole = 'teacher') {
+  const store = readPlaylistStore();
+  const remote = await postGatewayPlaylistAction({
+    action: 'sync_playlist_store',
+    store,
+  });
+  if (remote?.playlists?.length) {
+    return mergeRemoteStoreIntoLocal(remote);
+  }
+  await postPlaylistApi('/api/playlists/sync', store, userRole);
+  return store;
 }
 
 function getCourseIdSet(course, courseId) {
@@ -306,11 +411,6 @@ function getStudentAliasIds(studentId) {
   return aliases;
 }
 
-/**
- * Canonical lecture normalizer:
- * Maps legacy `pdfChunks`, `itemChunks`, `attached_pdf_title`, and `attachedPdfs`
- * into `{ id, courseId, code, title, videoUrl, summary, attachedPdfs, lectureNotes, mcqBank }`.
- */
 export function normalizeLectureRecord(rawItem, allItemChunks = [], materials = []) {
   if (!rawItem) return null;
   const itemId = rawItem.id || rawItem._id;
@@ -410,9 +510,6 @@ export function getLectureById(lectureId) {
   return normalizeLectureRecord(raw, store.itemChunks || [], materials);
 }
 
-/**
- * Pure helper: generates 4-5 high-retention MCQs strictly grounded in lesson video_metadata + attached PDF chunks.
- */
 export function generateGroundedLessonMcqsFallback({ item, attachedChunks = [] }) {
   const meta = item?.video_metadata || {};
   const lessonTitle = meta.title || item?.title || 'Lesson Module';
@@ -451,9 +548,6 @@ export function generateGroundedLessonMcqsFallback({ item, attachedChunks = [] }
   }));
 }
 
-/**
- * Pure helper: grades lesson MCQ submission. Active Completion requires strictly > 60%.
- */
 export function gradeLessonQuiz({ mcqs = [], answers = {} }) {
   let correct = 0;
   const weakConcepts = [];
@@ -481,8 +575,6 @@ export function gradeLessonQuiz({ mcqs = [], answers = {} }) {
   };
 }
 
-// --- API + LocalStorage Operations ---
-
 export async function getDocumentChunks({ documentId, userRole = 'teacher' }) {
   if (userRole !== 'teacher') {
     return { error: 'Forbidden: Teacher role required.', status: 403, chunks: [] };
@@ -503,7 +595,7 @@ export async function getDocumentChunks({ documentId, userRole = 'teacher' }) {
   }
 
   try {
-    const raw = localStorage.getItem(DB_FALLBACK_STORAGE_KEY);
+    const raw = safeGetStorage(DB_FALLBACK_STORAGE_KEY);
     if (raw) {
       const db = JSON.parse(raw);
       const storedChunks = (db.documentChunks || []).filter((c) => c.document_id === documentId);
@@ -664,12 +756,14 @@ export async function createMainModule({
   const mod = {
     id,
     playlistId,
+    playlist_id: playlistId,
     number: nextNum,
     title: String(title || `Module ${nextNum}`).trim(),
     orderIndex: existing.length + 1,
   };
   store.modules = [...(store.modules || []), mod];
   writePlaylistStore(store);
+  await postPlaylistApi(`/api/playlists/${encodeURIComponent(playlistId)}/modules`, mod, userRole);
   return { module: mod };
 }
 
@@ -696,6 +790,10 @@ export async function renameMainModule({
     return m;
   });
   writePlaylistStore(store);
+  const pid = String(updated?.playlistId || updated?.playlist_id || '');
+  if (pid && updated) {
+    await postPlaylistApi(`/api/playlists/${encodeURIComponent(pid)}/modules`, updated, userRole);
+  }
   return { module: updated };
 }
 
@@ -704,9 +802,18 @@ export async function deleteMainModule({ moduleId, userRole = 'teacher' }) {
     return { error: 'Forbidden: Teacher role required.', status: 403 };
   }
   const store = readPlaylistStore();
+  const target = (store.modules || []).find((m) => m.id === moduleId);
+  const pid = String(target?.playlistId || target?.playlist_id || '');
   store.modules = (store.modules || []).filter((m) => m.id !== moduleId);
   store.items = (store.items || []).filter((it) => it.moduleId !== moduleId);
   writePlaylistStore(store);
+  if (pid) {
+    await postPlaylistApi(
+      `/api/playlists/${encodeURIComponent(pid)}/modules`,
+      { action: 'delete', moduleId },
+      userRole
+    );
+  }
   return { ok: true, deletedModuleId: moduleId };
 }
 
@@ -746,12 +853,7 @@ export async function createPlaylist({
   store.playlists = [playlist, ...(store.playlists || [])];
   writePlaylistStore(store);
 
-  fetch('/api/playlists', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'x-user-role': userRole },
-    body: JSON.stringify({ ...playlist, userRole }),
-  }).catch(() => {});
-
+  await postPlaylistApi('/api/playlists', playlist, userRole);
   return { playlist };
 }
 
@@ -790,6 +892,7 @@ export async function addPlaylistItem({
       {
         id: targetMod.id,
         playlistId,
+        playlist_id: playlistId,
         number: targetMod.number || '1',
         title: targetMod.title || 'Introduction',
         orderIndex: targetMod.orderIndex || 1,
@@ -847,15 +950,11 @@ export async function addPlaylistItem({
   store.itemChunks = [...(store.itemChunks || []), ...chunkLinks];
   writePlaylistStore(store);
 
-  fetch(`/api/playlists/${encodeURIComponent(playlistId)}/items`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'x-user-role': userRole },
-    body: JSON.stringify({
-      ...item,
-      selected_chunks: chunkLinks,
-      userRole,
-    }),
-  }).catch(() => {});
+  await postPlaylistApi(
+    `/api/playlists/${encodeURIComponent(playlistId)}/items`,
+    { ...item, selected_chunks: chunkLinks },
+    userRole
+  );
 
   return { item, chunkLinks };
 }
@@ -867,15 +966,17 @@ export async function updatePlaylistItemVideo({ itemId, videoUrl, userRole = 'te
   const normalizedUrl = getEmbedVideoUrl(videoUrl).embedUrl;
   const store = readPlaylistStore();
   store.items = (store.items || []).map((it) =>
-    (it.id || it._id) === itemId ? { ...it, video_url: normalizedUrl } : it
+    (it.id || it._id) === itemId
+      ? { ...it, video_url: normalizedUrl, embedUrl: normalizedUrl }
+      : it
   );
   writePlaylistStore(store);
 
-  fetch(`/api/playlists/items/${encodeURIComponent(itemId)}/update-video`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'x-user-role': userRole },
-    body: JSON.stringify({ video_url: normalizedUrl, userRole }),
-  }).catch(() => {});
+  await postPlaylistApi(
+    `/api/playlists/items/${encodeURIComponent(itemId)}/update-video`,
+    { video_url: normalizedUrl },
+    userRole
+  );
 
   return { video_url: normalizedUrl };
 }
@@ -901,11 +1002,11 @@ export async function assignPlaylistToStudents({
   store.assignments = [...remaining, ...newAssignments];
   writePlaylistStore(store);
 
-  fetch(`/api/playlists/${encodeURIComponent(playlistId)}/assign`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'x-user-role': userRole },
-    body: JSON.stringify({ student_ids: studentIds, userRole }),
-  }).catch(() => {});
+  await postPlaylistApi(
+    `/api/playlists/${encodeURIComponent(playlistId)}/assign`,
+    { student_ids: studentIds },
+    userRole
+  );
 
   return { assigned: studentIds };
 }
@@ -1062,12 +1163,14 @@ export async function updatePlaylistDetails({
   coverImageUrl = null,
   items = null,
   linkedMaterialIds = null,
+  userRole = 'teacher',
 }) {
   const store = readPlaylistStore();
+  let updatedCourse = null;
   store.playlists = (store.playlists || []).map((p) => {
     const pid = p.id || p._id;
     if (pid !== playlistId) return p;
-    return {
+    updatedCourse = {
       ...p,
       title: String(title || p.title).trim() || p.title,
       description: description ?? p.description,
@@ -1077,6 +1180,7 @@ export async function updatePlaylistDetails({
         : {}),
       ...(Array.isArray(linkedMaterialIds) ? { linkedMaterialIds } : {}),
     };
+    return updatedCourse;
   });
 
   if (Array.isArray(items)) {
@@ -1093,6 +1197,17 @@ export async function updatePlaylistDetails({
   }
 
   writePlaylistStore(store);
+  await postPlaylistApi(
+    `/api/playlists/${encodeURIComponent(playlistId)}/update`,
+    {
+      title: updatedCourse?.title ?? title,
+      description: updatedCourse?.description ?? description,
+      courseCode: updatedCourse?.courseCode ?? courseCode,
+      coverImageUrl: updatedCourse?.coverImageUrl ?? coverImageUrl,
+      linkedMaterialIds: updatedCourse?.linkedMaterialIds ?? linkedMaterialIds,
+    },
+    userRole
+  );
   return { ok: true, store };
 }
 
@@ -1117,6 +1232,11 @@ export async function deletePlaylist({ playlistId, userRole = 'teacher' }) {
     (c) => !removedItemIds.has(c.playlist_item_id)
   );
   writePlaylistStore(store);
+  await postPlaylistApi(
+    `/api/playlists/${encodeURIComponent(playlistId)}`,
+    { action: 'delete' },
+    userRole
+  );
   return { ok: true, deletedPlaylistId: playlistId };
 }
 
@@ -1147,7 +1267,7 @@ export function getStudentCourseCompletionMetrics({ studentId, courseId }) {
 
   let weakConcepts = [];
   try {
-    const raw = localStorage.getItem(DB_FALLBACK_STORAGE_KEY);
+    const raw = safeGetStorage(DB_FALLBACK_STORAGE_KEY);
     if (raw) {
       const parsed = JSON.parse(raw);
       const studentAttempts = (parsed?.attempts || []).filter(
@@ -1268,6 +1388,16 @@ export async function updateLectureItem({
   }
 
   writePlaylistStore(store);
+  if (updatedItem) {
+    await postPlaylistApi(
+      `/api/playlists/items/${encodeURIComponent(itemId)}/update`,
+      {
+        ...updatedItem,
+        ...(Array.isArray(attachedChunks) ? { attachedChunks } : {}),
+      },
+      userRole
+    );
+  }
   return { ok: true, item: updatedItem };
 }
 
@@ -1281,6 +1411,11 @@ export async function deleteLectureItem({ itemId, userRole = 'teacher' }) {
     (c) => c.playlist_item_id !== itemId
   );
   writePlaylistStore(store);
+  await postPlaylistApi(
+    `/api/playlists/items/${encodeURIComponent(itemId)}/update`,
+    { action: 'delete' },
+    userRole
+  );
   await deleteDocumentCascade({ documentId: itemId, userRole }).catch(() => {});
   return { ok: true };
 }
@@ -1498,7 +1633,7 @@ export function sampleSixUniqueLectureMcqs({ itemId, studentId = 'default', pool
   const storageKey = `cognira_seen_mcqs_${studentId}_${itemId}`;
   let seenIds = [];
   try {
-    const raw = localStorage.getItem(storageKey);
+    const raw = safeGetStorage(storageKey);
     seenIds = raw ? JSON.parse(raw) : [];
     if (!Array.isArray(seenIds)) seenIds = [];
   } catch {
@@ -1514,11 +1649,7 @@ export function sampleSixUniqueLectureMcqs({ itemId, studentId = 'default', pool
 
   const picked = unseen.slice(0, 6);
   const nextSeen = Array.from(new Set([...seenIds, ...picked.map((q) => q.id)]));
-  try {
-    localStorage.setItem(storageKey, JSON.stringify(nextSeen));
-  } catch {
-    // ignore storage errors
-  }
+  safeSetStorage(storageKey, JSON.stringify(nextSeen));
 
   return picked.map((q) => ({
     ...q,
@@ -1563,6 +1694,7 @@ export async function attachExistingPdfToLecture({ itemId, material, userRole = 
   );
   store.itemChunks = [...remainingChunks, ...topicChunks];
 
+  let updatedLecture = null;
   store.items = (store.items || []).map((it) => {
     if ((it.id || it._id) !== itemId) return it;
     const prevPdfs = Array.isArray(it.attachedPdfs) ? it.attachedPdfs : [];
@@ -1574,15 +1706,28 @@ export async function attachExistingPdfToLecture({ itemId, material, userRole = 
       chunks: topicChunks,
     };
     const filteredPdfs = prevPdfs.filter((p) => p.id !== matId);
-    return {
+    updatedLecture = {
       ...it,
       attached_pdf_id: matId,
       attached_pdf_title: material.title,
       attachedPdfs: [...filteredPdfs, nextPdf],
     };
+    return updatedLecture;
   });
 
   writePlaylistStore(store);
+  if (updatedLecture) {
+    await postPlaylistApi(
+      `/api/playlists/items/${encodeURIComponent(itemId)}/update`,
+      {
+        attached_pdf_id: updatedLecture.attached_pdf_id,
+        attached_pdf_title: updatedLecture.attached_pdf_title,
+        attachedPdfs: updatedLecture.attachedPdfs,
+        attachedChunks: topicChunks,
+      },
+      userRole
+    );
+  }
   return { ok: true, lecture: getLectureById(itemId) };
 }
 
@@ -1594,20 +1739,34 @@ export async function detachPdfFromLecture({ itemId, pdfId, userRole = 'teacher'
   store.itemChunks = (store.itemChunks || []).filter(
     (c) => !(c.playlist_item_id === itemId && (!pdfId || c.document_id === pdfId))
   );
+  let updatedLecture = null;
   store.items = (store.items || []).map((it) => {
     if ((it.id || it._id) !== itemId) return it;
     const nextPdfs = (Array.isArray(it.attachedPdfs) ? it.attachedPdfs : []).filter(
       (p) => pdfId && p.id !== pdfId
     );
-    return {
+    updatedLecture = {
       ...it,
       attachedPdfs: nextPdfs,
       attached_pdf_id: nextPdfs[0]?.id || '',
       attached_pdf_title: nextPdfs[0]?.title || '',
       pdfChunks: [],
     };
+    return updatedLecture;
   });
   writePlaylistStore(store);
+  if (updatedLecture) {
+    await postPlaylistApi(
+      `/api/playlists/items/${encodeURIComponent(itemId)}/update`,
+      {
+        attachedPdfs: updatedLecture.attachedPdfs,
+        attached_pdf_id: updatedLecture.attached_pdf_id,
+        attached_pdf_title: updatedLecture.attached_pdf_title,
+        attachedChunks: [],
+      },
+      userRole
+    );
+  }
   return { ok: true, lecture: getLectureById(itemId) };
 }
 
@@ -1630,10 +1789,17 @@ export async function updateModuleUnlockRule({
       : {}),
   };
 
-  store.modules = (store.modules || []).map((m) =>
-    (m.id || m._id) === moduleId ? { ...m, unlockRule: normalizedRule } : m
-  );
+  let updatedMod = null;
+  store.modules = (store.modules || []).map((m) => {
+    if ((m.id || m._id) !== moduleId) return m;
+    updatedMod = { ...m, unlockRule: normalizedRule };
+    return updatedMod;
+  });
   writePlaylistStore(store);
+  const pid = String(updatedMod?.playlistId || updatedMod?.playlist_id || '');
+  if (pid && updatedMod) {
+    await postPlaylistApi(`/api/playlists/${encodeURIComponent(pid)}/modules`, updatedMod, userRole);
+  }
   return { ok: true, unlockRule: normalizedRule };
 }
 

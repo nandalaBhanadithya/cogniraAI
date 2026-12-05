@@ -26,6 +26,16 @@ function getRequesterRole(req, body = null) {
   return String(headerRole || bodyRole || '').toLowerCase().trim();
 }
 
+function getStudentAliasSet(studentId) {
+  const clean = String(studentId || '').trim();
+  const aliases = new Set(clean ? [clean] : []);
+  if (clean === 'usr-student-alex' || clean === 'student-alex-liu-2026') {
+    aliases.add('usr-student-alex');
+    aliases.add('student-alex-liu-2026');
+  }
+  return aliases;
+}
+
 function normalizeDriveUrl(rawUrl = '') {
   const trimmed = String(rawUrl || '').trim();
   if (!trimmed) return '';
@@ -42,7 +52,7 @@ export default async (req) => {
       status: 204,
       headers: {
         'Access-Control-Allow-Origin': '*',
-        'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+        'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
         'Access-Control-Allow-Headers': 'Content-Type, x-user-role',
       },
     });
@@ -50,19 +60,18 @@ export default async (req) => {
 
   const url = new URL(req.url);
   const parts = url.pathname.split('/').filter(Boolean);
-  // Normalize paths after 'playlists'
   const plIdx = parts.indexOf('playlists');
   const subParts = plIdx >= 0 ? parts.slice(plIdx + 1) : parts;
 
   let body = null;
-  if (req.method === 'POST') {
+  if (req.method !== 'GET') {
     try {
       body = await req.json();
     } catch {
-      return Response.json({ error: 'Invalid JSON payload' }, { status: 400 });
+      body = {};
     }
     const role = getRequesterRole(req, body);
-    if (role !== 'teacher') {
+    if (role !== 'teacher' && role !== 'admin' && role !== 'co_admin') {
       return Response.json(
         { error: 'Forbidden: Teacher role required.' },
         { status: 403 }
@@ -83,30 +92,75 @@ export default async (req) => {
   }
 
   const playlistsCol = db.collection('playlists');
+  const modulesCol = db.collection('playlist_modules');
   const itemsCol = db.collection('playlist_items');
   const itemChunksCol = db.collection('playlist_item_chunks');
   const assignmentsCol = db.collection('playlist_assignments');
+  const enrollmentsCol = db.collection('enrollments');
   const docChunksCol = db.collection('document_chunks');
 
   // GET /api/playlists
   if (req.method === 'GET') {
-    const studentId = url.searchParams.get('student_id');
+    const studentId = url.searchParams.get('student_id') || url.searchParams.get('studentId');
     let playlists = await playlistsCol.find({}).sort({ created_at: -1 }).toArray();
-    const assignments = await assignmentsCol.find({}).toArray();
+    const [legacyAssignments, modernEnrollments] = await Promise.all([
+      assignmentsCol.find({}).toArray(),
+      enrollmentsCol.find({}).toArray(),
+    ]);
+
+    const mergedAssignmentsMap = new Map();
+    for (const a of legacyAssignments) {
+      const pid = String(a.playlist_id || a.playlistId || a.courseId || '');
+      const sid = String(a.student_id || a.studentId || '');
+      if (pid && sid) {
+        mergedAssignmentsMap.set(`${pid}::${sid}`, {
+          _id: `${pid}_${sid}`,
+          id: `${pid}_${sid}`,
+          playlist_id: pid,
+          student_id: sid,
+          assigned_by: a.assigned_by || a.assignedBy || 'teacher',
+          assigned_at: a.assigned_at || a.assignedAt || new Date().toISOString(),
+        });
+      }
+    }
+    for (const e of modernEnrollments) {
+      const pid = String(e.courseId || e.playlist_id || e.playlistId || '');
+      const sid = String(e.studentId || e.student_id || '');
+      if (pid && sid) {
+        mergedAssignmentsMap.set(`${pid}::${sid}`, {
+          _id: `${pid}_${sid}`,
+          id: `${pid}_${sid}`,
+          playlist_id: pid,
+          student_id: sid,
+          assigned_by: e.assignedBy || e.assigned_by || 'teacher',
+          assigned_at: e.assignedAt || e.assigned_at || new Date().toISOString(),
+        });
+      }
+    }
+    const assignments = Array.from(mergedAssignmentsMap.values());
 
     if (studentId) {
+      const aliases = getStudentAliasSet(studentId);
       const assignedIds = new Set(
-        assignments.filter((a) => a.student_id === studentId).map((a) => a.playlist_id)
+        assignments
+          .filter((a) => aliases.has(String(a.student_id || '')))
+          .map((a) => String(a.playlist_id || ''))
       );
-      playlists = playlists.filter((p) => assignedIds.has(p.id || p._id));
+      playlists = playlists.filter((p) => assignedIds.has(String(p.id || p._id)));
     }
 
-    const playlistIds = playlists.map((p) => p.id || p._id);
-    const items = await itemsCol
-      .find({ playlist_id: { $in: playlistIds } })
-      .sort({ order_index: 1 })
-      .toArray();
-    const itemIds = items.map((it) => it.id || it._id);
+    const playlistIds = playlists.map((p) => String(p.id || p._id));
+    const [modules, items] = await Promise.all([
+      modulesCol
+        .find({ $or: [{ playlistId: { $in: playlistIds } }, { playlist_id: { $in: playlistIds } }] })
+        .sort({ orderIndex: 1 })
+        .toArray(),
+      itemsCol
+        .find({ $or: [{ playlist_id: { $in: playlistIds } }, { playlistId: { $in: playlistIds } }] })
+        .sort({ order_index: 1 })
+        .toArray(),
+    ]);
+    const itemIds = items.map((it) => String(it.id || it._id));
     const itemChunks = await itemChunksCol
       .find({ playlist_item_id: { $in: itemIds } })
       .toArray();
@@ -114,64 +168,202 @@ export default async (req) => {
     return Response.json({
       configured: true,
       playlists,
+      modules,
       items,
       itemChunks,
       assignments,
     });
   }
 
-  // All POST playlist management endpoints require teacher role
-  if (req.method === 'POST') {
-    const role = getRequesterRole(req, body);
-    if (role !== 'teacher') {
-      return Response.json(
-        { error: 'Forbidden: Teacher role required.' },
-        { status: 403 }
-      );
+  // POST / PUT / PATCH / DELETE playlist management endpoints
+  if (req.method === 'POST' || req.method === 'PUT' || req.method === 'PATCH' || req.method === 'DELETE') {
+    // 0. POST /api/playlists/sync (full state reconciliation from client)
+    if (subParts.length === 1 && subParts[0] === 'sync') {
+      const playlists = Array.isArray(body.playlists) ? body.playlists : [];
+      const modules = Array.isArray(body.modules) ? body.modules : [];
+      const items = Array.isArray(body.items) ? body.items : [];
+      const itemChunks = Array.isArray(body.itemChunks) ? body.itemChunks : [];
+      const assignments = Array.isArray(body.assignments) ? body.assignments : [];
+
+      for (const p of playlists) {
+        const pid = String(p.id || p._id || '');
+        if (!pid) continue;
+        await playlistsCol.updateOne({ _id: pid }, { $set: { ...p, _id: pid, id: pid } }, { upsert: true });
+      }
+      for (const m of modules) {
+        const mid = String(m.id || m._id || '');
+        if (!mid) continue;
+        await modulesCol.updateOne({ _id: mid }, { $set: { ...m, _id: mid, id: mid } }, { upsert: true });
+      }
+      for (const it of items) {
+        const iid = String(it.id || it._id || '');
+        if (!iid) continue;
+        const pid = String(it.playlist_id || it.playlistId || '');
+        await itemsCol.updateOne(
+          { _id: iid },
+          { $set: { ...it, _id: iid, id: iid, playlist_id: pid, playlistId: pid } },
+          { upsert: true }
+        );
+      }
+      for (const ch of itemChunks) {
+        const cid = String(ch.id || ch._id || `${ch.playlist_item_id}_${ch.chunk_id || ch.chunk_index}`);
+        if (!cid) continue;
+        await itemChunksCol.updateOne({ _id: cid }, { $set: { ...ch, _id: cid, id: cid } }, { upsert: true });
+      }
+      for (const a of assignments) {
+        const pid = String(a.playlist_id || a.playlistId || a.courseId || '');
+        const sid = String(a.student_id || a.studentId || '');
+        if (!pid || !sid) continue;
+        const aid = `${pid}_${sid}`;
+        await assignmentsCol.updateOne(
+          { _id: aid },
+          {
+            $set: {
+              _id: aid,
+              id: aid,
+              playlist_id: pid,
+              student_id: sid,
+              assigned_by: a.assigned_by || a.assignedBy || 'teacher',
+              assigned_at: a.assigned_at || a.assignedAt || new Date().toISOString(),
+            },
+          },
+          { upsert: true }
+        );
+        await enrollmentsCol.updateOne(
+          { studentId: sid, courseId: pid },
+          {
+            $setOnInsert: {
+              id: `asg-${sid}-${pid}-${Date.now()}`,
+              studentId: sid,
+              courseId: pid,
+              courseTitle: playlists.find((pl) => String(pl.id || pl._id) === pid)?.title || 'Course',
+              assignedBy: a.assigned_by || a.assignedBy || 'teacher',
+              assignedAt: a.assigned_at || a.assignedAt || new Date().toISOString(),
+              dueDate: '',
+            },
+          },
+          { upsert: true }
+        );
+      }
+      return Response.json({ configured: true, synced: true });
     }
 
     // 1. POST /api/playlists
     if (subParts.length === 0) {
-      const id = body.id || `pl_${Date.now()}`;
+      const id = String(body.id || body._id || `pl_${Date.now()}`);
       const doc = {
         _id: id,
         id,
         title: String(body.title || 'Untitled Playlist').trim(),
         description: String(body.description || '').trim(),
+        courseCode: String(body.courseCode || '').trim(),
+        coverImageUrl: String(body.coverImageUrl || '').trim(),
         created_by: body.created_by || 'teacher',
-        created_at: new Date().toISOString(),
+        created_at: body.created_at || new Date().toISOString(),
       };
       await playlistsCol.updateOne({ _id: id }, { $set: doc }, { upsert: true });
       return Response.json({ configured: true, playlist: doc }, { status: 201 });
     }
 
+    // 1b. POST/PUT /api/playlists/{playlist_id}/update or DELETE /api/playlists/{playlist_id}
+    if (subParts.length === 1 && (req.method === 'DELETE' || body?.action === 'delete')) {
+      const playlistId = subParts[0];
+      const existingItems = await itemsCol
+        .find({ $or: [{ playlist_id: playlistId }, { playlistId }] })
+        .toArray();
+      const itemIds = existingItems.map((it) => String(it.id || it._id));
+      await Promise.all([
+        playlistsCol.deleteOne({ _id: playlistId }),
+        modulesCol.deleteMany({ $or: [{ playlistId }, { playlist_id: playlistId }] }),
+        itemsCol.deleteMany({ $or: [{ playlist_id: playlistId }, { playlistId }] }),
+        itemChunksCol.deleteMany({ playlist_item_id: { $in: itemIds } }),
+        assignmentsCol.deleteMany({ playlist_id: playlistId }),
+        enrollmentsCol.deleteMany({ courseId: playlistId }),
+      ]);
+      return Response.json({ configured: true, deletedPlaylistId: playlistId });
+    }
+
+    if (subParts.length === 2 && subParts[1] === 'update') {
+      const playlistId = subParts[0];
+      const patch = {
+        ...(body.title !== undefined ? { title: String(body.title).trim() } : {}),
+        ...(body.description !== undefined ? { description: String(body.description) } : {}),
+        ...(body.courseCode !== undefined ? { courseCode: String(body.courseCode).trim() } : {}),
+        ...(body.coverImageUrl !== undefined ? { coverImageUrl: String(body.coverImageUrl).trim() } : {}),
+        ...(Array.isArray(body.linkedMaterialIds) ? { linkedMaterialIds: body.linkedMaterialIds } : {}),
+      };
+      await playlistsCol.updateOne({ _id: playlistId }, { $set: patch }, { upsert: true });
+      return Response.json({ configured: true, ok: true });
+    }
+
+    // 1c. POST /api/playlists/{playlist_id}/modules (create/update/delete module)
+    if (subParts.length === 2 && subParts[1] === 'modules') {
+      const playlistId = subParts[0];
+      if (body.action === 'delete' && body.moduleId) {
+        await Promise.all([
+          modulesCol.deleteOne({ _id: body.moduleId }),
+          itemsCol.deleteMany({ moduleId: body.moduleId }),
+        ]);
+        return Response.json({ configured: true, deletedModuleId: body.moduleId });
+      }
+      const modId = String(body.id || body.moduleId || `mod_${playlistId}_${Date.now()}`);
+      const modDoc = {
+        _id: modId,
+        id: modId,
+        playlistId,
+        playlist_id: playlistId,
+        ...(body.number !== undefined ? { number: String(body.number) } : {}),
+        ...(body.title !== undefined ? { title: String(body.title).trim() } : {}),
+        ...(body.orderIndex !== undefined ? { orderIndex: Number(body.orderIndex) } : {}),
+        ...(body.unlockRule !== undefined ? { unlockRule: body.unlockRule } : {}),
+      };
+      await modulesCol.updateOne({ _id: modId }, { $set: modDoc }, { upsert: true });
+      return Response.json({ configured: true, module: modDoc }, { status: 201 });
+    }
+
     // 2. POST /api/playlists/{playlist_id}/items
     if (subParts.length === 2 && subParts[1] === 'items') {
       const playlistId = subParts[0];
-      const itemId = body.id || `item_${Date.now()}`;
+      const itemId = String(body.id || body._id || `item_${Date.now()}`);
+      const resolvedUrl = normalizeDriveUrl(body.embedUrl || body.video_url || body.videoUrl || '');
       const itemDoc = {
         _id: itemId,
         id: itemId,
         playlist_id: playlistId,
+        playlistId,
+        moduleId: body.moduleId || null,
         parent_item_id: body.parent_item_id || null,
         order_index: Number(body.order_index ?? 1),
         code: String(body.code || '1.1'),
         title: String(body.title || 'Untitled Lesson'),
-        video_url: normalizeDriveUrl(body.video_url || ''),
+        video_url: resolvedUrl,
+        embedUrl: resolvedUrl,
+        providerType: body.providerType || 'direct',
+        thumbnailUrl: body.thumbnailUrl || '',
+        duration: body.duration || body.video_metadata?.duration || '10:00',
+        isFreePreview: Boolean(body.isFreePreview),
         video_metadata: body.video_metadata || {
           title: body.title || 'Lesson Video',
-          description: '',
+          description: body.summary || '',
           tags: [],
-          duration: '10:00',
+          duration: body.duration || '10:00',
         },
-        cached_mcqs: [],
-        created_at: new Date().toISOString(),
+        attached_notes: body.attached_notes || body.lectureNotes || '',
+        attached_pdf_id: body.attached_pdf_id || '',
+        attached_pdf_title: body.attached_pdf_title || '',
+        attachedPdfs: Array.isArray(body.attachedPdfs) ? body.attachedPdfs : [],
+        transcriptText: body.transcriptText || '',
+        subtitlesVtt: body.subtitlesVtt || '',
+        transcriptSegments: Array.isArray(body.transcriptSegments) ? body.transcriptSegments : [],
+        transcriptionStatus: body.transcriptionStatus || 'idle',
+        cached_mcqs: Array.isArray(body.cached_mcqs) ? body.cached_mcqs : [],
+        created_at: body.created_at || new Date().toISOString(),
       };
       await itemsCol.updateOne({ _id: itemId }, { $set: itemDoc }, { upsert: true });
 
       const selectedChunks = Array.isArray(body.selected_chunks) ? body.selected_chunks : [];
-      await itemChunksCol.deleteMany({ playlist_item_id: itemId });
       if (selectedChunks.length > 0) {
+        await itemChunksCol.deleteMany({ playlist_item_id: itemId });
         const chunkLinks = selectedChunks.map((ch, idx) => ({
           _id: `${itemId}_chk_${idx}`,
           id: `${itemId}_chk_${idx}`,
@@ -180,7 +372,8 @@ export default async (req) => {
           chunk_id: ch.chunk_id || ch._id,
           pageRef: ch.pageRef || `Page ${ch.page_number || 1}`,
           chunk_index: ch.chunk_index ?? idx,
-          preview: String(ch.preview || ch.text || '').slice(0, 260),
+          preview: String(ch.preview || ch.text || '').slice(0, 400),
+          text: String(ch.text || ch.preview || '').slice(0, 4000),
         }));
         await itemChunksCol.insertMany(chunkLinks);
       }
@@ -192,25 +385,81 @@ export default async (req) => {
     if (subParts.length === 3 && subParts[0] === 'items' && subParts[2] === 'update-video') {
       const itemId = subParts[1];
       const normalized = normalizeDriveUrl(body.video_url || '');
-      await itemsCol.updateOne({ _id: itemId }, { $set: { video_url: normalized } });
+      await itemsCol.updateOne(
+        { _id: itemId },
+        { $set: { video_url: normalized, embedUrl: normalized } }
+      );
       return Response.json({ configured: true, video_url: normalized });
+    }
+
+    // 2c. POST /api/playlists/items/{item_id}/update or delete
+    if (subParts.length === 3 && subParts[0] === 'items' && subParts[2] === 'update') {
+      const itemId = subParts[1];
+      if (body.action === 'delete') {
+        await Promise.all([
+          itemsCol.deleteOne({ _id: itemId }),
+          itemChunksCol.deleteMany({ playlist_item_id: itemId }),
+        ]);
+        return Response.json({ configured: true, deletedItemId: itemId });
+      }
+      const { action: _act, userRole: _role, _id: _dropId, ...patch } = body || {};
+      if (patch.video_url !== undefined || patch.embedUrl !== undefined) {
+        const norm = normalizeDriveUrl(patch.embedUrl ?? patch.video_url);
+        patch.video_url = norm;
+        patch.embedUrl = norm;
+      }
+      await itemsCol.updateOne({ _id: itemId }, { $set: patch }, { upsert: true });
+      if (Array.isArray(body.attachedChunks)) {
+        await itemChunksCol.deleteMany({ playlist_item_id: itemId });
+        if (body.attachedChunks.length > 0) {
+          await itemChunksCol.insertMany(
+            body.attachedChunks.map((c, idx) => ({
+              ...c,
+              _id: c.id || c._id || `${itemId}_chk_${idx}`,
+              id: c.id || c._id || `${itemId}_chk_${idx}`,
+              playlist_item_id: itemId,
+              chunk_index: c.chunk_index ?? idx,
+            }))
+          );
+        }
+      }
+      return Response.json({ configured: true, ok: true });
     }
 
     // 3. POST /api/playlists/{playlist_id}/assign
     if (subParts.length === 2 && subParts[1] === 'assign') {
       const playlistId = subParts[0];
       const studentIds = Array.isArray(body.student_ids) ? body.student_ids : [];
+      const playlistDoc = await playlistsCol.findOne({ _id: playlistId });
       await assignmentsCol.deleteMany({ playlist_id: playlistId });
       if (studentIds.length > 0) {
+        const now = new Date().toISOString();
         const docs = studentIds.map((sid) => ({
           _id: `${playlistId}_${sid}`,
           id: `${playlistId}_${sid}`,
           playlist_id: playlistId,
           student_id: sid,
           assigned_by: body.assigned_by || 'teacher',
-          assigned_at: new Date().toISOString(),
+          assigned_at: now,
         }));
         await assignmentsCol.insertMany(docs);
+        for (const sid of studentIds) {
+          await enrollmentsCol.updateOne(
+            { studentId: sid, courseId: playlistId },
+            {
+              $setOnInsert: {
+                id: `asg-${sid}-${playlistId}-${Date.now()}`,
+                studentId: sid,
+                courseId: playlistId,
+                courseTitle: playlistDoc?.title || 'Course',
+                assignedBy: body.assigned_by || 'teacher',
+                assignedAt: now,
+                dueDate: '',
+              },
+            },
+            { upsert: true }
+          );
+        }
       }
       return Response.json({ configured: true, assigned: studentIds });
     }
@@ -227,7 +476,6 @@ export default async (req) => {
         return Response.json({ configured: true, cached: true, mcqs: item.cached_mcqs });
       }
 
-      // Enforce 6-hour hard expiration cutoff on Gemini API
       const expiresAtRaw = process.env.GEMINI_KEY_EXPIRES_AT;
       const expiresAtMs = expiresAtRaw ? Date.parse(expiresAtRaw) : NaN;
       if (!expiresAtRaw || Number.isNaN(expiresAtMs) || Date.now() > expiresAtMs) {
@@ -251,7 +499,10 @@ export default async (req) => {
         chunkIds.length > 0
           ? await docChunksCol.find({ _id: { $in: chunkIds } }).toArray()
           : [];
-      const combinedChunkText = chunkDocs.map((c) => `[${c.pageRef}] ${c.text}`).join('\n\n').slice(0, 12000);
+      const combinedChunkText = chunkDocs
+        .map((c) => `[${c.pageRef}]\n${c.text}`)
+        .join('\n\n')
+        .slice(0, 12000);
 
       const ai = new GoogleGenAI({ apiKey });
       const prompt = `Generate 5 high-retention "must-know" MCQs strictly grounded in this lesson's video metadata and attached PDF chunks.

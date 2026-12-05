@@ -1,8 +1,8 @@
-// netlify/functions/db-gateway.mjs
+// netlify/functions/playlists.mjs
 import { MongoClient } from 'mongodb';
+import { GoogleGenAI, Type } from '@google/genai';
 
 const DB_NAME = 'cogniraai_lms';
-const MAX_PDF_BASE64_LEN = 5.6 * 1024 * 1024; // ~4 MB binary PDF limit
 let cachedClient = null;
 
 async function getDb() {
@@ -20,39 +20,70 @@ async function getDb() {
   return cachedClient.db(DB_NAME);
 }
 
+function getRequesterRole(req, body = null) {
+  const headerRole = req.headers.get('x-user-role');
+  const bodyRole = body?.userRole || body?.role;
+  return String(headerRole || bodyRole || '').toLowerCase().trim();
+}
+
+function getStudentAliasSet(studentId) {
+  const clean = String(studentId || '').trim();
+  const aliases = new Set(clean ? [clean] : []);
+  if (clean === 'usr-student-alex' || clean === 'student-alex-liu-2026') {
+    aliases.add('usr-student-alex');
+    aliases.add('student-alex-liu-2026');
+  }
+  return aliases;
+}
+
+function normalizeDriveUrl(rawUrl = '') {
+  const trimmed = String(rawUrl || '').trim();
+  if (!trimmed) return '';
+  const fileDMatch = trimmed.match(/drive\.google\.com\/file\/d\/([a-zA-Z0-9_-]+)/i);
+  if (fileDMatch) return `https://drive.google.com/file/d/${fileDMatch[1]}/preview`;
+  const idParamMatch = trimmed.match(/drive\.google\.com\/(?:open|uc)\?(?:[^#]*&)?id=([a-zA-Z0-9_-]+)/i);
+  if (idParamMatch) return `https://drive.google.com/file/d/${idParamMatch[1]}/preview`;
+  return trimmed;
+}
+
 export default async (req) => {
   if (req.method === 'OPTIONS') {
     return new Response(null, {
       status: 204,
       headers: {
         'Access-Control-Allow-Origin': '*',
-        'Access-Control-Allow-Methods': 'POST, OPTIONS',
-        'Access-Control-Allow-Headers': 'Content-Type',
+        'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
+        'Access-Control-Allow-Headers': 'Content-Type, x-user-role',
       },
     });
   }
 
-  if (req.method !== 'POST') {
-    return Response.json({ error: 'Method Not Allowed' }, { status: 405 });
-  }
+  const url = new URL(req.url);
+  const parts = url.pathname.split('/').filter(Boolean);
+  const plIdx = parts.indexOf('playlists');
+  const subParts = plIdx >= 0 ? parts.slice(plIdx + 1) : parts;
 
-  let body;
-  try {
-    body = await req.json();
-  } catch {
-    return Response.json({ error: 'Invalid JSON payload' }, { status: 400 });
-  }
-
-  const { action } = body || {};
-  if (!action) {
-    return Response.json({ error: 'Missing action' }, { status: 400 });
+  let body = null;
+  if (req.method !== 'GET') {
+    try {
+      body = await req.json();
+    } catch {
+      body = {};
+    }
+    const role = getRequesterRole(req, body);
+    if (role !== 'teacher' && role !== 'admin' && role !== 'co_admin') {
+      return Response.json(
+        { error: 'Forbidden: Teacher role required.' },
+        { status: 403 }
+      );
+    }
   }
 
   let db;
   try {
     db = await getDb();
   } catch (err) {
-    console.error('MongoDB connection error:', err?.message || err);
+    console.error('MongoDB error:', err?.message || err);
     return Response.json({ configured: false, fallback: true }, { status: 200 });
   }
 
@@ -60,513 +91,465 @@ export default async (req) => {
     return Response.json({ configured: false, fallback: true }, { status: 200 });
   }
 
-  try {
-    const materialsCol = db.collection('materials');
-    const pdfVaultCol = db.collection('pdf_vault');
-    const quizzesCol = db.collection('quizzes');
-    const questionBankCol = db.collection('question_bank');
-    const studentProgressCol = db.collection('student_progress');
-    const attemptsCol = db.collection('attempts');
-    const flashcardsCol = db.collection('flashcards');
-    const savedNotesCol = db.collection('saved_notes');
+  const playlistsCol = db.collection('playlists');
+  const modulesCol = db.collection('playlist_modules');
+  const itemsCol = db.collection('playlist_items');
+  const itemChunksCol = db.collection('playlist_item_chunks');
+  const assignmentsCol = db.collection('playlist_assignments');
+  const enrollmentsCol = db.collection('enrollments');
+  const docChunksCol = db.collection('document_chunks');
 
-    switch (action) {
-      case 'init_hydrate': {
-        const studentId = body.studentId || 'student-alex-liu-2026';
-        // Intentionally omit pdf_vault binary blobs so initial hydration stays tiny & fast
-        const [materials, quizzes, attempts, flashcards, savedNotes, bankAgg] = await Promise.all([
-          materialsCol.find({}).sort({ createdAt: -1 }).limit(30).toArray(),
-          quizzesCol.find({}).sort({ createdAt: -1 }).limit(30).toArray(),
-          attemptsCol.find({ studentId }).sort({ createdAt: -1 }).limit(50).toArray(),
-          flashcardsCol.find({ studentId }).sort({ nextReviewAt: 1 }).limit(100).toArray(),
-          savedNotesCol.find({ studentId }).sort({ createdAt: -1 }).limit(50).toArray(),
-          questionBankCol.aggregate([{ $group: { _id: '$materialId', count: { $sum: 1 } } }]).toArray(),
-        ]);
+  // GET /api/playlists
+  if (req.method === 'GET') {
+    const studentId = url.searchParams.get('student_id') || url.searchParams.get('studentId');
+    let playlists = await playlistsCol.find({}).sort({ created_at: -1 }).toArray();
+    const [legacyAssignments, modernEnrollments] = await Promise.all([
+      assignmentsCol.find({}).toArray(),
+      enrollmentsCol.find({}).toArray(),
+    ]);
 
-        const questionBankCounts = {};
-        for (const row of bankAgg || []) {
-          if (row?._id) questionBankCounts[row._id] = row.count;
-        }
-
-        return Response.json({
-          configured: true,
-          materials,
-          quizzes,
-          attempts,
-          flashcards,
-          savedNotes,
-          questionBankCounts,
+    const mergedAssignmentsMap = new Map();
+    for (const a of legacyAssignments) {
+      const pid = String(a.playlist_id || a.playlistId || a.courseId || '');
+      const sid = String(a.student_id || a.studentId || '');
+      if (pid && sid) {
+        mergedAssignmentsMap.set(`${pid}::${sid}`, {
+          _id: `${pid}_${sid}`,
+          id: `${pid}_${sid}`,
+          playlist_id: pid,
+          student_id: sid,
+          assigned_by: a.assigned_by || a.assignedBy || 'teacher',
+          assigned_at: a.assigned_at || a.assignedAt || new Date().toISOString(),
         });
       }
+    }
+    for (const e of modernEnrollments) {
+      const pid = String(e.courseId || e.playlist_id || e.playlistId || '');
+      const sid = String(e.studentId || e.student_id || '');
+      if (pid && sid) {
+        mergedAssignmentsMap.set(`${pid}::${sid}`, {
+          _id: `${pid}_${sid}`,
+          id: `${pid}_${sid}`,
+          playlist_id: pid,
+          student_id: sid,
+          assigned_by: e.assignedBy || e.assigned_by || 'teacher',
+          assigned_at: e.assignedAt || e.assigned_at || new Date().toISOString(),
+        });
+      }
+    }
+    const assignments = Array.from(mergedAssignmentsMap.values());
 
-      case 'save_question_bank': {
-        const { materialId, questions } = body;
-        if (!materialId || !Array.isArray(questions) || questions.length === 0) {
-          return Response.json({ error: 'Invalid question bank payload' }, { status: 400 });
-        }
+    if (studentId) {
+      const aliases = getStudentAliasSet(studentId);
+      const assignedIds = new Set(
+        assignments
+          .filter((a) => aliases.has(String(a.student_id || '')))
+          .map((a) => String(a.playlist_id || ''))
+      );
+      playlists = playlists.filter((p) => assignedIds.has(String(p.id || p._id)));
+    }
 
-        const existingHashes = new Set(
-          (await questionBankCol.find({ materialId }, { projection: { questionHash: 1 } }).toArray())
-            .map((d) => d.questionHash)
-            .filter(Boolean)
+    const playlistIds = playlists.map((p) => String(p.id || p._id));
+    const [modules, items] = await Promise.all([
+      modulesCol
+        .find({ $or: [{ playlistId: { $in: playlistIds } }, { playlist_id: { $in: playlistIds } }] })
+        .sort({ orderIndex: 1 })
+        .toArray(),
+      itemsCol
+        .find({ $or: [{ playlist_id: { $in: playlistIds } }, { playlistId: { $in: playlistIds } }] })
+        .sort({ order_index: 1 })
+        .toArray(),
+    ]);
+    const itemIds = items.map((it) => String(it.id || it._id));
+    const itemChunks = await itemChunksCol
+      .find({ playlist_item_id: { $in: itemIds } })
+      .toArray();
+
+    return Response.json({
+      configured: true,
+      playlists,
+      modules,
+      items,
+      itemChunks,
+      assignments,
+    });
+  }
+
+  // POST / PUT / PATCH / DELETE playlist management endpoints
+  if (req.method === 'POST' || req.method === 'PUT' || req.method === 'PATCH' || req.method === 'DELETE') {
+    // 0. POST /api/playlists/sync (full state reconciliation from client)
+    if (subParts.length === 1 && subParts[0] === 'sync') {
+      const playlists = Array.isArray(body.playlists) ? body.playlists : [];
+      const modules = Array.isArray(body.modules) ? body.modules : [];
+      const items = Array.isArray(body.items) ? body.items : [];
+      const itemChunks = Array.isArray(body.itemChunks) ? body.itemChunks : [];
+      const assignments = Array.isArray(body.assignments) ? body.assignments : [];
+
+      for (const p of playlists) {
+        const pid = String(p.id || p._id || '');
+        if (!pid) continue;
+        await playlistsCol.updateOne({ _id: pid }, { $set: { ...p, _id: pid, id: pid } }, { upsert: true });
+      }
+      for (const m of modules) {
+        const mid = String(m.id || m._id || '');
+        if (!mid) continue;
+        await modulesCol.updateOne({ _id: mid }, { $set: { ...m, _id: mid, id: mid } }, { upsert: true });
+      }
+      for (const it of items) {
+        const iid = String(it.id || it._id || '');
+        if (!iid) continue;
+        const pid = String(it.playlist_id || it.playlistId || '');
+        await itemsCol.updateOne(
+          { _id: iid },
+          { $set: { ...it, _id: iid, id: iid, playlist_id: pid, playlistId: pid } },
+          { upsert: true }
         );
-
-        const toInsert = [];
-        for (const q of questions) {
-          if (!q.questionHash || existingHashes.has(q.questionHash)) continue;
-          existingHashes.add(q.questionHash);
-          toInsert.push({ ...q, materialId });
-        }
-
-        if (toInsert.length > 0) {
-          await questionBankCol.insertMany(toInsert);
-        }
-        const totalBankCount = await questionBankCol.countDocuments({ materialId });
-        return Response.json({
-          configured: true,
-          insertedCount: toInsert.length,
-          totalBankCount,
-        });
       }
-
-      case 'draw_unique_test': {
-        const studentId = body.studentId || 'student-alex-liu-2026';
-        const { materialId } = body;
-        if (!materialId) {
-          return Response.json({ error: 'Missing materialId' }, { status: 400 });
-        }
-
-        const [bank, progressDoc] = await Promise.all([
-          questionBankCol.find({ materialId }).toArray(),
-          studentProgressCol.findOne({ _id: studentId }),
-        ]);
-
-        const seenSet = new Set(progressDoc?.seenQuestionIds || []);
-        const weakSet = new Set(progressDoc?.weakQuestionIds || []);
-        const unseen = bank.filter((q) => !seenSet.has(q._id));
-
-        const pickRoundRobin = (pool, maxCount, excludeIds) => {
-          const buckets = new Map();
-          for (const q of pool) {
-            if (excludeIds.has(q._id)) continue;
-            const key = q.conceptTag || q.pageRef || 'General';
-            if (!buckets.has(key)) buckets.set(key, []);
-            buckets.get(key).push(q);
-          }
-          const picked = [];
-          const keys = Array.from(buckets.keys());
-          let exhausted = false;
-          while (picked.length < maxCount && !exhausted) {
-            exhausted = true;
-            for (const k of keys) {
-              if (picked.length >= maxCount) break;
-              const arr = buckets.get(k);
-              if (arr && arr.length > 0) {
-                const item = arr.shift();
-                picked.push(item);
-                excludeIds.add(item._id);
-                exhausted = false;
-              }
-            }
-          }
-          return picked;
-        };
-
-        const usedIds = new Set();
-        const selectedQuestions = pickRoundRobin(unseen, 6, usedIds);
-        let bankRecycled = false;
-
-        if (selectedQuestions.length < 6 && bank.length > selectedQuestions.length) {
-          bankRecycled = true;
-          const weakPool = bank.filter((q) => !usedIds.has(q._id) && weakSet.has(q._id));
-          selectedQuestions.push(...pickRoundRobin(weakPool, 6 - selectedQuestions.length, usedIds));
-          if (selectedQuestions.length < 6) {
-            const restPool = bank.filter((q) => !usedIds.has(q._id));
-            selectedQuestions.push(...pickRoundRobin(restPool, 6 - selectedQuestions.length, usedIds));
-          }
-        }
-
-        const newlyServedIds = selectedQuestions.map((q) => q._id);
-        if (newlyServedIds.length > 0) {
-          await studentProgressCol.updateOne(
-            { _id: studentId },
-            { $addToSet: { seenQuestionIds: { $each: newlyServedIds } } },
-            { upsert: true }
-          );
-        }
-
-        return Response.json({
-          configured: true,
-          selectedQuestions,
-          newlyServedIds,
-          bankRecycled,
-          totalBankCount: bank.length,
-        });
+      for (const ch of itemChunks) {
+        const cid = String(ch.id || ch._id || `${ch.playlist_item_id}_${ch.chunk_id || ch.chunk_index}`);
+        if (!cid) continue;
+        await itemChunksCol.updateOne({ _id: cid }, { $set: { ...ch, _id: cid, id: cid } }, { upsert: true });
       }
-
-      case 'record_weak_questions': {
-        const studentId = body.studentId || 'student-alex-liu-2026';
-        const weakIds = Array.isArray(body.weakQuestionIds) ? body.weakQuestionIds : [];
-        if (weakIds.length > 0) {
-          await studentProgressCol.updateOne(
-            { _id: studentId },
-            { $addToSet: { weakQuestionIds: { $each: weakIds } } },
-            { upsert: true }
-          );
-        }
-        return Response.json({ configured: true, updated: true });
-      }
-
-      case 'save_material': {
-        const role = String(req.headers.get('x-user-role') || body.userRole || '').toLowerCase();
-        if (role && role !== 'teacher') {
-          return Response.json({ error: 'Forbidden: Teacher role required.' }, { status: 403 });
-        }
-        const doc = body.material;
-        if (!doc || !doc._id) {
-          return Response.json({ error: 'Invalid material document' }, { status: 400 });
-        }
-        await materialsCol.updateOne({ _id: doc._id }, { $set: doc }, { upsert: true });
-
-        if (body.pdfVaultDoc && body.pdfVaultDoc.pdfBase64) {
-          if (body.pdfVaultDoc.pdfBase64.length <= MAX_PDF_BASE64_LEN) {
-            await pdfVaultCol.updateOne(
-              { materialId: doc._id },
-              { $set: body.pdfVaultDoc },
-              { upsert: true }
-            );
-          }
-        }
-        return Response.json({ configured: true, saved: true, material: doc });
-      }
-
-      case 'get_pdf_by_material': {
-        const { materialId } = body;
-        if (!materialId) {
-          return Response.json({ error: 'Missing materialId' }, { status: 400 });
-        }
-        const vaultDoc = await pdfVaultCol.findOne({ materialId });
-        return Response.json({
-          configured: true,
-          found: Boolean(vaultDoc),
-          pdfVault: vaultDoc || null,
-        });
-      }
-
-      case 'save_pdf_annotations': {
-        const { materialId, annotationsJson } = body;
-        if (!materialId) {
-          return Response.json({ error: 'Missing materialId' }, { status: 400 });
-        }
-        await pdfVaultCol.updateOne(
-          { materialId },
+      for (const a of assignments) {
+        const pid = String(a.playlist_id || a.playlistId || a.courseId || '');
+        const sid = String(a.student_id || a.studentId || '');
+        if (!pid || !sid) continue;
+        const aid = `${pid}_${sid}`;
+        await assignmentsCol.updateOne(
+          { _id: aid },
           {
             $set: {
-              materialId,
-              annotationsJson: Array.isArray(annotationsJson) ? annotationsJson : [],
-              updatedAt: new Date().toISOString(),
+              _id: aid,
+              id: aid,
+              playlist_id: pid,
+              student_id: sid,
+              assigned_by: a.assigned_by || a.assignedBy || 'teacher',
+              assigned_at: a.assigned_at || a.assignedAt || new Date().toISOString(),
             },
           },
           { upsert: true }
         );
-        return Response.json({ configured: true, saved: true });
-      }
-
-      case 'delete_document': {
-        const role = String(req.headers.get('x-user-role') || body.userRole || '').toLowerCase();
-        if (role !== 'teacher') {
-          return Response.json({ error: 'Forbidden: Teacher role required.' }, { status: 403 });
-        }
-        const documentId = body.documentId || body.document_id;
-        if (!documentId) {
-          return Response.json({ error: 'Missing documentId' }, { status: 400 });
-        }
-        const chunksCol = db.collection('document_chunks');
-        const existingMat = await materialsCol.findOne({ _id: documentId });
-        const existingChunks = await chunksCol.countDocuments({ document_id: documentId });
-        if (!existingMat && existingChunks === 0) {
-          return Response.json({ error: 'Document not found' }, { status: 404 });
-        }
-
-        const [chunkDelRes] = await Promise.all([
-          chunksCol.deleteMany({ document_id: documentId }),
-          materialsCol.deleteMany({ _id: documentId }),
-          pdfVaultCol.deleteMany({ materialId: documentId }),
-          quizzesCol.deleteMany({ materialId: documentId }),
-          questionBankCol.deleteMany({ materialId: documentId }),
-        ]);
-
-        return Response.json({
-          configured: true,
-          status: 'deleted',
-          document_id: documentId,
-          chunks_removed: chunkDelRes?.deletedCount ?? existingChunks,
-        });
-      }
-
-      case 'save_quiz': {
-        const doc = body.quiz;
-        if (!doc || !doc._id) {
-          return Response.json({ error: 'Invalid quiz document' }, { status: 400 });
-        }
-        await quizzesCol.updateOne({ _id: doc._id }, { $set: doc }, { upsert: true });
-        return Response.json({ configured: true, saved: true, quiz: doc });
-      }
-
-      case 'save_attempt': {
-        const doc = body.attempt;
-        if (!doc || !doc._id) {
-          return Response.json({ error: 'Invalid attempt document' }, { status: 400 });
-        }
-        await attemptsCol.updateOne({ _id: doc._id }, { $set: doc }, { upsert: true });
-        return Response.json({ configured: true, saved: true, attempt: doc });
-      }
-
-      case 'save_flashcards': {
-        const docs = Array.isArray(body.flashcards) ? body.flashcards : [];
-        if (docs.length > 0) {
-          await flashcardsCol.insertMany(docs);
-        }
-        return Response.json({ configured: true, saved: true, count: docs.length });
-      }
-
-      case 'update_flashcard_srs':
-      case 'update_flashcard': {
-        const { cardId, srsStage, masteryLevel, nextReviewAt } = body;
-        if (!cardId) {
-          return Response.json({ error: 'Missing cardId' }, { status: 400 });
-        }
-        await flashcardsCol.updateOne(
-          { _id: cardId },
+        await enrollmentsCol.updateOne(
+          { studentId: sid, courseId: pid },
           {
-            $set: {
-              srsStage: srsStage ?? 0,
-              masteryLevel: masteryLevel ?? (srsStage ?? 0) + 1,
-              nextReviewAt,
+            $setOnInsert: {
+              id: `asg-${sid}-${pid}-${Date.now()}`,
+              studentId: sid,
+              courseId: pid,
+              courseTitle: playlists.find((pl) => String(pl.id || pl._id) === pid)?.title || 'Course',
+              assignedBy: a.assigned_by || a.assignedBy || 'teacher',
+              assignedAt: a.assigned_at || a.assignedAt || new Date().toISOString(),
+              dueDate: '',
             },
-          }
+          },
+          { upsert: true }
         );
-        return Response.json({ configured: true, updated: true });
       }
+      return Response.json({ configured: true, synced: true });
+    }
 
-      case 'save_saved_note': {
-        const doc = body.note;
-        if (!doc || !doc._id) {
-          return Response.json({ error: 'Invalid note document' }, { status: 400 });
-        }
-        await savedNotesCol.updateOne({ _id: doc._id }, { $set: doc }, { upsert: true });
-        return Response.json({ configured: true, saved: true, note: doc });
-      }
+    // 1. POST /api/playlists
+    if (subParts.length === 0) {
+      const id = String(body.id || body._id || `pl_${Date.now()}`);
+      const doc = {
+        _id: id,
+        id,
+        title: String(body.title || 'Untitled Playlist').trim(),
+        description: String(body.description || '').trim(),
+        courseCode: String(body.courseCode || '').trim(),
+        coverImageUrl: String(body.coverImageUrl || '').trim(),
+        created_by: body.created_by || 'teacher',
+        created_at: body.created_at || new Date().toISOString(),
+      };
+      await playlistsCol.updateOne({ _id: id }, { $set: doc }, { upsert: true });
+      return Response.json({ configured: true, playlist: doc }, { status: 201 });
+    }
 
-      case 'upsert_user': {
-        const rawUser = body.user;
-        if (!rawUser || !rawUser.email) {
-          return Response.json({ error: 'Invalid user payload' }, { status: 400 });
-        }
-        const usersCol = db.collection('users');
-        const email = String(rawUser.email).trim().toLowerCase();
-        const role = String(rawUser.role || 'student').trim().toLowerCase().replace(/[\s-]+/g, '_');
-        const { password: _dropPw, _id: _dropId, ...rest } = rawUser;
-        const doc = {
-          ...rest,
-          email,
-          role: ['student', 'teacher', 'admin', 'co_admin'].includes(role) ? role : 'student',
-          updatedAt: new Date().toISOString(),
-        };
-        await usersCol.updateOne({ email }, { $set: doc }, { upsert: true });
-        const saved = await usersCol.findOne({ email });
-        const { password: _p, passwordHash: _ph, _id: _mid, ...safeUser } = saved || doc;
-        return Response.json({ configured: true, saved: true, user: safeUser });
-      }
+    // 1b. POST/PUT /api/playlists/{playlist_id}/update or DELETE /api/playlists/{playlist_id}
+    if (subParts.length === 1 && (req.method === 'DELETE' || body?.action === 'delete')) {
+      const playlistId = subParts[0];
+      const existingItems = await itemsCol
+        .find({ $or: [{ playlist_id: playlistId }, { playlistId }] })
+        .toArray();
+      const itemIds = existingItems.map((it) => String(it.id || it._id));
+      await Promise.all([
+        playlistsCol.deleteOne({ _id: playlistId }),
+        modulesCol.deleteMany({ $or: [{ playlistId }, { playlist_id: playlistId }] }),
+        itemsCol.deleteMany({ $or: [{ playlist_id: playlistId }, { playlistId }] }),
+        itemChunksCol.deleteMany({ playlist_item_id: { $in: itemIds } }),
+        assignmentsCol.deleteMany({ playlist_id: playlistId }),
+        enrollmentsCol.deleteMany({ courseId: playlistId }),
+      ]);
+      return Response.json({ configured: true, deletedPlaylistId: playlistId });
+    }
 
-      case 'get_users': {
-        const usersCol = db.collection('users');
-        const docs = await usersCol.find({}).sort({ createdAt: -1 }).limit(500).toArray();
-        const users = docs.map(({ _id, password, ...rest }) => rest);
-        return Response.json({ configured: true, users });
-      }
+    if (subParts.length === 2 && subParts[1] === 'update') {
+      const playlistId = subParts[0];
+      const patch = {
+        ...(body.title !== undefined ? { title: String(body.title).trim() } : {}),
+        ...(body.description !== undefined ? { description: String(body.description) } : {}),
+        ...(body.courseCode !== undefined ? { courseCode: String(body.courseCode).trim() } : {}),
+        ...(body.coverImageUrl !== undefined ? { coverImageUrl: String(body.coverImageUrl).trim() } : {}),
+        ...(Array.isArray(body.linkedMaterialIds) ? { linkedMaterialIds: body.linkedMaterialIds } : {}),
+      };
+      await playlistsCol.updateOne({ _id: playlistId }, { $set: patch }, { upsert: true });
+      return Response.json({ configured: true, ok: true });
+    }
 
-      case 'find_user_by_email': {
-        const email = String(body.email || '').trim().toLowerCase();
-        if (!email) {
-          return Response.json({ configured: true, user: null });
-        }
-        const usersCol = db.collection('users');
-        const found = await usersCol.findOne({ email });
-        if (!found) {
-          return Response.json({ configured: true, user: null });
-        }
-        const { _id, password, ...safeUser } = found;
-        return Response.json({ configured: true, user: safeUser });
-      }
-
-      case 'get_enrollments':
-      case 'list_course_assignments':
-      case 'list_enrollment_requests': {
-        const enrollmentsCol = db.collection('enrollments');
-        const reqsCol = db.collection('enrollment_requests');
-        const enrollFilter = {};
-        if (body.courseId) enrollFilter.courseId = body.courseId;
-        if (body.studentId) enrollFilter.studentId = body.studentId;
-        const reqFilter = {};
-        if (body.studentId) reqFilter.studentId = body.studentId;
-        if (body.status) reqFilter.status = body.status;
-
-        const [enrollDocs, reqDocs] = await Promise.all([
-          enrollmentsCol.find(enrollFilter).sort({ assignedAt: -1 }).limit(1000).toArray(),
-          reqsCol.find(reqFilter).sort({ requestedAt: -1 }).limit(1000).toArray(),
+    // 1c. POST /api/playlists/{playlist_id}/modules (create/update/delete module)
+    if (subParts.length === 2 && subParts[1] === 'modules') {
+      const playlistId = subParts[0];
+      if (body.action === 'delete' && body.moduleId) {
+        await Promise.all([
+          modulesCol.deleteOne({ _id: body.moduleId }),
+          itemsCol.deleteMany({ moduleId: body.moduleId }),
         ]);
-        const enrollments = enrollDocs.map(({ _id, ...rest }) => rest);
-        const requests = reqDocs.map(({ _id, ...rest }) => rest);
-        return Response.json({
-          configured: true,
-          ok: true,
-          enrollments,
-          assignments: enrollments,
-          requests,
-        });
+        return Response.json({ configured: true, deletedModuleId: body.moduleId });
+      }
+      const modId = String(body.id || body.moduleId || `mod_${playlistId}_${Date.now()}`);
+      const modDoc = {
+        _id: modId,
+        id: modId,
+        playlistId,
+        playlist_id: playlistId,
+        ...(body.number !== undefined ? { number: String(body.number) } : {}),
+        ...(body.title !== undefined ? { title: String(body.title).trim() } : {}),
+        ...(body.orderIndex !== undefined ? { orderIndex: Number(body.orderIndex) } : {}),
+        ...(body.unlockRule !== undefined ? { unlockRule: body.unlockRule } : {}),
+      };
+      await modulesCol.updateOne({ _id: modId }, { $set: modDoc }, { upsert: true });
+      return Response.json({ configured: true, module: modDoc }, { status: 201 });
+    }
+
+    // 2. POST /api/playlists/{playlist_id}/items
+    if (subParts.length === 2 && subParts[1] === 'items') {
+      const playlistId = subParts[0];
+      const itemId = String(body.id || body._id || `item_${Date.now()}`);
+      const resolvedUrl = normalizeDriveUrl(body.embedUrl || body.video_url || body.videoUrl || '');
+      const itemDoc = {
+        _id: itemId,
+        id: itemId,
+        playlist_id: playlistId,
+        playlistId,
+        moduleId: body.moduleId || null,
+        parent_item_id: body.parent_item_id || null,
+        order_index: Number(body.order_index ?? 1),
+        code: String(body.code || '1.1'),
+        title: String(body.title || 'Untitled Lesson'),
+        video_url: resolvedUrl,
+        embedUrl: resolvedUrl,
+        providerType: body.providerType || 'direct',
+        thumbnailUrl: body.thumbnailUrl || '',
+        duration: body.duration || body.video_metadata?.duration || '10:00',
+        isFreePreview: Boolean(body.isFreePreview),
+        video_metadata: body.video_metadata || {
+          title: body.title || 'Lesson Video',
+          description: body.summary || '',
+          tags: [],
+          duration: body.duration || '10:00',
+        },
+        attached_notes: body.attached_notes || body.lectureNotes || '',
+        attached_pdf_id: body.attached_pdf_id || '',
+        attached_pdf_title: body.attached_pdf_title || '',
+        attachedPdfs: Array.isArray(body.attachedPdfs) ? body.attachedPdfs : [],
+        transcriptText: body.transcriptText || '',
+        subtitlesVtt: body.subtitlesVtt || '',
+        transcriptSegments: Array.isArray(body.transcriptSegments) ? body.transcriptSegments : [],
+        transcriptionStatus: body.transcriptionStatus || 'idle',
+        cached_mcqs: Array.isArray(body.cached_mcqs) ? body.cached_mcqs : [],
+        created_at: body.created_at || new Date().toISOString(),
+      };
+      await itemsCol.updateOne({ _id: itemId }, { $set: itemDoc }, { upsert: true });
+
+      const selectedChunks = Array.isArray(body.selected_chunks) ? body.selected_chunks : [];
+      if (selectedChunks.length > 0) {
+        await itemChunksCol.deleteMany({ playlist_item_id: itemId });
+        const chunkLinks = selectedChunks.map((ch, idx) => ({
+          _id: `${itemId}_chk_${idx}`,
+          id: `${itemId}_chk_${idx}`,
+          playlist_item_id: itemId,
+          document_id: ch.document_id,
+          chunk_id: ch.chunk_id || ch._id,
+          pageRef: ch.pageRef || `Page ${ch.page_number || 1}`,
+          chunk_index: ch.chunk_index ?? idx,
+          preview: String(ch.preview || ch.text || '').slice(0, 400),
+          text: String(ch.text || ch.preview || '').slice(0, 4000),
+        }));
+        await itemChunksCol.insertMany(chunkLinks);
       }
 
-      case 'save_enrollment_request':
-      case 'request_course_enrollment': {
-        const { studentId, studentName = 'Student', studentEmail = '', courses = [] } = body;
-        if (!studentId || !Array.isArray(courses)) {
-          return Response.json({ ok: false, error: 'Invalid enrollment request payload' }, { status: 400 });
-        }
-        const reqsCol = db.collection('enrollment_requests');
-        const now = new Date().toISOString();
-        for (const c of courses) {
-          const cId = c?.id || c?._id;
-          if (!cId) continue;
-          const existing = await reqsCol.findOne({ studentId, courseId: cId, status: 'requested' });
-          if (!existing) {
-            await reqsCol.insertOne({
-              id: `enr-${studentId}-${cId}-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
-              studentId,
-              studentName,
-              studentEmail,
-              courseId: cId,
-              courseTitle: c?.title || 'Course',
-              status: 'requested',
-              requestedAt: now,
-            });
-          }
-        }
-        const reqDocs = await reqsCol.find({ studentId }).sort({ requestedAt: -1 }).limit(500).toArray();
-        const requests = reqDocs.map(({ _id, ...rest }) => rest);
-        return Response.json({ configured: true, ok: true, requests });
+      return Response.json({ configured: true, item: itemDoc }, { status: 201 });
+    }
+
+    // 2b. POST /api/playlists/items/{item_id}/update-video
+    if (subParts.length === 3 && subParts[0] === 'items' && subParts[2] === 'update-video') {
+      const itemId = subParts[1];
+      const normalized = normalizeDriveUrl(body.video_url || '');
+      await itemsCol.updateOne(
+        { _id: itemId },
+        { $set: { video_url: normalized, embedUrl: normalized } }
+      );
+      return Response.json({ configured: true, video_url: normalized });
+    }
+
+    // 2c. POST /api/playlists/items/{item_id}/update or delete
+    if (subParts.length === 3 && subParts[0] === 'items' && subParts[2] === 'update') {
+      const itemId = subParts[1];
+      if (body.action === 'delete') {
+        await Promise.all([
+          itemsCol.deleteOne({ _id: itemId }),
+          itemChunksCol.deleteMany({ playlist_item_id: itemId }),
+        ]);
+        return Response.json({ configured: true, deletedItemId: itemId });
       }
-
-      case 'resolve_enrollment_request':
-      case 'approve_enrollment_request':
-      case 'reject_enrollment_request': {
-        const { requestId, approvedBy = 'Instructor' } = body;
-        const nextStatus =
-          body.status ||
-          (action === 'reject_enrollment_request' ? 'rejected' : 'approved');
-        if (!requestId) {
-          return Response.json({ ok: false, error: 'Missing requestId' }, { status: 400 });
-        }
-        const reqsCol = db.collection('enrollment_requests');
-        const enrollmentsCol = db.collection('enrollments');
-        const now = new Date().toISOString();
-
-        const targetReq = await reqsCol.findOne({ id: requestId });
-        if (targetReq) {
-          await reqsCol.updateOne(
-            { id: requestId },
-            { $set: { status: nextStatus, resolvedBy: approvedBy, resolvedAt: now } }
+      const { action: _act, userRole: _role, _id: _dropId, ...patch } = body || {};
+      if (patch.video_url !== undefined || patch.embedUrl !== undefined) {
+        const norm = normalizeDriveUrl(patch.embedUrl ?? patch.video_url);
+        patch.video_url = norm;
+        patch.embedUrl = norm;
+      }
+      await itemsCol.updateOne({ _id: itemId }, { $set: patch }, { upsert: true });
+      if (Array.isArray(body.attachedChunks)) {
+        await itemChunksCol.deleteMany({ playlist_item_id: itemId });
+        if (body.attachedChunks.length > 0) {
+          await itemChunksCol.insertMany(
+            body.attachedChunks.map((c, idx) => ({
+              ...c,
+              _id: c.id || c._id || `${itemId}_chk_${idx}`,
+              id: c.id || c._id || `${itemId}_chk_${idx}`,
+              playlist_item_id: itemId,
+              chunk_index: c.chunk_index ?? idx,
+            }))
           );
-          if (nextStatus === 'approved') {
-            await enrollmentsCol.updateOne(
-              { studentId: targetReq.studentId, courseId: targetReq.courseId },
-              {
-                $setOnInsert: {
-                  id: `asg-${targetReq.studentId}-${targetReq.courseId}-${Date.now()}`,
-                  studentId: targetReq.studentId,
-                  courseId: targetReq.courseId,
-                  courseTitle: targetReq.courseTitle || 'Course',
-                  assignedBy: approvedBy,
-                  assignedAt: now,
-                  dueDate: '',
-                },
-              },
-              { upsert: true }
-            );
-          }
         }
-        const [reqDocs, enrollDocs] = await Promise.all([
-          reqsCol.find({}).sort({ requestedAt: -1 }).limit(1000).toArray(),
-          enrollmentsCol.find({}).sort({ assignedAt: -1 }).limit(1000).toArray(),
-        ]);
-        const requests = reqDocs.map(({ _id, ...rest }) => rest);
-        const enrollments = enrollDocs.map(({ _id, ...rest }) => rest);
-        return Response.json({
-          configured: true,
-          ok: true,
-          requests,
-          enrollments,
-          assignments: enrollments,
-        });
       }
+      return Response.json({ configured: true, ok: true });
+    }
 
-      case 'assign_course_students': {
-        const { courseId, courseTitle = 'Course', studentIds = [], assignedBy = 'Dr. Aris Thorne', dueDate = '' } = body;
-        if (!courseId || !Array.isArray(studentIds)) {
-          return Response.json({ ok: false, error: 'Invalid course assignment payload' }, { status: 400 });
-        }
-        const enrollmentsCol = db.collection('enrollments');
+    // 3. POST /api/playlists/{playlist_id}/assign
+    if (subParts.length === 2 && subParts[1] === 'assign') {
+      const playlistId = subParts[0];
+      const studentIds = Array.isArray(body.student_ids) ? body.student_ids : [];
+      const playlistDoc = await playlistsCol.findOne({ _id: playlistId });
+      await assignmentsCol.deleteMany({ playlist_id: playlistId });
+      if (studentIds.length > 0) {
         const now = new Date().toISOString();
+        const docs = studentIds.map((sid) => ({
+          _id: `${playlistId}_${sid}`,
+          id: `${playlistId}_${sid}`,
+          playlist_id: playlistId,
+          student_id: sid,
+          assigned_by: body.assigned_by || 'teacher',
+          assigned_at: now,
+        }));
+        await assignmentsCol.insertMany(docs);
         for (const sid of studentIds) {
-          if (!sid) continue;
           await enrollmentsCol.updateOne(
-            { studentId: sid, courseId },
+            { studentId: sid, courseId: playlistId },
             {
               $setOnInsert: {
-                id: `asg-${sid}-${courseId}-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+                id: `asg-${sid}-${playlistId}-${Date.now()}`,
                 studentId: sid,
-                courseId,
-                courseTitle,
-                assignedBy,
+                courseId: playlistId,
+                courseTitle: playlistDoc?.title || 'Course',
+                assignedBy: body.assigned_by || 'teacher',
                 assignedAt: now,
-                dueDate: dueDate || '',
+                dueDate: '',
               },
             },
             { upsert: true }
           );
         }
-        const enrollDocs = await enrollmentsCol.find({ courseId }).sort({ assignedAt: -1 }).limit(1000).toArray();
-        const enrollments = enrollDocs.map(({ _id, ...rest }) => rest);
-        return Response.json({
-          configured: true,
-          ok: true,
-          enrollments,
-          assignments: enrollments,
-        });
       }
-
-      case 'unassign_course_student': {
-        const { courseId, studentId } = body;
-        if (!courseId || !studentId) {
-          return Response.json({ ok: false, error: 'Missing courseId or studentId' }, { status: 400 });
-        }
-        const enrollmentsCol = db.collection('enrollments');
-        await enrollmentsCol.deleteOne({ courseId, studentId });
-        const enrollDocs = await enrollmentsCol.find({ courseId }).sort({ assignedAt: -1 }).limit(1000).toArray();
-        const enrollments = enrollDocs.map(({ _id, ...rest }) => rest);
-        return Response.json({
-          configured: true,
-          ok: true,
-          enrollments,
-          assignments: enrollments,
-        });
-      }
-
-      default:
-        return Response.json({ error: `Unknown action: ${action}` }, { status: 400 });
+      return Response.json({ configured: true, assigned: studentIds });
     }
-  } catch (err) {
-    console.error('MongoDB operation error:', err?.message || err);
-    return Response.json({ configured: true, fallback: true, error: 'DB operation failed' }, { status: 200 });
+
+    // 4. POST /api/playlists/items/{item_id}/generate-mcqs
+    if (subParts.length === 3 && subParts[0] === 'items' && subParts[2] === 'generate-mcqs') {
+      const itemId = subParts[1];
+      const item = await itemsCol.findOne({ _id: itemId });
+      if (!item) {
+        return Response.json({ error: 'Playlist item not found' }, { status: 404 });
+      }
+
+      if (item.cached_mcqs?.length > 0 && !body.regenerate) {
+        return Response.json({ configured: true, cached: true, mcqs: item.cached_mcqs });
+      }
+
+      const expiresAtRaw = process.env.GEMINI_KEY_EXPIRES_AT;
+      const expiresAtMs = expiresAtRaw ? Date.parse(expiresAtRaw) : NaN;
+      if (!expiresAtRaw || Number.isNaN(expiresAtMs) || Date.now() > expiresAtMs) {
+        return Response.json(
+          {
+            fallbackRecommended: true,
+            error: 'Gemini API access window (6 hours) has expired. Key disabled to prevent billing.',
+          },
+          { status: 503 }
+        );
+      }
+
+      const apiKey = process.env.GEMINI_API_KEY;
+      if (!apiKey) {
+        return Response.json({ fallbackRecommended: true, error: 'GEMINI_API_KEY missing' }, { status: 503 });
+      }
+
+      const links = await itemChunksCol.find({ playlist_item_id: itemId }).toArray();
+      const chunkIds = links.map((l) => l.chunk_id).filter(Boolean);
+      const chunkDocs =
+        chunkIds.length > 0
+          ? await docChunksCol.find({ _id: { $in: chunkIds } }).toArray()
+          : [];
+      const combinedChunkText = chunkDocs
+        .map((c) => `[${c.pageRef}]\n${c.text}`)
+        .join('\n\n')
+        .slice(0, 12000);
+
+      const ai = new GoogleGenAI({ apiKey });
+      const prompt = `Generate 5 high-retention "must-know" MCQs strictly grounded in this lesson's video metadata and attached PDF chunks.
+Lesson: ${item.code} ${item.title}
+Video Metadata: ${JSON.stringify(item.video_metadata)}
+Attached PDF Chunks:
+${combinedChunkText || 'Use video metadata topic.'}`;
+
+      const response = await ai.models.generateContent({
+        model: 'gemini-3.5-flash-lite',
+        contents: prompt,
+        config: {
+          systemInstruction:
+            'You are cogniraAI educational assessment generator. Generate practical, conceptual MCQs strictly grounded in the provided lesson metadata and PDF chunks.',
+          maxOutputTokens: 1200,
+          temperature: 0.3,
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              mcqs: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    id: { type: Type.STRING },
+                    question: { type: Type.STRING },
+                    options: { type: Type.ARRAY, items: { type: Type.STRING } },
+                    correctIndex: { type: Type.INTEGER },
+                    conceptTag: { type: Type.STRING },
+                    explanation: { type: Type.STRING },
+                  },
+                  required: ['id', 'question', 'options', 'correctIndex', 'conceptTag', 'explanation'],
+                },
+              },
+            },
+            required: ['mcqs'],
+          },
+        },
+      });
+
+      const parsed = JSON.parse(response.text || '{}');
+      const mcqs = parsed.mcqs || [];
+      await itemsCol.updateOne({ _id: itemId }, { $set: { cached_mcqs: mcqs } });
+      return Response.json({ configured: true, cached: false, mcqs });
+    }
   }
+
+  return Response.json({ error: 'Not Found' }, { status: 404 });
 };
