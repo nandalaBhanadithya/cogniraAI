@@ -1,11 +1,10 @@
 // src/components/PlaylistTheater.jsx
-import React, { useState, useEffect, useRef, useCallback } from 'react';
+import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { createPortal } from 'react-dom';
 import {
   ArrowLeft,
   Play,
   Pause,
-  Trash2,
   ChevronDown,
   ChevronRight,
   ClipboardCheck,
@@ -25,7 +24,6 @@ import {
 import FloatingNotepad from './FloatingNotepad';
 import PDFReferenceReader from './student/PDFReferenceReader';
 import FullViewQuizArena from './student/FullViewQuizArena';
-import CrushDeleteButton from './CrushDeleteButton';
 import { parseVttToCues } from '../utils/vttParser';
 import {
   listAssignedPlaylistsForStudent,
@@ -39,7 +37,6 @@ import {
 } from '../services/playlistClient';
 import {
   listVideoNotes,
-  deleteVideoNote,
   getPdfPageProgress,
   markPdfPageRead,
   getVideoResumeState,
@@ -113,24 +110,24 @@ export default function PlaylistTheater({
   isPreviewMode = false,
   theme = 'dark',
 }) {
+  const effectiveStudentId = studentId || DEFAULT_STUDENT_ID;
   const [playlistData, setPlaylistData] = useState(() =>
-    loadTheaterPlaylistSnapshot(playlistId, studentId)
+    loadTheaterPlaylistSnapshot(playlistId, effectiveStudentId)
   );
   const [progressMap, setProgressMap] = useState(() =>
-    getStudentLessonProgress(studentId || DEFAULT_STUDENT_ID)
+    getStudentLessonProgress(effectiveStudentId)
   );
   const [materials] = useState(() => getCachedMaterials() || []);
 
   useEffect(() => {
-    const sid = studentId || DEFAULT_STUDENT_ID;
     const syncSnapshot = () => {
-      setPlaylistData(loadTheaterPlaylistSnapshot(playlistId, sid));
-      setProgressMap(getStudentLessonProgress(sid));
+      setPlaylistData(loadTheaterPlaylistSnapshot(playlistId, effectiveStudentId));
+      setProgressMap(getStudentLessonProgress(effectiveStudentId));
     };
     syncSnapshot();
     window.addEventListener('cognira-playlist-updated', syncSnapshot);
     return () => window.removeEventListener('cognira-playlist-updated', syncSnapshot);
-  }, [playlistId, studentId]);
+  }, [playlistId, effectiveStudentId]);
 
   const playlists = Array.isArray(playlistData?.playlists) ? playlistData.playlists : [];
   const activePlaylist =
@@ -152,7 +149,6 @@ export default function PlaylistTheater({
   );
   const [collapsedModuleIds, setCollapsedModuleIds] = useState({});
 
-  // 'lecture' (70/30 split) | 'notes' (Full-View Notes) | 'quiz' (Full-View 6-MCQ) | 'pdf' (Full-View PDF)
   const [viewMode, setViewMode] = useState('lecture');
 
   const activeCourseId = activePlaylist?.id || activePlaylist?._id || playlistId || 'general';
@@ -164,7 +160,6 @@ export default function PlaylistTheater({
   const activeItem = items.find((it) => (it?.id || it?._id) === activeItemId) || items[0] || null;
   const activeVideoId = activeItem?.id || activeItem?._id || 'default-video';
 
-  // Playback & Fullscreen Stage State
   const fullscreenRef = useRef(null);
   const videoElRef = useRef(null);
   const cueRefs = useRef({});
@@ -172,7 +167,7 @@ export default function PlaylistTheater({
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
   const [ccEnabled, setCcEnabled] = useState(true);
-  const [sidebarTab, setSidebarTab] = useState('curriculum'); // 'curriculum' | 'transcript' | 'tutor' | 'doubts'
+  const [sidebarTab, setSidebarTab] = useState('curriculum');
   const [doubtDraft, setDoubtDraft] = useState('');
   const [doubtError, setDoubtError] = useState('');
   const [doubtVersion, setDoubtVersion] = useState(0);
@@ -186,7 +181,7 @@ export default function PlaylistTheater({
   const [assignmentNotice, setAssignmentNotice] = useState('');
   const [assignmentVersion, setAssignmentVersion] = useState(0);
   const [playbackSpeed, setPlaybackSpeed] = useState(() =>
-    getPreferredPlaybackSpeed(studentId || DEFAULT_STUDENT_ID)
+    getPreferredPlaybackSpeed(effectiveStudentId)
   );
   const currentTimeRef = useRef(0);
   useEffect(() => {
@@ -205,16 +200,101 @@ export default function PlaylistTheater({
 
   const resolvedStudentName = getCurrentSession()?.name || 'Student';
 
-  const certificateEligibility = React.useMemo(() => {
+  const [pdfSession, setPdfSession] = useState(null);
+  const [pdfCurrentPage, setPdfCurrentPage] = useState(1);
+  const [pdfProgressById, setPdfProgressById] = useState({});
+
+  // Compute per-module completion (locked lectures = incomplete/0%) and entire course completion
+  const { moduleProgressById, entireCourseCompletionPct } = useMemo(() => {
+    const attempts = getCachedQuizAttempts(effectiveStudentId);
+    const modPctMap = {};
+    let courseScoreSum = 0;
+    let totalCourseLectures = 0;
+
+    courseModules.forEach((mod, modIdx) => {
+      const prevMod = modIdx > 0 ? courseModules[modIdx - 1] : null;
+      const unlockCheck = evaluateModuleUnlock({
+        module: mod,
+        prevModule: prevMod,
+        prevModuleItems: prevMod?.lectures || [],
+        progressMap,
+        attempts,
+        isPreviewMode,
+      });
+      const isModLocked = !unlockCheck.unlocked;
+      const modLectures = Array.isArray(mod?.lectures) ? mod.lectures : [];
+
+      if (modLectures.length === 0) {
+        modPctMap[mod.id] = { isLocked: isModLocked, reason: unlockCheck.reason, pct: 0 };
+        return;
+      }
+
+      if (isModLocked) {
+        modPctMap[mod.id] = { isLocked: true, reason: unlockCheck.reason, pct: 0 };
+        totalCourseLectures += modLectures.length;
+        // Locked lectures count as incomplete (0 contribution)
+        return;
+      }
+
+      let modSum = 0;
+      modLectures.forEach((lec) => {
+        const lid = lec.id || lec._id;
+        const lp = progressMap[lid] || {};
+        const videoScore = lp.video_completed ? 100 : 0;
+        const quizScore = lp.active_learning_completed ? 100 : 0;
+        const lecChunks = itemChunks.filter((c) => c.playlist_item_id === lid);
+        const lecPdfId =
+          lecChunks[0]?.document_id ||
+          materials[0]?._id ||
+          materials[0]?.id ||
+          `pdf-${lid}`;
+        const lecPdfProg = pdfProgressById[lecPdfId];
+        const lecTotalPages = Math.max(
+          1,
+          lecPdfProg?.totalPages ||
+            Math.max(lecChunks.length, materials[0]?.pageCount || 4, 3)
+        );
+        const lecReadPages = lecPdfProg?.readPages?.length || 0;
+        const pdfScore = Math.min(100, Math.round((lecReadPages / lecTotalPages) * 100));
+        const lecPct = (videoScore + pdfScore + quizScore) / 3;
+        modSum += lecPct;
+        courseScoreSum += lecPct;
+        totalCourseLectures += 1;
+      });
+
+      modPctMap[mod.id] = {
+        isLocked: false,
+        reason: '',
+        pct: Math.round(modSum / modLectures.length),
+      };
+    });
+
+    const overallPct =
+      totalCourseLectures > 0 ? Math.round(courseScoreSum / totalCourseLectures) : 0;
+
+    return {
+      moduleProgressById: modPctMap,
+      entireCourseCompletionPct: overallPct,
+    };
+  }, [
+    courseModules,
+    progressMap,
+    itemChunks,
+    materials,
+    pdfProgressById,
+    effectiveStudentId,
+    isPreviewMode,
+  ]);
+
+  const certificateEligibility = useMemo(() => {
     if (isPreviewMode || !activeCourseId) return null;
-    return evaluateCertificateEligibility(studentId || DEFAULT_STUDENT_ID, activeCourseId);
-  }, [isPreviewMode, activeCourseId, studentId, progressMap, assignmentVersion, certRefreshTick]);
+    return evaluateCertificateEligibility(effectiveStudentId, activeCourseId);
+  }, [isPreviewMode, activeCourseId, effectiveStudentId, progressMap, assignmentVersion, certRefreshTick]);
 
   useEffect(() => {
     if (isPreviewMode || !activeCourseId || !certificateEligibility?.eligible) return;
-    const sid = studentId || DEFAULT_STUDENT_ID;
     issueCertificateIfEligible({
-      userId: sid,
+      userId: effectiveStudentId,
       studentName: resolvedStudentName,
       courseId: activeCourseId,
       courseName: activePlaylist?.title || certificateEligibility.courseTitle,
@@ -227,7 +307,7 @@ export default function PlaylistTheater({
   }, [
     isPreviewMode,
     activeCourseId,
-    studentId,
+    effectiveStudentId,
     certificateEligibility,
     activePlaylist?.title,
     resolvedStudentName,
@@ -241,7 +321,6 @@ export default function PlaylistTheater({
     return () => document.removeEventListener('fullscreenchange', onFullscreenChange);
   }, []);
 
-  // Subscribe to cross-tab storage & in-tab doubt updates without re-dispatching writes
   useEffect(() => {
     const DOUBT_KEYS = new Set([
       'cogniraai_doubt_messages',
@@ -263,7 +342,7 @@ export default function PlaylistTheater({
       window.removeEventListener('storage', handleStorage);
       window.removeEventListener('cognira:doubts-updated', handleCustom);
     };
-  }, [activeCourseId, studentId]);
+  }, [activeCourseId, effectiveStudentId]);
 
   useEffect(() => {
     if (!isPlaying || viewMode !== 'lecture') return;
@@ -273,16 +352,14 @@ export default function PlaylistTheater({
     return () => clearInterval(timer);
   }, [isPlaying, viewMode, activeVideoId]);
 
-  // Persist lastWatchedSeconds every 15s during playback, on visibilitychange, and on unmount
   useEffect(() => {
-    const sid = studentId || DEFAULT_STUDENT_ID;
     const persistNow = () => {
       const pos = videoElRef.current
         ? Math.floor(videoElRef.current.currentTime || 0)
         : currentTimeRef.current;
       const dur = videoElRef.current?.duration || durationSecs;
       saveVideoResumeState({
-        userId: sid,
+        userId: effectiveStudentId,
         courseId: activeCourseId,
         lectureId: activeVideoId,
         lastWatchedSeconds: pos,
@@ -300,9 +377,8 @@ export default function PlaylistTheater({
       document.removeEventListener('visibilitychange', onVisChange);
       persistNow();
     };
-  }, [isPlaying, studentId, activeCourseId, activeVideoId]);
+  }, [isPlaying, effectiveStudentId, activeCourseId, activeVideoId]);
 
-  // Input-safe keyboard shortcuts: Space (play/pause), ArrowLeft (-10s), ArrowRight (+10s)
   useEffect(() => {
     if (viewMode !== 'lecture') return undefined;
     const onKeyDown = (e) => {
@@ -350,7 +426,7 @@ export default function PlaylistTheater({
   }, [viewMode]);
 
   const handleSelectSpeed = (speed) => {
-    const next = savePreferredPlaybackSpeed(studentId || DEFAULT_STUDENT_ID, speed);
+    const next = savePreferredPlaybackSpeed(effectiveStudentId, speed);
     setPlaybackSpeed(next);
     if (videoElRef.current) {
       videoElRef.current.playbackRate = next;
@@ -373,35 +449,24 @@ export default function PlaylistTheater({
     }
   };
 
-  // Per-video saved notes list + Dock <-> Float toggle for shared FloatingNotepad
   const [videoNotes, setVideoNotes] = useState([]);
   const [isNotepadFloating, setIsNotepadFloating] = useState(false);
 
   const refreshVideoNotes = useCallback(() => {
-    listVideoNotes(activeVideoId, studentId || DEFAULT_STUDENT_ID, activeCourseId)
+    listVideoNotes(activeVideoId, effectiveStudentId, activeCourseId)
       .then((list) => setVideoNotes(Array.isArray(list) ? list : []))
       .catch(() => setVideoNotes([]));
-  }, [activeVideoId, studentId, activeCourseId]);
+  }, [activeVideoId, effectiveStudentId, activeCourseId]);
 
   useEffect(() => {
     refreshVideoNotes();
   }, [refreshVideoNotes]);
 
-  const handleDeleteNote = async (noteId) => {
-    await deleteVideoNote(noteId);
-    setVideoNotes((prev) => prev.filter((n) => n.id !== noteId));
-  };
-
-  // Full-View PDF Reference Reader & Page-Read Tracking
-  const [pdfSession, setPdfSession] = useState(null);
-  const [pdfCurrentPage, setPdfCurrentPage] = useState(1);
-  const [pdfProgressById, setPdfProgressById] = useState({});
-
   useEffect(() => {
     const onPdfProgress = (e) => {
       const detail = e?.detail;
       if (!detail?.pdfId || !detail?.progress) return;
-      if (detail.studentId && detail.studentId !== (studentId || DEFAULT_STUDENT_ID)) return;
+      if (detail.studentId && detail.studentId !== effectiveStudentId) return;
       setPdfProgressById((prev) => ({
         ...prev,
         [detail.pdfId]: detail.progress,
@@ -409,7 +474,7 @@ export default function PlaylistTheater({
     };
     window.addEventListener('cognira-pdf-progress-updated', onPdfProgress);
     return () => window.removeEventListener('cognira-pdf-progress-updated', onPdfProgress);
-  }, [studentId]);
+  }, [effectiveStudentId]);
 
   const openPdfReaderForItem = async (item) => {
     if (!item) return;
@@ -435,28 +500,14 @@ export default function PlaylistTheater({
     setPdfCurrentPage(1);
     setViewMode('pdf');
 
-    const existing = await getPdfPageProgress(pdfId, pages.length, studentId || DEFAULT_STUDENT_ID);
-    const updated = await markPdfPageRead(pdfId, 1, pages.length, studentId || DEFAULT_STUDENT_ID);
+    const existing = await getPdfPageProgress(pdfId, pages.length, effectiveStudentId);
+    const updated = await markPdfPageRead(pdfId, 1, pages.length, effectiveStudentId);
     setPdfProgressById((prev) => ({
       ...prev,
       [pdfId]: updated || existing,
     }));
   };
 
-  const handleTurnPdfPage = async (nextPage) => {
-    if (!pdfSession) return;
-    const clamped = Math.max(1, Math.min(pdfSession.pages.length, nextPage));
-    setPdfCurrentPage(clamped);
-    const updated = await markPdfPageRead(
-      pdfSession.pdfId,
-      clamped,
-      pdfSession.pages.length,
-      studentId || DEFAULT_STUDENT_ID
-    );
-    setPdfProgressById((prev) => ({ ...prev, [pdfSession.pdfId]: updated }));
-  };
-
-  // Full-View 6-MCQ Quiz Arena (Hides Video While Testing; $0 API cost cached sampling)
   const [quizItem, setQuizItem] = useState(null);
   const [sampledQuizMcqs, setSampledQuizMcqs] = useState([]);
 
@@ -464,7 +515,7 @@ export default function PlaylistTheater({
     if (!item) return;
     const iid = item.id || item._id;
     const sampled = sampleQuizQuestions({
-      userId: studentId || DEFAULT_STUDENT_ID,
+      userId: effectiveStudentId,
       courseId: activeCourseId,
       moduleId: item.moduleId || null,
       lectureId: iid,
@@ -477,7 +528,7 @@ export default function PlaylistTheater({
         ? sampled
         : sampleSixUniqueLectureMcqs({
             itemId: iid,
-            studentId: studentId || DEFAULT_STUDENT_ID,
+            studentId: effectiveStudentId,
             pool: item.cached_mcqs || [],
           });
     setActiveItemId(iid);
@@ -487,7 +538,7 @@ export default function PlaylistTheater({
   };
 
   const embed = getEmbedVideoUrl(activeItem?.video_url);
-  const transcriptCues = React.useMemo(
+  const transcriptCues = useMemo(
     () =>
       parseVttToCues(
         activeItem?.subtitlesVtt || '',
@@ -512,7 +563,7 @@ export default function PlaylistTheater({
     };
   }, [activeItem?.subtitlesVtt]);
 
-  const activeCueId = React.useMemo(() => {
+  const activeCueId = useMemo(() => {
     const found = transcriptCues.find(
       (c) => currentTime >= c.startSeconds && currentTime < c.endSeconds
     );
@@ -559,7 +610,7 @@ export default function PlaylistTheater({
         onJumpToTime={(secs) => setCurrentTime(secs)}
         activeVideoTitle={activeItem?.title || 'Lecture'}
         theme={theme}
-        userId={studentId || DEFAULT_STUDENT_ID}
+        userId={effectiveStudentId}
         courseId={activeCourseId}
         lectureId={activeVideoId}
         docked={forceDocked ? true : !isNotepadFloating}
@@ -578,7 +629,6 @@ export default function PlaylistTheater({
       ref={fullscreenRef}
       className="min-h-screen w-full bg-slate-50 dark:bg-[#090d16] text-slate-900 dark:text-slate-100 flex flex-col relative"
     >
-      {/* Minimal Isolated Theater Top Bar */}
       <header className="h-14 px-4 sm:px-6 border-b border-slate-200 dark:border-slate-800/80 bg-white/95 dark:bg-[#090d16] flex items-center justify-between gap-4 shrink-0">
         <div className="flex items-center gap-3 min-w-0">
           {viewMode !== 'lecture' ? (
@@ -602,7 +652,7 @@ export default function PlaylistTheater({
           )}
           <div className="min-w-0">
             <p className="text-[11px] font-bold uppercase tracking-wider text-indigo-600 dark:text-indigo-400 truncate">
-              {activePlaylist?.title || 'Course Theater'}
+              {activePlaylist?.title || 'Course Theater'} • Course Progress: {entireCourseCompletionPct}%
             </p>
             <h1 className="text-xs sm:text-sm font-extrabold text-slate-900 dark:text-slate-100 truncate">
               {activeItem?.code ? `${activeItem.code} • ` : ''}
@@ -661,17 +711,15 @@ export default function PlaylistTheater({
         )}
       </header>
 
-      {/* Full-View Notes Workspace (Reuses Shared FloatingNotepad) */}
       {viewMode === 'notes' && (
         <div className="flex-1 max-w-4xl w-full mx-auto p-4 sm:p-6 space-y-5">
           {renderSharedNotepad(true)}
         </div>
       )}
 
-      {/* Unified Full-View 6-MCQ Quiz Arena (Video Hidden While Testing) */}
       {viewMode === 'quiz' && quizItem && (
         <FullViewQuizArena
-          userId={studentId || DEFAULT_STUDENT_ID}
+          userId={effectiveStudentId}
           courseId={activeCourseId}
           lectureId={quizItem.id || quizItem._id}
           topicTitle={quizItem.title}
@@ -679,17 +727,16 @@ export default function PlaylistTheater({
           isPreviewMode={false}
           onBack={() => setViewMode('lecture')}
           onCompleted={() =>
-            setProgressMap(getStudentLessonProgress(studentId || DEFAULT_STUDENT_ID))
+            setProgressMap(getStudentLessonProgress(effectiveStudentId))
           }
         />
       )}
 
-      {/* End-of-Course 45-Minute Final Comprehensive Exam */}
       {viewMode === 'course_exam' && (() => {
         const examCfg = getCourseExamConfig(activeCourseId);
         return (
           <FullViewQuizArena
-            userId={studentId || DEFAULT_STUDENT_ID}
+            userId={effectiveStudentId}
             courseId={activeCourseId}
             lectureId={`course-exam-${activeCourseId}`}
             topicTitle={examCfg.title}
@@ -704,19 +751,18 @@ export default function PlaylistTheater({
               setCourseExamQuestions(rebuilt.questions);
             }}
             onCompleted={() => {
-              setProgressMap(getStudentLessonProgress(studentId || DEFAULT_STUDENT_ID));
+              setProgressMap(getStudentLessonProgress(effectiveStudentId));
               setCertRefreshTick((t) => t + 1);
             }}
           />
         );
       })()}
 
-      {/* Full-View Practical Assignment Submission & Graded Rubric View */}
       {viewMode === 'assignment' && activeAssignment && (() => {
         void assignmentVersion;
         const mySub = listAssignmentSubmissions({
           courseId: activeCourseId,
-          studentId: studentId || DEFAULT_STUDENT_ID,
+          studentId: effectiveStudentId,
         }).find((s) => s.assignmentId === activeAssignment.id);
 
         return (
@@ -738,7 +784,6 @@ export default function PlaylistTheater({
                 {activeAssignment.prompt}
               </p>
 
-              {/* Rubric Criteria Breakdown */}
               <div className="space-y-2">
                 <h3 className="text-xs font-bold uppercase tracking-wider text-slate-400">
                   Grading Rubric ({activeAssignment.totalMaxPoints} pts total)
@@ -770,7 +815,6 @@ export default function PlaylistTheater({
                 </div>
               )}
 
-              {/* Student Submission Form */}
               <div className="space-y-3 pt-2 border-t border-slate-800">
                 {assignmentNotice && (
                   <p className="text-xs text-emerald-400 font-semibold">{assignmentNotice}</p>
@@ -810,7 +854,7 @@ export default function PlaylistTheater({
                     const res = submitPracticalAssignment({
                       assignmentId: activeAssignment.id,
                       courseId: activeCourseId,
-                      studentId: studentId || DEFAULT_STUDENT_ID,
+                      studentId: effectiveStudentId,
                       studentName: resolvedStudentName,
                       submissionMode: activeAssignment.submissionMode,
                       content: assignmentDraft,
@@ -833,7 +877,6 @@ export default function PlaylistTheater({
         );
       })()}
 
-      {/* Full-View PDF Reference Reader with Concept Index & Shared Notepad */}
       {viewMode === 'pdf' && pdfSession && (
         <div data-testid="theater-fullview-pdf">
           <PDFReferenceReader
@@ -847,17 +890,15 @@ export default function PlaylistTheater({
               highlightSnippet: p.text,
             }))}
             initialPage={pdfCurrentPage}
-            userId={studentId || DEFAULT_STUDENT_ID}
+            userId={effectiveStudentId}
             courseId={activeCourseId}
             onBack={() => setViewMode('lecture')}
           />
         </div>
       )}
 
-      {/* Default 70% Left / 30% Right Lecture Theater Split */}
       {viewMode === 'lecture' && (
         <div className="flex-1 flex flex-col lg:flex-row w-full max-w-[1600px] mx-auto gap-5 p-4 sm:p-6">
-          {/* LEFT STAGE (70% or 100% when sidebar collapsed): Video Player + Docked/Floating Note Taker */}
           <div
             className={`${
               isSidebarCollapsed ? 'w-full' : 'w-full lg:w-[70%]'
@@ -892,7 +933,7 @@ export default function PlaylistTheater({
                       const el = e.currentTarget;
                       el.playbackRate = playbackSpeed;
                       const resume = getVideoResumeState({
-                        userId: studentId || DEFAULT_STUDENT_ID,
+                        userId: effectiveStudentId,
                         courseId: activeCourseId,
                         lectureId: activeVideoId,
                       });
@@ -910,7 +951,7 @@ export default function PlaylistTheater({
                     onPause={(e) => {
                       setIsPlaying(false);
                       saveVideoResumeState({
-                        userId: studentId || DEFAULT_STUDENT_ID,
+                        userId: effectiveStudentId,
                         courseId: activeCourseId,
                         lectureId: activeVideoId,
                         lastWatchedSeconds: Math.floor(e.currentTarget.currentTime || 0),
@@ -919,8 +960,13 @@ export default function PlaylistTheater({
                     }}
                     onTimeUpdate={(e) => setCurrentTime(Math.floor(e.currentTarget.currentTime || 0))}
                     onEnded={() => {
-                      markLessonVideoCompleted(studentId || DEFAULT_STUDENT_ID, activeVideoId, durationSecs);
-                      setProgressMap(getStudentLessonProgress(studentId || DEFAULT_STUDENT_ID));
+                      markLessonVideoCompleted({
+                        itemId: activeVideoId,
+                        studentId: effectiveStudentId,
+                        watchedPct: 100,
+                      }).then(() => {
+                        setProgressMap(getStudentLessonProgress(effectiveStudentId));
+                      });
                     }}
                     className="w-full aspect-video bg-black"
                   >
@@ -1016,8 +1062,13 @@ export default function PlaylistTheater({
                     <button
                       type="button"
                       onClick={() => {
-                        markLessonVideoCompleted(studentId || DEFAULT_STUDENT_ID, activeVideoId, durationSecs);
-                        setProgressMap(getStudentLessonProgress(studentId || DEFAULT_STUDENT_ID));
+                        markLessonVideoCompleted({
+                          itemId: activeVideoId,
+                          studentId: effectiveStudentId,
+                          watchedPct: 100,
+                        }).then(() => {
+                          setProgressMap(getStudentLessonProgress(effectiveStudentId));
+                        });
                       }}
                       className="px-3 py-1 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 text-emerald-300 text-[11px] font-bold cursor-pointer"
                     >
@@ -1030,11 +1081,9 @@ export default function PlaylistTheater({
 
             {renderSharedNotepad(false)}
 
-            {/* End-of-Course Dual-Gate Certificate Progress / Ready Banner */}
             {!isPreviewMode && activeCourseId && (() => {
               void certRefreshTick;
-              const sid = studentId || DEFAULT_STUDENT_ID;
-              const earned = listUserCertificates(sid).find(
+              const earned = listUserCertificates(effectiveStudentId).find(
                 (c) => (c.course_id || c.courseId) === activeCourseId && c.status !== 'revoked'
               );
               if (earned) {
@@ -1083,10 +1132,8 @@ export default function PlaylistTheater({
             })()}
           </div>
 
-          {/* RIGHT CURRICULUM, TRANSCRIPT & DOUBT CHAT SIDEBAR (30%) */}
           {!isSidebarCollapsed && (
           <aside className="w-full lg:w-[30%] flex flex-col gap-5">
-            {/* Sidebar Mode Switcher: Curriculum | Transcript | AI Tutor | Ask a Doubt */}
             <div className="grid grid-cols-4 p-1 rounded-2xl bg-slate-200/80 dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
               <button
                 type="button"
@@ -1168,7 +1215,6 @@ export default function PlaylistTheater({
             )}
 
             {sidebarTab === 'doubts' && (() => {
-              const effectiveStudentId = studentId || DEFAULT_STUDENT_ID;
               const session = getCurrentSession();
               const resolvedStudentCode =
                 session?.studentCode || getStudentCodeForUser(effectiveStudentId) || '';
@@ -1194,7 +1240,6 @@ export default function PlaylistTheater({
                   <h3 className="text-xs font-bold uppercase tracking-wider text-indigo-600 dark:text-indigo-400">
                     Course Doubt Chat
                   </h3>
-                  {/* Searchable Pinned FAQs Accordion */}
                   {(() => {
                     const faqs = listLectureFaqs({
                       courseId: activeCourseId,
@@ -1478,62 +1523,34 @@ export default function PlaylistTheater({
               </section>
             )}
 
-            {/* 2-Level Curriculum Tree: Main Module Folder -> Sub-Lecture -> Action Rows */}
             {sidebarTab === 'curriculum' && (
             <section className="bg-white dark:bg-slate-900/90 border border-slate-200 dark:border-slate-800 text-slate-900 dark:text-slate-100 rounded-3xl p-5 space-y-3 flex-1">
-              <h2 className="text-sm font-bold text-slate-900 dark:text-slate-100">Lecture Curriculum</h2>
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="text-sm font-bold text-slate-900 dark:text-slate-100">Lecture Curriculum</h2>
+                <span
+                  data-testid="entire-course-completion-badge"
+                  className="text-[11px] font-mono font-bold px-2.5 py-0.5 rounded-full bg-indigo-500/15 text-indigo-600 dark:text-indigo-300 border border-indigo-500/30"
+                >
+                  Course: {entireCourseCompletionPct}%
+                </span>
+              </div>
 
               {items.length === 0 && totalModuleLectures === 0 ? (
                 <p className="text-xs text-slate-400">No lectures in this course yet.</p>
               ) : (
                 <div className="space-y-3">
-                  {courseModules.map((mod, modIdx) => {
-                    const prevMod = modIdx > 0 ? courseModules[modIdx - 1] : null;
-                    const unlockCheck = evaluateModuleUnlock({
-                      module: mod,
-                      prevModule: prevMod,
-                      prevModuleItems: prevMod?.lectures || [],
-                      progressMap,
-                      attempts: getCachedQuizAttempts(studentId || DEFAULT_STUDENT_ID),
-                      isPreviewMode,
-                    });
-                    const isLocked = !unlockCheck.unlocked;
+                  {courseModules.map((mod) => {
+                    const modMeta = moduleProgressById[mod.id] || {
+                      isLocked: false,
+                      reason: '',
+                      pct: 0,
+                    };
+                    const isLocked = modMeta.isLocked;
+                    const folderCompletionPct = isLocked ? 0 : modMeta.pct;
                     const isModExpanded = !isLocked && !collapsedModuleIds[mod.id];
                     const modAssignments = listPracticalAssignments(activeCourseId).filter(
                       (a) => !a.moduleId || a.moduleId === mod.id
                     );
-                    const modLectures = mod.lectures || [];
-                    const folderCompletionPct =
-                      modLectures.length > 0
-                        ? Math.round(
-                            modLectures.reduce((acc, lec) => {
-                              const lid = lec.id || lec._id;
-                              const lp = progressMap[lid] || {};
-                              const videoScore = lp.video_completed ? 100 : 0;
-                              const quizScore = lp.active_learning_completed ? 100 : 0;
-                              const lecChunks = itemChunks.filter(
-                                (c) => c.playlist_item_id === lid
-                              );
-                              const lecPdfId =
-                                lecChunks[0]?.document_id ||
-                                materials[0]?._id ||
-                                materials[0]?.id ||
-                                `pdf-${lid}`;
-                              const lecPdfProg = pdfProgressById[lecPdfId];
-                              const lecTotalPages = Math.max(
-                                1,
-                                lecPdfProg?.totalPages ||
-                                  Math.max(lecChunks.length, materials[0]?.pageCount || 4, 3)
-                              );
-                              const lecReadPages = lecPdfProg?.readPages?.length || 0;
-                              const pdfScore = Math.min(
-                                100,
-                                Math.round((lecReadPages / lecTotalPages) * 100)
-                              );
-                              return acc + (videoScore + pdfScore + quizScore) / 3;
-                            }, 0) / modLectures.length
-                          )
-                        : 0;
                     const donutR = 9;
                     const donutCirc = 2 * Math.PI * donutR;
                     const donutDash = (folderCompletionPct / 100) * donutCirc;
@@ -1544,7 +1561,6 @@ export default function PlaylistTheater({
                         data-testid={`theater-module-folder-${mod.id}`}
                         className="rounded-2xl bg-slate-50 dark:bg-slate-950/50 border border-slate-200 dark:border-slate-800/90 overflow-hidden"
                       >
-                        {/* Level 1: Main Module Folder Header + Compact 24x24 Folder Donut */}
                         <button
                           type="button"
                           aria-expanded={isModExpanded}
@@ -1617,18 +1633,16 @@ export default function PlaylistTheater({
                           </span>
                         </button>
 
-                        {/* Locked Prerequisite / Drip Requirement Banner */}
                         {isLocked && (
                           <div
                             data-testid={`module-locked-banner-${mod.id}`}
                             className="px-3.5 py-2 bg-rose-500/10 text-[11px] font-semibold text-rose-300 flex items-center gap-1.5"
                           >
                             <Lock className="w-3 h-3 shrink-0" />
-                            <span>{unlockCheck.reason}</span>
+                            <span>{modMeta.reason} • Lectures remain incomplete</span>
                           </div>
                         )}
 
-                        {/* Level 2: Nested Sub-Lecture Rows + Practical Assignments */}
                         {isModExpanded && (
                           <div className="p-2 space-y-2">
                             {(mod.lectures || []).map((item) => {
@@ -1677,7 +1691,6 @@ export default function PlaylistTheater({
 
                                   {isExpanded && (
                                     <div className="px-3 pb-3 pt-1 space-y-1.5 border-t border-slate-200 dark:border-slate-800/80 text-xs">
-                                      {/* 1. Lecture Video */}
                                       <button
                                         type="button"
                                         onClick={() => {
@@ -1695,7 +1708,6 @@ export default function PlaylistTheater({
                                         </span>
                                       </button>
 
-                                      {/* 2. Read PDF */}
                                       <button
                                         type="button"
                                         aria-label="Read PDF / Ref PDF"
@@ -1711,7 +1723,6 @@ export default function PlaylistTheater({
                                         </span>
                                       </button>
 
-                                      {/* 3. Take a Quiz */}
                                       <button
                                         type="button"
                                         aria-label="Take a Quiz / Related Test"
@@ -1736,7 +1747,6 @@ export default function PlaylistTheater({
                               );
                             })}
 
-                            {/* Practical Assignments inside Module Folder */}
                             {modAssignments.map((asgn) => (
                               <button
                                 key={asgn.id}
@@ -1765,7 +1775,6 @@ export default function PlaylistTheater({
                     );
                   })}
 
-                  {/* Pinned Terminal Module Slot: Final Course Exam */}
                   {(() => {
                     const examCfg = getCourseExamConfig(activeCourseId);
                     const unlocked =
@@ -1830,7 +1839,6 @@ export default function PlaylistTheater({
         </div>
       )}
 
-      {/* Single Unified Floating Notes Trigger (Full Video / Collapsed Sidebar, Hidden While Open or in Preview Mode) */}
       {viewMode === 'lecture' &&
         !isPreviewMode &&
         (isSidebarCollapsed || isVideoFullscreen) &&
@@ -1859,11 +1867,11 @@ export default function PlaylistTheater({
       <CourseCompletionModal
         isOpen={completionModalOpen}
         onClose={() => setCompletionModalOpen(false)}
-        certificate={listUserCertificates(studentId || DEFAULT_STUDENT_ID).find(
+        certificate={listUserCertificates(effectiveStudentId).find(
           (c) => (c.course_id || c.courseId) === activeCourseId && c.status !== 'revoked'
         )}
         initialView="celebration"
-        userId={studentId || DEFAULT_STUDENT_ID}
+        userId={effectiveStudentId}
       />
     </div>
   );

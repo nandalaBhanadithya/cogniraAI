@@ -19,6 +19,21 @@ async function getDb() {
   return cachedClient.db(DB_NAME);
 }
 
+function getStudentAliasList(studentId) {
+  const clean = String(studentId || 'student-alex-liu-2026').trim();
+  if (!clean) return ['student-alex-liu-2026', 'usr-student-alex'];
+  if (clean === 'usr-student-alex' || clean === 'student-alex-liu-2026') {
+    return ['student-alex-liu-2026', 'usr-student-alex'];
+  }
+  return [clean];
+}
+
+function getCanonicalStudentId(studentId) {
+  const clean = String(studentId || 'student-alex-liu-2026').trim();
+  if (clean === 'usr-student-alex') return 'student-alex-liu-2026';
+  return clean || 'student-alex-liu-2026';
+}
+
 export default async (req) => {
   if (req.method === 'OPTIONS') {
     return new Response(null, {
@@ -48,17 +63,27 @@ export default async (req) => {
   }
 
   const progressCol = db.collection('lesson_progress');
+  const pdfProgressCol = db.collection('pdf_page_progress');
   const itemsCol = db.collection('playlist_items');
 
   if (req.method === 'GET') {
-    const studentId = url.searchParams.get('student_id') || 'student-alex-liu-2026';
-    const docs = await progressCol.find({ student_id: studentId }).toArray();
-    return Response.json({ configured: true, progress: docs });
+    const rawStudentId =
+      url.searchParams.get('student_id') ||
+      url.searchParams.get('studentId') ||
+      'student-alex-liu-2026';
+    const aliases = getStudentAliasList(rawStudentId);
+    const [docs, pdfDocs] = await Promise.all([
+      progressCol.find({ student_id: { $in: aliases } }).toArray(),
+      pdfProgressCol.find({ student_id: { $in: aliases } }).toArray(),
+    ]);
+    return Response.json({
+      configured: true,
+      progress: docs,
+      pdfProgress: pdfDocs,
+    });
   }
 
-  if (req.method === 'POST' && subParts.length === 2) {
-    const itemId = subParts[0];
-    const action = subParts[1];
+  if (req.method === 'POST') {
     let body = {};
     try {
       body = await req.json();
@@ -66,79 +91,140 @@ export default async (req) => {
       return Response.json({ error: 'Invalid JSON payload' }, { status: 400 });
     }
 
-    const studentId = body.student_id || 'student-alex-liu-2026';
-    const progressId = `${studentId}_${itemId}`;
+    const rawStudentId =
+      body.student_id || body.studentId || 'student-alex-liu-2026';
+    const studentId = getCanonicalStudentId(rawStudentId);
 
-    // 1. Passive Learning: POST /api/progress/{item_id}/video-complete
-    if (action === 'video-complete') {
+    // POST /api/progress/pdf-progress
+    if (subParts.length === 1 && subParts[0] === 'pdf-progress') {
+      const pdfId = String(body.pdf_id || body.pdfId || '').trim();
+      if (!pdfId) {
+        return Response.json({ error: 'Missing pdf_id' }, { status: 400 });
+      }
+      const docId = `${studentId}_${pdfId}`;
+      const existing = await pdfProgressCol.findOne({ _id: docId });
+      const incomingPages = Array.isArray(body.readPages)
+        ? body.readPages
+        : Array.isArray(body.read_pages)
+        ? body.read_pages
+        : body.pageNumber
+        ? [Number(body.pageNumber)]
+        : [];
+      const mergedPages = Array.from(
+        new Set([
+          ...(Array.isArray(existing?.readPages) ? existing.readPages : []),
+          ...incomingPages.map((n) => Number(n)).filter((n) => Number.isFinite(n) && n >= 1),
+        ])
+      ).sort((a, b) => a - b);
+      const totalPages = Math.max(
+        1,
+        Number(body.totalPages || body.total_pages || existing?.totalPages || 1),
+        mergedPages.length
+      );
       const now = new Date().toISOString();
-      await progressCol.updateOne(
-        { _id: progressId },
+
+      await pdfProgressCol.updateOne(
+        { _id: docId },
         {
           $set: {
+            _id: docId,
             student_id: studentId,
-            playlist_item_id: itemId,
-            video_completed: true,
-            passive_learning_completed_at: now,
+            pdf_id: pdfId,
+            readPages: mergedPages,
+            totalPages,
+            lastPage: Number(body.pageNumber || body.lastPage || mergedPages[mergedPages.length - 1] || 1),
+            updatedAt: now,
           },
         },
         { upsert: true }
       );
-      const updated = await progressCol.findOne({ _id: progressId });
-      return Response.json({ configured: true, progress: updated });
+      const updated = await pdfProgressCol.findOne({ _id: docId });
+      return Response.json({ configured: true, pdfProgress: updated });
     }
 
-    // 2. Active Completion: POST /api/progress/{item_id}/submit-quiz
-    if (action === 'submit-quiz') {
-      const answers = body.answers || {};
-      const item = await itemsCol.findOne({ _id: itemId });
-      const mcqs = Array.isArray(body.mcqs) && body.mcqs.length > 0 ? body.mcqs : item?.cached_mcqs || [];
+    if (subParts.length === 2) {
+      const itemId = subParts[0];
+      const action = subParts[1];
+      const progressId = `${studentId}_${itemId}`;
 
-      let correct = 0;
-      const weakConcepts = [];
-      mcqs.forEach((q) => {
-        const picked = answers[q.id];
-        if (picked === q.correctIndex) {
-          correct += 1;
-        } else {
-          weakConcepts.push({
-            conceptTag: q.conceptTag || 'Lesson Concept',
-            explanation: q.explanation || 'Review the attached PDF module.',
-          });
-        }
-      });
-
-      const scorePercentage = mcqs.length > 0 ? Math.round((correct / mcqs.length) * 100) : 0;
-      const passed = scorePercentage > 60; // Strictly > 60%
-      const now = new Date().toISOString();
-
-      const existing = await progressCol.findOne({ _id: progressId });
-      const activeCompleted = passed || Boolean(existing?.active_learning_completed);
-
-      await progressCol.updateOne(
-        { _id: progressId },
-        {
-          $set: {
-            student_id: studentId,
-            playlist_item_id: itemId,
-            latest_quiz_score: scorePercentage,
-            active_learning_completed: activeCompleted,
-            ...(passed && !existing?.active_learning_completed_at
-              ? { active_learning_completed_at: now }
-              : {}),
+      // 1. Passive Learning: POST /api/progress/{item_id}/video-complete
+      if (action === 'video-complete') {
+        const now = new Date().toISOString();
+        const watchedPct = Math.min(100, Math.max(0, Number(body.watchedPct ?? body.watched_pct ?? 100)));
+        const completed = body.video_completed !== undefined ? Boolean(body.video_completed) : watchedPct >= 90;
+        await progressCol.updateOne(
+          { _id: progressId },
+          {
+            $set: {
+              student_id: studentId,
+              playlist_item_id: itemId,
+              watched_pct: watchedPct,
+              video_completed: completed,
+              passive_learning_completed_at: now,
+            },
           },
-        },
-        { upsert: true }
-      );
+          { upsert: true }
+        );
+        const updated = await progressCol.findOne({ _id: progressId });
+        return Response.json({ configured: true, progress: updated });
+      }
 
-      const updated = await progressCol.findOne({ _id: progressId });
-      return Response.json({
-        configured: true,
-        score_percentage: scorePercentage,
-        active_learning_completed: activeCompleted,
-        weak_concepts: weakConcepts,
-        progress: updated,
-      });
+      // 2. Active Completion: POST /api/progress/{item_id}/submit-quiz
+      if (action === 'submit-quiz') {
+        const answers = body.answers || {};
+        const item = await itemsCol.findOne({ _id: itemId });
+        const mcqs =
+          Array.isArray(body.mcqs) && body.mcqs.length > 0
+            ? body.mcqs
+            : item?.cached_mcqs || [];
+
+        let correct = 0;
+        const weakConcepts = [];
+        mcqs.forEach((q) => {
+          const picked = answers[q.id];
+          if (picked === q.correctIndex) {
+            correct += 1;
+          } else {
+            weakConcepts.push({
+              conceptTag: q.conceptTag || 'Lesson Concept',
+              explanation: q.explanation || 'Review the attached PDF module.',
+            });
+          }
+        });
+
+        const scorePercentage =
+          mcqs.length > 0 ? Math.round((correct / mcqs.length) * 100) : 0;
+        const passed = scorePercentage > 60;
+        const now = new Date().toISOString();
+
+        const existing = await progressCol.findOne({ _id: progressId });
+        const activeCompleted = passed || Boolean(existing?.active_learning_completed);
+
+        await progressCol.updateOne(
+          { _id: progressId },
+          {
+            $set: {
+              student_id: studentId,
+              playlist_item_id: itemId,
+              latest_quiz_score: scorePercentage,
+              active_learning_completed: activeCompleted,
+              ...(passed && !existing?.active_learning_completed_at
+                ? { active_learning_completed_at: now }
+                : {}),
+            },
+          },
+          { upsert: true }
+        );
+
+        const updated = await progressCol.findOne({ _id: progressId });
+        return Response.json({
+          configured: true,
+          score_percentage: scorePercentage,
+          active_learning_completed: activeCompleted,
+          weak_concepts: weakConcepts,
+          progress: updated,
+        });
+      }
     }
   }
 
