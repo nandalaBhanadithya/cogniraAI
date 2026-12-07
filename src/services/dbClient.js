@@ -93,6 +93,8 @@ export async function idbGetPdfVault(materialId) {
   return memoryPdfIdbFallback.get(materialId) || null;
 }
 
+export const getPdfFromVault = idbGetPdfVault;
+
 export async function idbDeletePdfVault(materialId) {
   if (!materialId) return;
   memoryPdfIdbFallback.delete(materialId);

@@ -76,10 +76,54 @@ export default async (req) => {
       progressCol.find({ student_id: { $in: aliases } }).toArray(),
       pdfProgressCol.find({ student_id: { $in: aliases } }).toArray(),
     ]);
+
+    const mergedProgressMap = new Map();
+    for (const d of docs) {
+      const iid = String(d.playlist_item_id || '');
+      if (!iid) continue;
+      const prev = mergedProgressMap.get(iid);
+      if (!prev) {
+        mergedProgressMap.set(iid, d);
+      } else {
+        mergedProgressMap.set(iid, {
+          ...prev,
+          ...d,
+          video_completed: Boolean(prev.video_completed || d.video_completed),
+          active_learning_completed: Boolean(prev.active_learning_completed || d.active_learning_completed),
+          watched_pct: Math.max(Number(prev.watched_pct || 0), Number(d.watched_pct || 0)),
+          best_quiz_score: Math.max(Number(prev.best_quiz_score || 0), Number(d.best_quiz_score || 0)),
+        });
+      }
+    }
+
+    const mergedPdfMap = new Map();
+    for (const p of pdfDocs) {
+      const pid = String(p.pdf_id || '');
+      if (!pid) continue;
+      const prev = mergedPdfMap.get(pid);
+      if (!prev) {
+        mergedPdfMap.set(pid, p);
+      } else {
+        const pages = Array.from(
+          new Set([
+            ...(Array.isArray(prev.readPages) ? prev.readPages : []),
+            ...(Array.isArray(p.readPages) ? p.readPages : []),
+          ])
+        ).sort((a, b) => a - b);
+        mergedPdfMap.set(pid, {
+          ...prev,
+          ...p,
+          readPages: pages,
+          totalPages: Math.max(1, Number(prev.totalPages || 1), Number(p.totalPages || 1), pages.length),
+          lastPage: Math.max(1, Number(p.lastPage || prev.lastPage || 1)),
+        });
+      }
+    }
+
     return Response.json({
       configured: true,
-      progress: docs,
-      pdfProgress: pdfDocs,
+      progress: Array.from(mergedProgressMap.values()),
+      pdfProgress: Array.from(mergedPdfMap.values()),
     });
   }
 

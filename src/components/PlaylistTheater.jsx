@@ -24,11 +24,19 @@ import {
 import FloatingNotepad from './FloatingNotepad';
 import PDFReferenceReader from './student/PDFReferenceReader';
 import FullViewQuizArena from './student/FullViewQuizArena';
+import { BadgeEarnedBanner, ModuleBadgePill } from './student/BadgeShowcase';
+import {
+  evaluateAndAwardModuleBadge,
+  listUserModuleBadges,
+} from '../services/badgeService';
 import { parseVttToCues } from '../utils/vttParser';
 import {
   listAssignedPlaylistsForStudent,
   listTeacherPlaylists,
   getStudentLessonProgress,
+  hydratePlaylistsFromCloud,
+  hydrateProgressFromCloud,
+  getStudentAliasIds,
   markLessonVideoCompleted,
   getEmbedVideoUrl,
   sampleSixUniqueLectureMcqs,
@@ -37,6 +45,7 @@ import {
 } from '../services/playlistClient';
 import {
   listVideoNotes,
+  getCachedPdfPageProgress,
   getPdfPageProgress,
   markPdfPageRead,
   getVideoResumeState,
@@ -120,14 +129,33 @@ export default function PlaylistTheater({
   const [materials] = useState(() => getCachedMaterials() || []);
 
   useEffect(() => {
+    let active = true;
     const syncSnapshot = () => {
+      if (!active) return;
       setPlaylistData(loadTheaterPlaylistSnapshot(playlistId, effectiveStudentId));
       setProgressMap(getStudentLessonProgress(effectiveStudentId));
     };
     syncSnapshot();
+
+    if (!isPreviewMode) {
+      Promise.all([
+        hydratePlaylistsFromCloud(effectiveStudentId).catch(() => null),
+        hydrateProgressFromCloud(effectiveStudentId).catch(() => null),
+      ]).then(([, progRes]) => {
+        if (!active) return;
+        syncSnapshot();
+        if (progRes?.pdfProgressById && Object.keys(progRes.pdfProgressById).length > 0) {
+          setPdfProgressById((prev) => ({ ...progRes.pdfProgressById, ...prev }));
+        }
+      });
+    }
+
     window.addEventListener('cognira-playlist-updated', syncSnapshot);
-    return () => window.removeEventListener('cognira-playlist-updated', syncSnapshot);
-  }, [playlistId, effectiveStudentId]);
+    return () => {
+      active = false;
+      window.removeEventListener('cognira-playlist-updated', syncSnapshot);
+    };
+  }, [playlistId, effectiveStudentId, isPreviewMode]);
 
   const playlists = Array.isArray(playlistData?.playlists) ? playlistData.playlists : [];
   const activePlaylist =
@@ -203,6 +231,14 @@ export default function PlaylistTheater({
   const [pdfSession, setPdfSession] = useState(null);
   const [pdfCurrentPage, setPdfCurrentPage] = useState(1);
   const [pdfProgressById, setPdfProgressById] = useState({});
+  const [earnedBadges, setEarnedBadges] = useState(() =>
+    listUserModuleBadges(effectiveStudentId, activeCourseId)
+  );
+  const [recentEarnedBadge, setRecentEarnedBadge] = useState(null);
+
+  useEffect(() => {
+    setEarnedBadges(listUserModuleBadges(effectiveStudentId, activeCourseId));
+  }, [effectiveStudentId, activeCourseId]);
 
   // Compute per-module completion (locked lectures = incomplete/0%) and entire course completion
   const { moduleProgressById, entireCourseCompletionPct } = useMemo(() => {
@@ -292,7 +328,15 @@ export default function PlaylistTheater({
   }, [isPreviewMode, activeCourseId, effectiveStudentId, progressMap, assignmentVersion, certRefreshTick]);
 
   useEffect(() => {
-    if (isPreviewMode || !activeCourseId || !certificateEligibility?.eligible) return;
+    if (
+      isPreviewMode ||
+      !activeCourseId ||
+      viewMode === 'quiz' ||
+      !certificateEligibility?.eligible ||
+      !certificateEligibility?.isCourseExamPassed
+    ) {
+      return;
+    }
     issueCertificateIfEligible({
       userId: effectiveStudentId,
       studentName: resolvedStudentName,
@@ -307,6 +351,7 @@ export default function PlaylistTheater({
   }, [
     isPreviewMode,
     activeCourseId,
+    viewMode,
     effectiveStudentId,
     certificateEligibility,
     activePlaylist?.title,
@@ -463,10 +508,46 @@ export default function PlaylistTheater({
   }, [refreshVideoNotes]);
 
   useEffect(() => {
+    // Hydrate cached PDF page progress for all course lectures on mount/item load
+    if (!effectiveStudentId || items.length === 0) return;
+    const aliases = getStudentAliasIds(effectiveStudentId);
+    const nextLocal = {};
+    items.forEach((lec) => {
+      const lid = lec.id || lec._id;
+      const lecChunks = itemChunks.filter((c) => c.playlist_item_id === lid);
+      const pdfId =
+        lecChunks[0]?.document_id ||
+        lec.attached_pdf_id ||
+        materials[0]?._id ||
+        materials[0]?.id ||
+        `pdf-${lid}`;
+      const totalPages = Math.max(lecChunks.length, materials[0]?.pageCount || 4, 3);
+      for (const sid of aliases) {
+        const cached = getCachedPdfPageProgress(pdfId, totalPages, sid);
+        if (cached?.readPages?.length > 0) {
+          const prev = nextLocal[pdfId];
+          const pages = Array.from(
+            new Set([...(prev?.readPages || []), ...cached.readPages])
+          ).sort((a, b) => a - b);
+          nextLocal[pdfId] = {
+            ...prev,
+            ...cached,
+            readPages: pages,
+            totalPages: Math.max(1, prev?.totalPages || 1, cached.totalPages || 1, pages.length),
+          };
+        }
+      }
+    });
+    if (Object.keys(nextLocal).length > 0) {
+      setPdfProgressById((prev) => ({ ...nextLocal, ...prev }));
+    }
+  }, [effectiveStudentId, items, itemChunks, materials]);
+
+  useEffect(() => {
     const onPdfProgress = (e) => {
       const detail = e?.detail;
       if (!detail?.pdfId || !detail?.progress) return;
-      if (detail.studentId && detail.studentId !== effectiveStudentId) return;
+      if (detail.studentId && !getStudentAliasIds(effectiveStudentId).has(detail.studentId)) return;
       setPdfProgressById((prev) => ({
         ...prev,
         [detail.pdfId]: detail.progress,
@@ -717,6 +798,15 @@ export default function PlaylistTheater({
         </div>
       )}
 
+      {recentEarnedBadge && (
+        <div className="max-w-5xl w-full mx-auto px-4 pt-3">
+          <BadgeEarnedBanner
+            badgeInfo={recentEarnedBadge}
+            onDismiss={() => setRecentEarnedBadge(null)}
+          />
+        </div>
+      )}
+
       {viewMode === 'quiz' && quizItem && (
         <FullViewQuizArena
           userId={effectiveStudentId}
@@ -726,9 +816,31 @@ export default function PlaylistTheater({
           questions={sampledQuizMcqs}
           isPreviewMode={false}
           onBack={() => setViewMode('lecture')}
-          onCompleted={() =>
-            setProgressMap(getStudentLessonProgress(effectiveStudentId))
-          }
+          onCompleted={(quizResult) => {
+            setProgressMap(getStudentLessonProgress(effectiveStudentId));
+            const scorePct = Number(quizResult?.score_percentage ?? 0);
+            if (!isPreviewMode && scorePct > 60) {
+              const lid = quizItem.id || quizItem._id;
+              const ownerMod = courseModules.find((m) =>
+                (m.lectures || []).some((l) => (l.id || l._id) === lid)
+              );
+              const awardRes = evaluateAndAwardModuleBadge({
+                userId: effectiveStudentId,
+                courseId: activeCourseId,
+                courseTitle: activePlaylist?.title || 'Course',
+                moduleId: ownerMod?.id || lid,
+                moduleTitle: ownerMod?.title || quizItem.title || 'Module',
+                lectureId: lid,
+                moduleLectureIds: (ownerMod?.lectures || []).map((l) => l.id || l._id),
+                scorePercent: scorePct,
+                durationSec: Number(quizResult?.time_spent_seconds || 60),
+              });
+              if (awardRes?.badge) {
+                setRecentEarnedBadge(awardRes);
+                setEarnedBadges(listUserModuleBadges(effectiveStudentId, activeCourseId));
+              }
+            }
+          }}
         />
       )}
 
@@ -1585,6 +1697,11 @@ export default function PlaylistTheater({
                             <span className="truncate">
                               {mod.number} {mod.title}
                             </span>
+                            <ModuleBadgePill
+                              badge={earnedBadges.find(
+                                (b) => String(b.moduleId) === String(mod.id)
+                              )}
+                            />
                           </span>
                           <span className="flex items-center gap-2 shrink-0">
                             <span

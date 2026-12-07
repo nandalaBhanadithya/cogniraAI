@@ -335,49 +335,97 @@ async function postGatewayPlaylistAction(payload) {
   }
 }
 
+function getRecordTimestampMs(rec) {
+  if (!rec || typeof rec !== 'object') return 0;
+  const raw = rec.updated_at || rec.updatedAt || rec.created_at || rec.createdAt || 0;
+  const ms = raw ? new Date(raw).getTime() : 0;
+  return Number.isNaN(ms) ? 0 : ms;
+}
+
+function mergeRecordsById(localList = [], remoteList = [], keyFn) {
+  const byKey = new Map();
+  for (const item of Array.isArray(localList) ? localList : []) {
+    const k = keyFn(item);
+    if (k) byKey.set(k, item);
+  }
+  for (const remoteItem of Array.isArray(remoteList) ? remoteList : []) {
+    const k = keyFn(remoteItem);
+    if (!k) continue;
+    const localItem = byKey.get(k);
+    if (!localItem) {
+      byKey.set(k, remoteItem);
+    } else {
+      const localTs = getRecordTimestampMs(localItem);
+      const remoteTs = getRecordTimestampMs(remoteItem);
+      byKey.set(k, localTs > remoteTs ? localItem : { ...localItem, ...remoteItem });
+    }
+  }
+  return Array.from(byKey.values());
+}
+
 function mergeRemoteStoreIntoLocal(remoteData) {
   if (!remoteData) return readPlaylistStore();
   const local = readPlaylistStore();
+  const byId = (r) => String(r?.id || r?._id || '');
+  const byChunk = (c) =>
+    String(c?.id || c?._id || (c?.playlist_item_id && c?.chunk_id ? `${c.playlist_item_id}_${c.chunk_id}` : ''));
+  const byAsg = (a) => {
+    const pid = String(a?.playlist_id || a?.playlistId || a?.courseId || '');
+    const rawSid = String(a?.student_id || a?.studentId || '');
+    const sid = rawSid === 'usr-student-alex' ? 'student-alex-liu-2026' : rawSid;
+    return pid && sid ? `${pid}::${sid}` : '';
+  };
+
   const next = {
     ...local,
-    ...(Array.isArray(remoteData.playlists) && remoteData.playlists.length > 0
-      ? { playlists: remoteData.playlists }
-      : {}),
-    ...(Array.isArray(remoteData.modules) && remoteData.modules.length > 0
-      ? { modules: remoteData.modules }
-      : {}),
-    ...(Array.isArray(remoteData.items) && remoteData.items.length > 0
-      ? { items: remoteData.items }
-      : {}),
-    ...(Array.isArray(remoteData.itemChunks) && remoteData.itemChunks.length > 0
-      ? { itemChunks: remoteData.itemChunks }
-      : {}),
-    ...(Array.isArray(remoteData.assignments) && remoteData.assignments.length > 0
-      ? { assignments: remoteData.assignments }
-      : {}),
+    playlists: mergeRecordsById(local.playlists, remoteData.playlists, byId),
+    modules: mergeRecordsById(local.modules, remoteData.modules, byId),
+    items: mergeRecordsById(local.items, remoteData.items, byId),
+    itemChunks: mergeRecordsById(local.itemChunks, remoteData.itemChunks, byChunk),
+    assignments: mergeRecordsById(local.assignments, remoteData.assignments, byAsg),
   };
   writePlaylistStore(next, { emitEvent: false });
   return next;
 }
 
-export async function hydratePlaylistsFromCloud(studentId = null) {
-  const remoteGw = await postGatewayPlaylistAction({ action: 'get_playlist_store' });
-  if (remoteGw?.playlists?.length) {
-    return mergeRemoteStoreIntoLocal(remoteGw);
+const HYDRATE_TTL_MS = 30 * 1000;
+const playlistHydrateInFlight = new Map();
+const playlistHydrateCache = new Map();
+
+export async function hydratePlaylistsFromCloud(studentId = null, { force = false } = {}) {
+  const cacheKey = String(studentId || '__all__');
+  const cached = playlistHydrateCache.get(cacheKey);
+  if (!force && cached && Date.now() - cached.ts < HYDRATE_TTL_MS) {
+    return readPlaylistStore();
   }
-  try {
-    const query = studentId ? `?student_id=${encodeURIComponent(studentId)}` : '';
-    const res = await fetch(`/api/playlists${query}`, { method: 'GET' });
-    if (res.ok) {
-      const data = await res.json().catch(() => null);
-      if (data?.configured && data?.playlists?.length) {
-        return mergeRemoteStoreIntoLocal(data);
+  if (playlistHydrateInFlight.has(cacheKey)) {
+    return playlistHydrateInFlight.get(cacheKey);
+  }
+
+  const promise = (async () => {
+    try {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        return readPlaylistStore();
       }
+      const query = studentId ? `?student_id=${encodeURIComponent(studentId)}` : '';
+      const res = await fetch(`/api/playlists${query}`, { method: 'GET' });
+      if (res.ok) {
+        const data = await res.json().catch(() => null);
+        if (data?.configured && Array.isArray(data.playlists)) {
+          playlistHydrateCache.set(cacheKey, { ts: Date.now() });
+          return mergeRemoteStoreIntoLocal(data);
+        }
+      }
+    } catch {
+      // ignore network errors
+    } finally {
+      playlistHydrateInFlight.delete(cacheKey);
     }
-  } catch {
-    // ignore network errors
-  }
-  return readPlaylistStore();
+    return readPlaylistStore();
+  })();
+
+  playlistHydrateInFlight.set(cacheKey, promise);
+  return promise;
 }
 
 export async function syncPlaylistStoreToCloud(userRole = 'teacher') {
@@ -401,7 +449,7 @@ function getCourseIdSet(course, courseId) {
   return ids;
 }
 
-function getStudentAliasIds(studentId) {
+export function getStudentAliasIds(studentId) {
   const clean = String(studentId || '').trim();
   const aliases = new Set(clean ? [clean] : []);
   if (clean === 'usr-student-alex' || clean === 'student-alex-liu-2026') {
@@ -1067,6 +1115,151 @@ export function getStudentLessonProgress(studentId) {
     }
   }
   return map;
+}
+
+const progressHydrateInFlight = new Map();
+const progressHydrateCache = new Map();
+
+export async function hydrateProgressFromCloud(studentId, { force = false } = {}) {
+  const cleanId = String(studentId || '').trim();
+  if (!cleanId) return { progressMap: {}, pdfProgressById: {} };
+
+  const aliases = getStudentAliasIds(cleanId);
+  const readLocalPdfMap = () => {
+    const pdfMap = {};
+    try {
+      const raw = safeGetStorage('cognira_pdf_progress_v1');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        for (const [k, val] of Object.entries(parsed || {})) {
+          const [sid, pdfId] = k.split('::');
+          if (pdfId && aliases.has(sid)) {
+            const prev = pdfMap[pdfId];
+            const pages = Array.from(
+              new Set([...(prev?.readPages || []), ...(val?.readPages || [])])
+            ).sort((a, b) => a - b);
+            pdfMap[pdfId] = {
+              ...prev,
+              ...val,
+              readPages: pages,
+              totalPages: Math.max(1, Number(prev?.totalPages || 1), Number(val?.totalPages || 1), pages.length),
+            };
+          }
+        }
+      }
+    } catch {
+      // ignore
+    }
+    return pdfMap;
+  };
+
+  const cached = progressHydrateCache.get(cleanId);
+  if (!force && cached && Date.now() - cached.ts < HYDRATE_TTL_MS) {
+    return {
+      progressMap: getStudentLessonProgress(cleanId),
+      pdfProgressById: readLocalPdfMap(),
+    };
+  }
+  if (progressHydrateInFlight.has(cleanId)) {
+    return progressHydrateInFlight.get(cleanId);
+  }
+
+  const promise = (async () => {
+    try {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        return {
+          progressMap: getStudentLessonProgress(cleanId),
+          pdfProgressById: readLocalPdfMap(),
+        };
+      }
+      const res = await fetch(`/api/progress?student_id=${encodeURIComponent(cleanId)}`, {
+        method: 'GET',
+      });
+      if (res.ok) {
+        const data = await res.json().catch(() => null);
+        if (data?.configured) {
+          progressHydrateCache.set(cleanId, { ts: Date.now() });
+
+          // Merge lesson progress into local store
+          if (Array.isArray(data.progress) && data.progress.length > 0) {
+            const store = readPlaylistStore();
+            const nextProgress = { ...(store.progress || {}) };
+            for (const remoteRec of data.progress) {
+              const iid = String(remoteRec?.playlist_item_id || '');
+              if (!iid) continue;
+              const key = `${cleanId}_${iid}`;
+              const existing = nextProgress[key] || {};
+              nextProgress[key] = {
+                ...existing,
+                ...remoteRec,
+                student_id: cleanId,
+                playlist_item_id: iid,
+                video_completed: Boolean(existing.video_completed || remoteRec.video_completed),
+                active_learning_completed: Boolean(
+                  existing.active_learning_completed || remoteRec.active_learning_completed
+                ),
+                watched_pct: Math.max(
+                  Number(existing.watched_pct || 0),
+                  Number(remoteRec.watched_pct || 0)
+                ),
+                best_quiz_score: Math.max(
+                  Number(existing.best_quiz_score || 0),
+                  Number(remoteRec.best_quiz_score || 0)
+                ),
+              };
+            }
+            writePlaylistStore({ ...store, progress: nextProgress }, { emitEvent: false });
+          }
+
+          // Merge PDF page progress into cognira_pdf_progress_v1
+          if (Array.isArray(data.pdfProgress) && data.pdfProgress.length > 0) {
+            let lsMap = {};
+            try {
+              const raw = safeGetStorage('cognira_pdf_progress_v1');
+              if (raw) lsMap = JSON.parse(raw) || {};
+            } catch {
+              lsMap = {};
+            }
+            for (const p of data.pdfProgress) {
+              const pid = String(p?.pdf_id || '');
+              if (!pid) continue;
+              const key = `${cleanId}::${pid}`;
+              const existing = lsMap[key] || {};
+              const mergedPages = Array.from(
+                new Set([
+                  ...(Array.isArray(existing.readPages) ? existing.readPages : []),
+                  ...(Array.isArray(p.readPages) ? p.readPages : []),
+                ])
+              ).sort((a, b) => a - b);
+              lsMap[key] = {
+                readPages: mergedPages,
+                totalPages: Math.max(
+                  1,
+                  Number(existing.totalPages || 1),
+                  Number(p.totalPages || 1),
+                  mergedPages.length
+                ),
+                lastPage: Math.max(1, Number(p.lastPage || existing.lastPage || 1)),
+                updatedAt: p.updatedAt || existing.updatedAt || new Date().toISOString(),
+              };
+            }
+            safeSetStorage('cognira_pdf_progress_v1', JSON.stringify(lsMap));
+          }
+        }
+      }
+    } catch {
+      // ignore network errors
+    } finally {
+      progressHydrateInFlight.delete(cleanId);
+    }
+    return {
+      progressMap: getStudentLessonProgress(cleanId),
+      pdfProgressById: readLocalPdfMap(),
+    };
+  })();
+
+  progressHydrateInFlight.set(cleanId, promise);
+  return promise;
 }
 
 export async function markLessonVideoCompleted({ itemId, studentId, watchedPct = 100 }) {

@@ -420,7 +420,12 @@ export async function issueCertificateIfEligible({
   forceManual = false,
   gradeOverride = '',
   durationOverride = '',
+  moduleId = null,
+  isModuleQuiz = false,
 }) {
+  if (!forceManual && (moduleId || isModuleQuiz)) {
+    return { ok: false, reason: 'module_quiz_only', certificate: null };
+  }
   const sid = userId || DEFAULT_STUDENT_ID;
   const tpl = getCertificateTemplateConfig(courseId);
 
@@ -429,7 +434,7 @@ export async function issueCertificateIfEligible({
   }
 
   const eligibility = evaluateCertificateEligibility(sid, courseId);
-  if (!forceManual && !eligibility.eligible) {
+  if (!forceManual && (!eligibility.eligible || !eligibility.isCourseExamPassed)) {
     return { ok: false, reason: 'ineligible', eligibility, certificate: null };
   }
 

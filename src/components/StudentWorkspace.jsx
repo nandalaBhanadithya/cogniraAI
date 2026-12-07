@@ -56,6 +56,8 @@ import QuizAnalytics from './student/QuizAnalytics';
 import FlashcardsView from './student/FlashcardsView';
 import PDFReferenceReader from './student/PDFReferenceReader';
 import { listUserCertificates } from '../services/certificateService';
+import { listUserModuleBadges } from '../services/badgeService';
+import BadgeShowcase from './student/BadgeShowcase';
 import { downloadCertificatePdf } from '../utils/certificatePdfGenerator';
 import CourseCompletionModal from './CourseCompletionModal';
 import { listCourseAssignments } from '../services/assignmentService';
@@ -125,7 +127,8 @@ export default function StudentWorkspace({
   const [searchQuery, setSearchQuery] = useState('');
   const [sidebarHovered, setSidebarHovered] = useState(false);
   const [previewCertificate, setPreviewCertificate] = useState(null);
-  const [assignedPlaylistData, setAssignedPlaylistData] = useState({ playlists: [], items: [], itemChunks: [] });
+  const [badgeRefreshTick, setBadgeRefreshTick] = useState(0);
+  const [assignedPlaylistData, setAssignedPlaylistData] = useState({ playlists: [], modules: [], items: [], itemChunks: [] });
   const [selectedPlaylistId, setSelectedPlaylistId] = useState('');
   const [lessonProgress, setLessonProgress] = useState({});
 
@@ -174,14 +177,15 @@ export default function StudentWorkspace({
         : Array.isArray(playlistRes)
         ? playlistRes
         : [];
+      const modulesList = Array.isArray(playlistRes?.modules) ? playlistRes.modules : [];
       const itemsList = Array.isArray(playlistRes?.items) ? playlistRes.items : [];
       const chunksList = Array.isArray(playlistRes?.itemChunks) ? playlistRes.itemChunks : [];
-      setAssignedPlaylistData({ playlists: playlistsList, items: itemsList, itemChunks: chunksList });
+      setAssignedPlaylistData({ playlists: playlistsList, modules: modulesList, items: itemsList, itemChunks: chunksList });
       if (playlistsList.length > 0) {
         setSelectedPlaylistId((prev) => prev || playlistsList[0]?.id || playlistsList[0]?._id || '');
       }
     } catch {
-      setAssignedPlaylistData({ playlists: [], items: [], itemChunks: [] });
+      setAssignedPlaylistData({ playlists: [], modules: [], items: [], itemChunks: [] });
     }
 
     listCourseAssignments({ studentId: activeSid })
@@ -194,6 +198,9 @@ export default function StudentWorkspace({
         );
         setAssignedPlaylistData({
           playlists: syncedPlaylists,
+          modules: (fullStore?.modules || []).filter((m) =>
+            assignedIds.has(m.playlistId || m.playlist_id || m.courseId)
+          ),
           items: (fullStore?.items || []).filter((it) =>
             assignedIds.has(it.playlist_id || it.playlistId)
           ),
@@ -407,6 +414,9 @@ export default function StudentWorkspace({
       window.removeEventListener('cognira-quiz-telemetry-updated', onTelemetrySync);
       window.removeEventListener('cognira-playlist-updated', onPlaylistSync);
     };
+    const onBadgeUpdated = () => setBadgeRefreshTick((t) => t + 1);
+    window.addEventListener('cognira-module-badge-updated', onBadgeUpdated);
+    return () => window.removeEventListener('cognira-module-badge-updated', onBadgeUpdated);
   }, [studentId]);
 
   const personalBestScore =
@@ -1422,11 +1432,28 @@ export default function StudentWorkspace({
         </div>
       )}
 
-      {/* TAB 5: CERTIFICATES */}
+      {/* TAB 5: CERTIFICATES & MODULE BADGES */}
       {studentTab === 'certificates' && (() => {
+        void badgeRefreshTick;
         const myCerts = listUserCertificates(studentId || DEFAULT_STUDENT_ID);
+        const myBadges = listUserModuleBadges(studentId || DEFAULT_STUDENT_ID);
+        const allMods = Array.isArray(assignedPlaylistData?.modules) ? assignedPlaylistData.modules : [];
+        const upcomingModules = (Array.isArray(assignedPlaylists) ? assignedPlaylists : []).flatMap((pl) => {
+          const cid = pl.id || pl._id;
+          const mods =
+            Array.isArray(pl.modules) && pl.modules.length > 0
+              ? pl.modules
+              : allMods.filter((m) => (m.playlistId || m.playlist_id || m.courseId) === cid);
+          return mods.map((m) => ({
+            courseId: cid,
+            courseTitle: pl.title || 'Course',
+            moduleId: m.id || m._id,
+            moduleTitle: m.title || 'Module',
+          }));
+        });
         return (
           <div data-testid="student-certificates-view" className="space-y-6">
+            <BadgeShowcase badges={myBadges} upcomingModules={upcomingModules} />
             <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-6 space-y-4 shadow-sm">
               <div className="flex items-center gap-2">
                 <Award className="w-5 h-5 text-indigo-600 dark:text-indigo-400" />

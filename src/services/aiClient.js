@@ -162,8 +162,20 @@ export function validateCourseworkFile(file) {
   return { valid: true };
 }
 
-// --- Tier 1: Local Ollama Check (1,200ms strict timeout) ---
+// --- Tier 1: Local Ollama Check (1,200ms strict timeout, localhost opt-in only) ---
+function isLocalOllamaOptedIn() {
+  const isLocalHost =
+    typeof window !== 'undefined' &&
+    (window.location?.hostname === 'localhost' ||
+      window.location?.hostname === '127.0.0.1');
+  const optedIn =
+    typeof import.meta !== 'undefined' &&
+    import.meta.env?.VITE_ENABLE_LOCAL_OLLAMA === 'true';
+  return isLocalHost && optedIn;
+}
+
 export async function checkLocalOllama() {
+  if (!isLocalOllamaOptedIn()) return false;
   try {
     const signal =
       typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'

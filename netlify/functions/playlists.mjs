@@ -185,15 +185,24 @@ export default async (req) => {
       const itemChunks = Array.isArray(body.itemChunks) ? body.itemChunks : [];
       const assignments = Array.isArray(body.assignments) ? body.assignments : [];
 
+      const now = new Date().toISOString();
       for (const p of playlists) {
         const pid = String(p.id || p._id || '');
         if (!pid) continue;
-        await playlistsCol.updateOne({ _id: pid }, { $set: { ...p, _id: pid, id: pid } }, { upsert: true });
+        await playlistsCol.updateOne(
+          { _id: pid },
+          { $set: { ...p, _id: pid, id: pid, updated_at: p.updated_at || p.updatedAt || now } },
+          { upsert: true }
+        );
       }
       for (const m of modules) {
         const mid = String(m.id || m._id || '');
         if (!mid) continue;
-        await modulesCol.updateOne({ _id: mid }, { $set: { ...m, _id: mid, id: mid } }, { upsert: true });
+        await modulesCol.updateOne(
+          { _id: mid },
+          { $set: { ...m, _id: mid, id: mid, updated_at: m.updated_at || m.updatedAt || now } },
+          { upsert: true }
+        );
       }
       for (const it of items) {
         const iid = String(it.id || it._id || '');
@@ -201,7 +210,7 @@ export default async (req) => {
         const pid = String(it.playlist_id || it.playlistId || '');
         await itemsCol.updateOne(
           { _id: iid },
-          { $set: { ...it, _id: iid, id: iid, playlist_id: pid, playlistId: pid } },
+          { $set: { ...it, _id: iid, id: iid, playlist_id: pid, playlistId: pid, updated_at: it.updated_at || it.updatedAt || now } },
           { upsert: true }
         );
       }
