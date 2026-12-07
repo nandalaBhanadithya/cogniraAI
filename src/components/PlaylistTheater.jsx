@@ -57,6 +57,7 @@ import {
   DEFAULT_STUDENT_ID,
   getCachedMaterials,
   getCachedQuizAttempts,
+  getPdfFromVault,
 } from '../services/dbClient';
 import {
   listPracticalAssignments,
@@ -562,22 +563,117 @@ export default function PlaylistTheater({
     const itemId = item.id || item._id;
     setActiveItemId(itemId);
     const chunks = itemChunks.filter((c) => c.playlist_item_id === itemId);
-    const mat = materials[0];
-    const pdfId = chunks[0]?.document_id || mat?._id || mat?.id || `pdf-${itemId}`;
-    const totalPages = Math.max(chunks.length, mat?.pageCount || 4, 3);
+    const preferredPdfId =
+      chunks[0]?.document_id ||
+      item.attached_pdf_id ||
+      materials[0]?._id ||
+      materials[0]?.id ||
+      `pdf-${itemId}`;
+    const mat =
+      materials.find((m) => (m._id || m.id) === preferredPdfId) ||
+      materials[0];
+    const pdfId = preferredPdfId;
+
+    const vaultRecord = await getPdfFromVault(pdfId).catch(() => null);
+    const vaultPages = Array.isArray(vaultRecord?.pages) ? vaultRecord.pages : [];
+
+    // Parse [Page N] sections from rawText / extractedText if available
+    const parsedRawPages = new Map();
+    const rawTextSource = String(
+      vaultRecord?.rawText ||
+        vaultRecord?.extractedText ||
+        mat?.rawText ||
+        mat?.extractedText ||
+        ''
+    ).replace(/\r\n?/g, '\n');
+    if (rawTextSource) {
+      const pageRegex = /\[Page\s+(\d+)\]\s*\n([\s\S]*?)(?=\n\[Page\s+\d+\]|$)/gi;
+      let match;
+      while ((match = pageRegex.exec(rawTextSource)) !== null) {
+        const pNum = Number(match[1]);
+        const body = String(match[2] || '').trim();
+        if (pNum >= 1 && body) parsedRawPages.set(pNum, body);
+      }
+    }
+
+    const totalPages = Math.max(
+      Number(vaultRecord?.totalPages || 0),
+      vaultPages.length,
+      Number(mat?.pageCount || 0),
+      chunks.length,
+      parsedRawPages.size,
+      1
+    );
+
+    // Fallback line-preserving pagination when [Page N] markers are absent or incomplete
+    const combinedFallbackText =
+      rawTextSource.replace(/\[Page\s+\d+\]\s*\n?/gi, '\n').trim() ||
+      chunks
+        .map((c) => String(c?.text || c?.preview || '').trim())
+        .filter(Boolean)
+        .join('\n\n') ||
+      (Array.isArray(mat?.topicIndex)
+        ? mat.topicIndex
+            .map((t) => String(t?.highlightSnippet || '').trim())
+            .filter(Boolean)
+            .join('\n\n')
+        : '');
+
+    const distributedPages = new Map();
+    if (combinedFallbackText) {
+      const lines = combinedFallbackText.split('\n');
+      const totalChars = Math.max(1, combinedFallbackText.length);
+      const targetPerPage = Math.max(120, Math.ceil(totalChars / totalPages));
+      let cursor = 0;
+      for (let p = 1; p <= totalPages && cursor < lines.length; p += 1) {
+        const slice = [];
+        let acc = 0;
+        while (cursor < lines.length) {
+          const line = lines[cursor];
+          if (slice.length > 0 && acc + line.length > targetPerPage && p < totalPages) {
+            break;
+          }
+          slice.push(line);
+          acc += line.length + 1;
+          cursor += 1;
+        }
+        const joined = slice.join('\n').trim();
+        if (joined) distributedPages.set(p, joined);
+      }
+    }
+
     const pages = Array.from({ length: totalPages }, (_, idx) => {
       const pageNum = idx + 1;
-      const chunkMatch = chunks[idx];
+      const vaultPage =
+        vaultPages.find((p) => Number(p?.pageNumber) === pageNum) || vaultPages[idx];
+      const vaultText =
+        typeof vaultPage === 'string' ? vaultPage.trim() : String(vaultPage?.text || '').trim();
+
+      const chunkMatch = chunks.find((c) => {
+        const start = Number(c?.pageStart || c?.page_number || 0);
+        const end = Number(c?.pageEnd || start || 0);
+        return start > 0 && pageNum >= start && pageNum <= end;
+      });
+      const chunkText = String(chunkMatch?.text || chunkMatch?.preview || '').trim();
+      const rawPageText = parsedRawPages.get(pageNum) || '';
+      const topicText = String(mat?.topicIndex?.[idx]?.highlightSnippet || '').trim();
+      const distributedText = distributedPages.get(pageNum) || '';
+
+      const resolvedText =
+        vaultText || rawPageText || chunkText || topicText || distributedText;
       return {
         pageNumber: pageNum,
         text:
-          chunkMatch?.preview ||
-          mat?.topicIndex?.[idx]?.highlightSnippet ||
-          `Core curriculum concepts and worked examples for ${item.title} — Section ${pageNum}.`,
+          resolvedText ||
+          `No extracted text available for Page ${pageNum} of ${mat?.title || item.title}.`,
       };
     });
 
-    setPdfSession({ pdfId, title: mat?.title || `${item.title} Reference`, pages });
+    setPdfSession({
+      pdfId,
+      title: vaultRecord?.title || mat?.title || `${item.title} Reference`,
+      pages,
+    });
     setPdfCurrentPage(1);
     setViewMode('pdf');
 

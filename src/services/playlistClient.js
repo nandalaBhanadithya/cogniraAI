@@ -4,6 +4,7 @@ import { stripQuizMetadata } from './quizEngine';
 import { executeAiAction } from './aiClient';
 import { enqueueOfflineMutation } from './offlineSyncQueue';
 import { resolveVideoLink } from '../utils/videoLinkResolver';
+import { apiFetch, buildApiUrl, getStudentAliasIds } from './apiClient';
 import {
   saveQuestionBank,
   getQuestionBank,
@@ -13,9 +14,10 @@ import {
   buildTopicWiseFlashcardsFromQuestions,
 } from './dbClient';
 
+export { getStudentAliasIds };
+
 const PLAYLIST_STORAGE_KEY = 'cogniraai_playlists_v1';
 const DB_FALLBACK_STORAGE_KEY = 'cogniraai_db_fallback_v2';
-const DB_GATEWAY_URL = '/.netlify/functions/db-gateway';
 
 export const DEMO_STUDENTS = [
   { id: 'student-alex-liu-2026', name: 'Alex Liu', cohort: 'Fall 2026' },
@@ -118,6 +120,8 @@ function getInitialPlaylistStore() {
     },
   ];
 
+  const SEED_TS = '2026-01-01T00:00:00.000Z';
+
   return {
     playlists: [
       {
@@ -127,7 +131,8 @@ function getInitialPlaylistStore() {
         description:
           'Structured Python fundamentals covering core data structures, complexity, and modular design.',
         created_by: 'teacher',
-        created_at: new Date().toISOString(),
+        created_at: SEED_TS,
+        _isSeed: true,
       },
       {
         _id: 'pl-dsa-2026',
@@ -136,7 +141,8 @@ function getInitialPlaylistStore() {
         description:
           'Data Structures & Algorithms: Graph traversals (BFS/DFS), dynamic programming, and B-Tree indexing.',
         created_by: 'teacher',
-        created_at: new Date().toISOString(),
+        created_at: SEED_TS,
+        _isSeed: true,
       },
     ],
     modules: [],
@@ -158,7 +164,8 @@ function getInitialPlaylistStore() {
           duration: '12:30',
         },
         cached_mcqs: initialMcqs1,
-        created_at: new Date().toISOString(),
+        created_at: SEED_TS,
+        _isSeed: true,
       },
       {
         _id: itemId2,
@@ -301,38 +308,28 @@ function writePlaylistStore(store, { emitEvent = true } = {}) {
 }
 
 async function postPlaylistApi(path, body, userRole = 'teacher') {
-  if (typeof navigator !== 'undefined' && navigator.onLine === false) return null;
-  try {
-    const res = await fetch(path, {
+  const data = await apiFetch(path, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'x-user-role': userRole,
+    },
+    body: JSON.stringify({ ...body, userRole }),
+  });
+  if (data?.configured) return data;
+  if (path !== '/api/playlists/sync') {
+    const store = readPlaylistStore();
+    const syncRes = await apiFetch('/api/playlists/sync', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         'x-user-role': userRole,
       },
-      body: JSON.stringify({ ...body, userRole }),
+      body: JSON.stringify({ ...store, userRole }),
     });
-    if (!res.ok) return null;
-    const data = await res.json().catch(() => null);
-    return data?.configured ? data : null;
-  } catch {
-    return null;
+    if (syncRes?.configured) return syncRes;
   }
-}
-
-async function postGatewayPlaylistAction(payload) {
-  if (typeof navigator !== 'undefined' && navigator.onLine === false) return null;
-  try {
-    const res = await fetch(DB_GATEWAY_URL, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
-    if (!res.ok) return null;
-    const data = await res.json().catch(() => null);
-    return data?.configured ? data : null;
-  } catch {
-    return null;
-  }
+  return null;
 }
 
 function getRecordTimestampMs(rec) {
@@ -353,6 +350,8 @@ function mergeRecordsById(localList = [], remoteList = [], keyFn) {
     if (!k) continue;
     const localItem = byKey.get(k);
     if (!localItem) {
+      byKey.set(k, remoteItem);
+    } else if (localItem._isSeed && !remoteItem._isSeed) {
       byKey.set(k, remoteItem);
     } else {
       const localTs = getRecordTimestampMs(localItem);
@@ -408,13 +407,10 @@ export async function hydratePlaylistsFromCloud(studentId = null, { force = fals
         return readPlaylistStore();
       }
       const query = studentId ? `?student_id=${encodeURIComponent(studentId)}` : '';
-      const res = await fetch(`/api/playlists${query}`, { method: 'GET' });
-      if (res.ok) {
-        const data = await res.json().catch(() => null);
-        if (data?.configured && Array.isArray(data.playlists)) {
-          playlistHydrateCache.set(cacheKey, { ts: Date.now() });
-          return mergeRemoteStoreIntoLocal(data);
-        }
+      const data = await apiFetch(`/api/playlists${query}`, { method: 'GET' });
+      if (data?.configured && Array.isArray(data.playlists)) {
+        playlistHydrateCache.set(cacheKey, { ts: Date.now() });
+        return mergeRemoteStoreIntoLocal(data);
       }
     } catch {
       // ignore network errors
@@ -430,13 +426,6 @@ export async function hydratePlaylistsFromCloud(studentId = null, { force = fals
 
 export async function syncPlaylistStoreToCloud(userRole = 'teacher') {
   const store = readPlaylistStore();
-  const remote = await postGatewayPlaylistAction({
-    action: 'sync_playlist_store',
-    store,
-  });
-  if (remote?.playlists?.length) {
-    return mergeRemoteStoreIntoLocal(remote);
-  }
   await postPlaylistApi('/api/playlists/sync', store, userRole);
   return store;
 }
@@ -447,16 +436,6 @@ function getCourseIdSet(course, courseId) {
   if (course?.id) ids.add(String(course.id));
   if (course?._id) ids.add(String(course._id));
   return ids;
-}
-
-export function getStudentAliasIds(studentId) {
-  const clean = String(studentId || '').trim();
-  const aliases = new Set(clean ? [clean] : []);
-  if (clean === 'usr-student-alex' || clean === 'student-alex-liu-2026') {
-    aliases.add('usr-student-alex');
-    aliases.add('student-alex-liu-2026');
-  }
-  return aliases;
 }
 
 export function normalizeLectureRecord(rawItem, allItemChunks = [], materials = []) {
@@ -1172,79 +1151,77 @@ export async function hydrateProgressFromCloud(studentId, { force = false } = {}
           pdfProgressById: readLocalPdfMap(),
         };
       }
-      const res = await fetch(`/api/progress?student_id=${encodeURIComponent(cleanId)}`, {
-        method: 'GET',
-      });
-      if (res.ok) {
-        const data = await res.json().catch(() => null);
-        if (data?.configured) {
-          progressHydrateCache.set(cleanId, { ts: Date.now() });
+      const data = await apiFetch(
+        `/api/progress?student_id=${encodeURIComponent(cleanId)}`,
+        { method: 'GET' }
+      );
+      if (data?.configured) {
+        progressHydrateCache.set(cleanId, { ts: Date.now() });
 
-          // Merge lesson progress into local store
-          if (Array.isArray(data.progress) && data.progress.length > 0) {
-            const store = readPlaylistStore();
-            const nextProgress = { ...(store.progress || {}) };
-            for (const remoteRec of data.progress) {
-              const iid = String(remoteRec?.playlist_item_id || '');
-              if (!iid) continue;
-              const key = `${cleanId}_${iid}`;
-              const existing = nextProgress[key] || {};
-              nextProgress[key] = {
-                ...existing,
-                ...remoteRec,
-                student_id: cleanId,
-                playlist_item_id: iid,
-                video_completed: Boolean(existing.video_completed || remoteRec.video_completed),
-                active_learning_completed: Boolean(
-                  existing.active_learning_completed || remoteRec.active_learning_completed
-                ),
-                watched_pct: Math.max(
-                  Number(existing.watched_pct || 0),
-                  Number(remoteRec.watched_pct || 0)
-                ),
-                best_quiz_score: Math.max(
-                  Number(existing.best_quiz_score || 0),
-                  Number(remoteRec.best_quiz_score || 0)
-                ),
-              };
-            }
-            writePlaylistStore({ ...store, progress: nextProgress }, { emitEvent: false });
+        // Merge lesson progress into local store
+        if (Array.isArray(data.progress) && data.progress.length > 0) {
+          const store = readPlaylistStore();
+          const nextProgress = { ...(store.progress || {}) };
+          for (const remoteRec of data.progress) {
+            const iid = String(remoteRec?.playlist_item_id || remoteRec?.lesson_id || '');
+            if (!iid) continue;
+            const key = `${cleanId}_${iid}`;
+            const existing = nextProgress[key] || {};
+            nextProgress[key] = {
+              ...existing,
+              ...remoteRec,
+              student_id: cleanId,
+              playlist_item_id: iid,
+              video_completed: Boolean(existing.video_completed || remoteRec.video_completed),
+              active_learning_completed: Boolean(
+                existing.active_learning_completed || remoteRec.active_learning_completed
+              ),
+              watched_pct: Math.max(
+                Number(existing.watched_pct || 0),
+                Number(remoteRec.watched_pct || 0)
+              ),
+              best_quiz_score: Math.max(
+                Number(existing.best_quiz_score || 0),
+                Number(remoteRec.best_quiz_score || 0)
+              ),
+            };
           }
+          writePlaylistStore({ ...store, progress: nextProgress }, { emitEvent: false });
+        }
 
-          // Merge PDF page progress into cognira_pdf_progress_v1
-          if (Array.isArray(data.pdfProgress) && data.pdfProgress.length > 0) {
-            let lsMap = {};
-            try {
-              const raw = safeGetStorage('cognira_pdf_progress_v1');
-              if (raw) lsMap = JSON.parse(raw) || {};
-            } catch {
-              lsMap = {};
-            }
-            for (const p of data.pdfProgress) {
-              const pid = String(p?.pdf_id || '');
-              if (!pid) continue;
-              const key = `${cleanId}::${pid}`;
-              const existing = lsMap[key] || {};
-              const mergedPages = Array.from(
-                new Set([
-                  ...(Array.isArray(existing.readPages) ? existing.readPages : []),
-                  ...(Array.isArray(p.readPages) ? p.readPages : []),
-                ])
-              ).sort((a, b) => a - b);
-              lsMap[key] = {
-                readPages: mergedPages,
-                totalPages: Math.max(
-                  1,
-                  Number(existing.totalPages || 1),
-                  Number(p.totalPages || 1),
-                  mergedPages.length
-                ),
-                lastPage: Math.max(1, Number(p.lastPage || existing.lastPage || 1)),
-                updatedAt: p.updatedAt || existing.updatedAt || new Date().toISOString(),
-              };
-            }
-            safeSetStorage('cognira_pdf_progress_v1', JSON.stringify(lsMap));
+        // Merge PDF page progress into cognira_pdf_progress_v1
+        if (Array.isArray(data.pdfProgress) && data.pdfProgress.length > 0) {
+          let lsMap = {};
+          try {
+            const raw = safeGetStorage('cognira_pdf_progress_v1');
+            if (raw) lsMap = JSON.parse(raw) || {};
+          } catch {
+            lsMap = {};
           }
+          for (const p of data.pdfProgress) {
+            const pid = String(p?.pdf_id || '');
+            if (!pid) continue;
+            const key = `${cleanId}::${pid}`;
+            const existing = lsMap[key] || {};
+            const mergedPages = Array.from(
+              new Set([
+                ...(Array.isArray(existing.readPages) ? existing.readPages : []),
+                ...(Array.isArray(p.readPages) ? p.readPages : []),
+              ])
+            ).sort((a, b) => a - b);
+            lsMap[key] = {
+              readPages: mergedPages,
+              totalPages: Math.max(
+                1,
+                Number(existing.totalPages || 1),
+                Number(p.totalPages || 1),
+                mergedPages.length
+              ),
+              lastPage: Math.max(1, Number(p.lastPage || existing.lastPage || 1)),
+              updatedAt: p.updatedAt || existing.updatedAt || new Date().toISOString(),
+            };
+          }
+          safeSetStorage('cognira_pdf_progress_v1', JSON.stringify(lsMap));
         }
       }
     } catch {
@@ -1290,7 +1267,7 @@ export async function markLessonVideoCompleted({ itemId, studentId, watchedPct =
       endpoint: `/api/progress/${encodeURIComponent(itemId)}/video-complete`,
     });
   } else {
-    fetch(`/api/progress/${encodeURIComponent(itemId)}/video-complete`, {
+    fetch(buildApiUrl(`/api/progress/${encodeURIComponent(itemId)}/video-complete`), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ student_id: studentId }),
@@ -1335,7 +1312,7 @@ export async function submitLessonQuiz({ itemId, studentId, answers, mcqs = [] }
   recordActivityEvent(studentId);
   recordActivityEvent(studentId, updated.passive_learning_completed_at);
 
-  fetch(`/api/progress/${encodeURIComponent(itemId)}/submit-quiz`, {
+  fetch(buildApiUrl(`/api/progress/${encodeURIComponent(itemId)}/submit-quiz`), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ student_id: studentId, answers, mcqs: effectiveMcqs }),

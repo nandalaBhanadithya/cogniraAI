@@ -12,9 +12,12 @@
   },
   "dependencies": {
     "@google/genai": "^3.6.1",
+    "@gsap/react": "^2.1.2",
     "@tailwindcss/vite": "^4.3.5",
+    "gsap": "^3.15.1",
     "lucide-react": "^1.84.0",
     "mongodb": "^7.9.1",
+    "motion": "^15.0.1",
     "nodemailer": "^10.6.3",
     "pdfjs-dist": "^5.6.205",
     "react": "^19.0.0",

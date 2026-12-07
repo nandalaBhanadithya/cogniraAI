@@ -1,5 +1,6 @@
 // src/components/StudentWorkspace.jsx
 import React, { useState, useEffect, useRef, useCallback } from 'react';
+import { motion, MotionConfig, useReducedMotion } from 'motion/react';
 import {
   Play,
   Pause,
@@ -41,6 +42,8 @@ import {
 import {
   listAssignedPlaylistsForStudent,
   getStudentLessonProgress,
+  hydratePlaylistsFromCloud,
+  hydrateProgressFromCloud,
 } from '../services/playlistClient';
 import { evaluateQuizTelemetry, stripQuizMetadata } from '../services/quizEngine';
 import StudySideDrawer from './StudySideDrawer';
@@ -102,6 +105,7 @@ export default function StudentWorkspace({
 }) {
   // 4-Tab Student Sub-Navigation: 'overview' | 'study' | 'assessments' | 'revision'
   const [studentTab, setStudentTab] = useState('overview');
+  const prefersReducedMotion = useReducedMotion();
   const [studyMode, setStudyMode] = useState('video'); // 'video' | 'pdf'
   const [activeMediaTab, setActiveMediaTab] = useState('chapters'); // 'chapters' | 'transcript'
   const [notificationToast, setNotificationToast] = useState(null);
@@ -215,6 +219,22 @@ export default function StudentWorkspace({
         }
       })
       .catch(() => {});
+
+    Promise.all([
+      hydratePlaylistsFromCloud(activeSid).catch(() => null),
+      hydrateProgressFromCloud(activeSid).catch(() => null),
+    ]).then(() => {
+      const refreshed = listAssignedPlaylistsForStudent(activeSid);
+      if (refreshed?.playlists?.length > 0) {
+        setAssignedPlaylistData({
+          playlists: refreshed.playlists,
+          modules: refreshed.modules || [],
+          items: refreshed.items || [],
+          itemChunks: refreshed.itemChunks || [],
+        });
+      }
+      setLessonProgress(getStudentLessonProgress(activeSid));
+    });
 
     try {
       const progRes = getStudentLessonProgress(activeSid);
@@ -947,7 +967,17 @@ export default function StudentWorkspace({
     { id: 'certificates', label: 'Certificates', icon: Award },
   ];
 
+  const getModuleRevealProps = (idx) => ({
+    initial: prefersReducedMotion ? false : { opacity: 0, y: 16 },
+    whileInView: { opacity: 1, y: 0 },
+    viewport: { once: true, amount: 0.15 },
+    transition: prefersReducedMotion
+      ? { duration: 0 }
+      : { duration: 0.3, delay: idx * 0.05, ease: [0.22, 1, 0.36, 1] },
+  });
+
   return (
+    <MotionConfig reducedMotion="user">
     <div className="min-h-[calc(100vh-3.5rem)] bg-slate-50 dark:bg-[#090d16] text-slate-900 dark:text-slate-100 flex animate-in fade-in duration-200 transition-colors">
       {/* Toast Alert */}
       {notificationToast && (
@@ -980,16 +1010,28 @@ export default function StudentWorkspace({
                   type="button"
                   title={tab.label}
                   onClick={() => setStudentTab(tab.id)}
-                  className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-xs sm:text-sm font-semibold transition-colors cursor-pointer ${
+                  className={`relative w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-xs sm:text-sm font-semibold transition-colors cursor-pointer ${
                     !sidebarHovered ? 'justify-center' : ''
                   } ${
                     active
-                      ? 'bg-indigo-500/15 text-indigo-600 dark:text-indigo-300 border border-indigo-500/35'
+                      ? 'text-indigo-600 dark:text-indigo-300'
                       : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800/60 border border-transparent'
                   }`}
                 >
-                  <Icon className={`w-4 h-4 shrink-0 ${active ? 'text-indigo-500 dark:text-indigo-400' : ''}`} />
-                  {sidebarHovered && <span className="truncate whitespace-nowrap">{tab.label}</span>}
+                  {active && (
+                    <motion.span
+                      layoutId="student-nav-pill"
+                      transition={
+                        prefersReducedMotion
+                          ? { duration: 0 }
+                          : { type: 'spring', stiffness: 420, damping: 32 }
+                      }
+                      aria-hidden="true"
+                      className="absolute inset-0 rounded-xl bg-indigo-500/15 border border-indigo-500/35 pointer-events-none"
+                    />
+                  )}
+                  <Icon className={`relative z-10 w-4 h-4 shrink-0 ${active ? 'text-indigo-500 dark:text-indigo-400' : ''}`} />
+                  {sidebarHovered && <span className="relative z-10 truncate whitespace-nowrap">{tab.label}</span>}
                 </button>
               );
             })}
@@ -1005,7 +1047,7 @@ export default function StudentWorkspace({
           <DashboardErrorBoundary fallbackTitle="Student Dashboard Overview failed to render">
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 max-w-7xl mx-auto">
               {/* Top-Left (lg:col-span-8): Continue Learning Hero OR Request Course Enrollment */}
-              <div className="lg:col-span-8">
+              <motion.div className="lg:col-span-8" {...getModuleRevealProps(0)}>
                 <DashboardErrorBoundary fallbackTitle="Continue Learning card error">
                   {assignedPlaylists.length === 0 ? (
                     <CourseEnrollmentCard
@@ -1038,10 +1080,10 @@ export default function StudentWorkspace({
                     />
                   )}
                 </DashboardErrorBoundary>
-              </div>
+              </motion.div>
 
               {/* Top-Right (lg:col-span-4): Spaced Repetition Queue */}
-              <div className="lg:col-span-4">
+              <motion.div className="lg:col-span-4" {...getModuleRevealProps(1)}>
                 <DashboardErrorBoundary fallbackTitle="Spaced Repetition card error">
                   <SpacedRepetitionCard
                     dueCount={courseDueFlashcards.length}
@@ -1050,10 +1092,10 @@ export default function StudentWorkspace({
                     onStartDrill={() => setStudentTab('flashcards')}
                   />
                 </DashboardErrorBoundary>
-              </div>
+              </motion.div>
 
               {/* Middle-Left (lg:col-span-8): AI Suggested Remediation */}
-              <div className="lg:col-span-8">
+              <motion.div className="lg:col-span-8" {...getModuleRevealProps(2)}>
                 <DashboardErrorBoundary fallbackTitle="AI Suggested Content card error">
                   <AISuggestedCard
                     remediations={bentoRemediations}
@@ -1075,10 +1117,10 @@ export default function StudentWorkspace({
                     }}
                   />
                 </DashboardErrorBoundary>
-              </div>
+              </motion.div>
 
               {/* Middle-Right (lg:col-span-4): Cohort Standings */}
-              <div className="lg:col-span-4">
+              <motion.div className="lg:col-span-4" {...getModuleRevealProps(3)}>
                 <DashboardErrorBoundary fallbackTitle="Cohort Standings card error">
                   <CohortStandingsCard
                     key={activityTick}
@@ -1090,10 +1132,10 @@ export default function StudentWorkspace({
                     personalBestScore={cohortMetrics.personalBest ?? personalBestScore}
                   />
                 </DashboardErrorBoundary>
-              </div>
+              </motion.div>
 
               {/* Bottom (lg:col-span-12): Course Progress Matrix */}
-              <div className="lg:col-span-12">
+              <motion.div className="lg:col-span-12" {...getModuleRevealProps(4)}>
                 <DashboardErrorBoundary fallbackTitle="Course Progress error">
                   <ModuleMatrix
                     modules={matrixModules}
@@ -1116,7 +1158,7 @@ export default function StudentWorkspace({
                     }}
                   />
                 </DashboardErrorBoundary>
-              </div>
+              </motion.div>
             </div>
           </DashboardErrorBoundary>
         )}
@@ -1627,5 +1669,6 @@ export default function StudentWorkspace({
         />
       )}
     </div>
+    </MotionConfig>
   );
 }

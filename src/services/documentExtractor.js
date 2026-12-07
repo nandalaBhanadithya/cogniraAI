@@ -23,15 +23,17 @@ export function normalizeUnicodeAndLigatures(raw = '') {
 function preserveLinesWithoutFlattening(rawText = '') {
   const normalized = normalizeUnicodeAndLigatures(rawText);
   if (!normalized.trim()) return '';
-  const stripped = stripBoilerplateText(normalized);
-  if (!stripped || !stripped.trim()) return normalized.replace(/\n+$/, '');
-  // If stripBoilerplateText collapsed newlines on multi-line text, keep normalized line structure
-  const origLines = normalized.split('\n').filter((l) => l.trim().length > 0);
-  const strippedLines = stripped.split('\n').filter((l) => l.trim().length > 0);
-  if (origLines.length > 2 && strippedLines.length <= 1) {
-    return normalized.replace(/\n+$/, '');
-  }
-  return stripped.replace(/\n+$/, '');
+  const cleanedLines = normalized
+    .split('\n')
+    .map((line) => {
+      const leading = line.match(/^[ \t]*/)?.[0] || '';
+      const trimmed = line.trim();
+      if (!trimmed) return '';
+      const cleaned = stripBoilerplateText(trimmed);
+      return cleaned ? `${leading}${cleaned}` : '';
+    })
+    .filter((line, idx, arr) => line !== '' || (idx > 0 && arr[idx - 1] !== ''));
+  return cleanedLines.join('\n').replace(/\n+$/, '');
 }
 
 /**

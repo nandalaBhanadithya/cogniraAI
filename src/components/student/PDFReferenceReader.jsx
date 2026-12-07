@@ -24,6 +24,27 @@ function parseStartPage(pageRef = '') {
   return m ? Math.max(1, Number(m[1])) : 1;
 }
 
+function formatReadablePageText(raw = '') {
+  if (!raw) return '';
+  return String(raw)
+    .replace(/\r\n?/g, '\n')
+    .split('\n')
+    .map((line) => {
+      const leading = line.match(/^[ \t]*/)?.[0] || '';
+      const trimmed = line.trim();
+      if (!trimmed) return '';
+      const cleaned = trimmed
+        .replace(/GoalKicker\.com(?:\s*[-–—]\s*[^\n]+)?/gi, '')
+        .replace(/[A-Za-z0-9_-]*NotesForProfessionals(?:\.pdf)?/gi, '')
+        .replace(/\.{4,}\s*\d*/g, '')
+        .trim();
+      return cleaned ? `${leading}${cleaned}` : '';
+    })
+    .filter((line, idx, arr) => line !== '' || (idx > 0 && arr[idx - 1] !== ''))
+    .join('\n')
+    .trim();
+}
+
 export default function PDFReferenceReader({
   pdfId = 'pdf-ref',
   title = 'Course Reference PDF',
@@ -36,6 +57,7 @@ export default function PDFReferenceReader({
   onBack,
 }) {
   const [vaultTotalPages, setVaultTotalPages] = useState(0);
+  const [vaultPages, setVaultPages] = useState([]);
   const [vaultBlobUrl, setVaultBlobUrl] = useState('');
   const [isDownloadingPdf, setIsDownloadingPdf] = useState(false);
   const [pdfLoadError, setPdfLoadError] = useState('');
@@ -77,7 +99,60 @@ export default function PDFReferenceReader({
         setIsDownloadingPdf(false);
         const vault = res?.record;
         if (!vault) return;
+        const targetPages = Math.max(1, Number(vault.totalPages || totalPages || 1));
         if (vault.totalPages) setVaultTotalPages(Number(vault.totalPages));
+        const rawSource = String(vault.rawText || vault.extractedText || '').replace(/\r\n?/g, '\n');
+
+        const parsedByPage = new Map();
+        if (Array.isArray(vault.pages)) {
+          vault.pages.forEach((p, idx) => {
+            const pNum = Number(p?.pageNumber || idx + 1);
+            const txt = typeof p === 'string' ? p.trim() : String(p?.text || '').trim();
+            if (txt) parsedByPage.set(pNum, txt);
+          });
+        }
+        if (rawSource) {
+          const rx = /\[Page\s+(\d+)\]\s*\n([\s\S]*?)(?=\n\[Page\s+\d+\]|$)/gi;
+          let m;
+          while ((m = rx.exec(rawSource)) !== null) {
+            const pNum = Number(m[1]);
+            const body = String(m[2] || '').trim();
+            if (pNum >= 1 && body && !parsedByPage.has(pNum)) {
+              parsedByPage.set(pNum, body);
+            }
+          }
+        }
+
+        // Distribute rawText across missing pages along line boundaries when [Page N] markers are absent/incomplete
+        if (rawSource && parsedByPage.size < targetPages) {
+          const cleanRaw = rawSource.replace(/\[Page\s+\d+\]\s*\n?/gi, '\n').trim();
+          const lines = cleanRaw.split('\n');
+          const targetPerPage = Math.max(120, Math.ceil(cleanRaw.length / targetPages));
+          let cursor = 0;
+          for (let p = 1; p <= targetPages && cursor < lines.length; p += 1) {
+            const slice = [];
+            let acc = 0;
+            while (cursor < lines.length) {
+              const line = lines[cursor];
+              if (slice.length > 0 && acc + line.length > targetPerPage && p < targetPages) break;
+              slice.push(line);
+              acc += line.length + 1;
+              cursor += 1;
+            }
+            const joined = slice.join('\n').trim();
+            if (joined && !parsedByPage.has(p)) {
+              parsedByPage.set(p, joined);
+            }
+          }
+        }
+
+        if (parsedByPage.size > 0) {
+          const filled = Array.from({ length: targetPages }, (_, idx) => ({
+            pageNumber: idx + 1,
+            text: parsedByPage.get(idx + 1) || '',
+          })).filter((p) => p.text);
+          if (filled.length > 0) setVaultPages(filled);
+        }
         const buf = vault.arrayBuffer || vault.pdfBuffer;
         let bytes = null;
         if (buf) {
@@ -150,23 +225,41 @@ export default function PDFReferenceReader({
     (c, idx) => {
       const pageRef = c.pageRef || `Page ${idx + 1}`;
       const startPage = c.startPage || parseStartPage(pageRef);
+      const rawBody = c.highlightSnippet || c.preview || c.text || '';
       return {
         id: c.chunk_id || c.id || `concept-${idx}`,
         title: sanitizeStudyText(c.sectionTitle || c.title || `Section ${idx + 1}`),
         pageRef,
         startPage,
-        summary: sanitizeStudyText(
-          c.highlightSnippet || c.preview || c.text || 'Core concepts and architectural tradeoffs.'
-        ),
+        summary: formatReadablePageText(rawBody),
         keyConcepts: Array.isArray(c.keyConcepts) ? c.keyConcepts : [],
       };
     }
   );
 
-  const activeConcept =
-    normalizedConcepts.find((c) => c.startPage === activePage) ||
-    normalizedConcepts[Math.min(activePage - 1, Math.max(0, normalizedConcepts.length - 1))] ||
+  const vaultPageEntry =
+    vaultPages.find((p) => Number(p?.pageNumber) === activePage) ||
+    vaultPages[activePage - 1] ||
     null;
+  const vaultPageText = formatReadablePageText(
+    typeof vaultPageEntry === 'string' ? vaultPageEntry : vaultPageEntry?.text || ''
+  );
+
+  const matchedConcept =
+    normalizedConcepts.find((c) => c.startPage === activePage) ||
+    normalizedConcepts[activePage - 1] ||
+    null;
+
+  const activeConcept = vaultPageText
+    ? {
+        id: `vault-page-${activePage}`,
+        title: matchedConcept?.title || `Page ${activePage}`,
+        pageRef: `Page ${activePage}`,
+        startPage: activePage,
+        summary: vaultPageText,
+        keyConcepts: matchedConcept?.keyConcepts || [],
+      }
+    : matchedConcept;
 
   return (
     <div
@@ -328,10 +421,10 @@ export default function PDFReferenceReader({
               </div>
 
               <div className="space-y-4">
-                <p className="whitespace-pre-wrap text-slate-700 dark:text-slate-300 leading-relaxed">
+                <div className="whitespace-pre-wrap font-sans text-slate-700 dark:text-slate-300 leading-relaxed">
                   {activeConcept?.summary ||
-                    'Structured concept summary extracted for distraction-free reading.'}
-                </p>
+                    `No extracted text available for Page ${activePage}.`}
+                </div>
 
                 {activeConcept?.keyConcepts?.length > 0 && (
                   <div className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-2">

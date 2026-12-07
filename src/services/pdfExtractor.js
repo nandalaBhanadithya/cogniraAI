@@ -24,10 +24,23 @@ export function chunkCleanedPages(
   } = {}
 ) {
   const cleanedPages = (Array.isArray(pages) ? pages : [])
-    .map((p, idx) => ({
-      pageNumber: p.pageNumber || idx + 1,
-      text: stripBoilerplateText(String(p.text || '').replace(/\s+/g, ' ').trim()),
-    }))
+    .map((p, idx) => {
+      const raw = String(p.text || '').replace(/\r\n?/g, '\n');
+      const formatted = raw
+        .split('\n')
+        .map((line) => {
+          const leading = line.match(/^[ \t]*/)?.[0] || '';
+          const body = stripBoilerplateText(line.trim());
+          return body ? `${leading}${body}` : '';
+        })
+        .filter((line, i, arr) => line !== '' || (i > 0 && arr[i - 1] !== ''))
+        .join('\n')
+        .trim();
+      return {
+        pageNumber: p.pageNumber || idx + 1,
+        text: formatted,
+      };
+    })
     .filter((p) => p.text.length > 0);
 
   return recursiveChunkPages(cleanedPages, {
