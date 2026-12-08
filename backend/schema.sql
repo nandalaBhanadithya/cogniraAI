@@ -19,6 +19,9 @@ CREATE TABLE IF NOT EXISTS courses (
   title TEXT NOT NULL,
   description TEXT DEFAULT '',
   created_by TEXT DEFAULT 'teacher',
+  required_completion_percentage INTEGER NOT NULL DEFAULT 100 CHECK (required_completion_percentage BETWEEN 0 AND 100),
+  lock_answers BOOLEAN NOT NULL DEFAULT TRUE,
+  score_bands JSONB NOT NULL DEFAULT '[]'::jsonb,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -30,6 +33,7 @@ CREATE TABLE IF NOT EXISTS modules (
   title TEXT NOT NULL,
   order_index INTEGER NOT NULL DEFAULT 1,
   unlock_rule JSONB NOT NULL DEFAULT '{"type":"none"}'::jsonb,
+  required_completion_percentage INTEGER NOT NULL DEFAULT 100 CHECK (required_completion_percentage BETWEEN 0 AND 100),
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -46,6 +50,12 @@ CREATE TABLE IF NOT EXISTS lessons (
   attached_notes TEXT DEFAULT '',
   attached_pdf_id TEXT DEFAULT '',
   cached_mcqs JSONB NOT NULL DEFAULT '[]'::jsonb,
+  lock_mode TEXT NOT NULL DEFAULT 'none',
+  prerequisite_ids JSONB NOT NULL DEFAULT '[]'::jsonb,
+  required_progress_percentage INTEGER NOT NULL DEFAULT 0 CHECK (required_progress_percentage BETWEEN 0 AND 100),
+  progress_scope TEXT NOT NULL DEFAULT 'module',
+  lock_answers BOOLEAN,
+  score_bands JSONB,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -56,9 +66,17 @@ CREATE TABLE IF NOT EXISTS lesson_progress (
   course_id TEXT NOT NULL DEFAULT '',
   lesson_id TEXT NOT NULL,
   watched_pct INTEGER NOT NULL DEFAULT 0,
+  watch_percentage INTEGER NOT NULL DEFAULT 0 CHECK (watch_percentage BETWEEN 0 AND 100),
+  last_position_seconds DOUBLE PRECISION NOT NULL DEFAULT 0,
+  duration_seconds DOUBLE PRECISION NOT NULL DEFAULT 0,
+  watched_buckets JSONB NOT NULL DEFAULT '[]'::jsonb,
   video_completed BOOLEAN NOT NULL DEFAULT FALSE,
+  is_completed BOOLEAN NOT NULL DEFAULT FALSE,
   active_learning_completed BOOLEAN NOT NULL DEFAULT FALSE,
   latest_quiz_score INTEGER,
+  score_band JSONB,
+  weak_topics JSONB NOT NULL DEFAULT '[]'::jsonb,
+  time_spent_seconds INTEGER NOT NULL DEFAULT 0,
   read_pages JSONB NOT NULL DEFAULT '[]'::jsonb,
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -92,6 +110,8 @@ CREATE TABLE IF NOT EXISTS quiz_attempts (
   score_percent INTEGER NOT NULL,
   duration_sec INTEGER NOT NULL DEFAULT 0,
   answers JSONB NOT NULL DEFAULT '{}'::jsonb,
+  score_band JSONB,
+  weak_topics JSONB NOT NULL DEFAULT '[]'::jsonb,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
@@ -131,6 +151,55 @@ CREATE TABLE IF NOT EXISTS enrollments (
   due_date TEXT DEFAULT '',
   UNIQUE (student_id, course_id)
 );
+
+CREATE TABLE IF NOT EXISTS assignments (
+  id TEXT PRIMARY KEY,
+  course_id TEXT NOT NULL REFERENCES courses(id) ON DELETE CASCADE,
+  module_id TEXT DEFAULT '',
+  title TEXT NOT NULL,
+  prompt TEXT NOT NULL DEFAULT '',
+  submission_mode TEXT NOT NULL DEFAULT 'file_upload',
+  attachment_name TEXT DEFAULT '',
+  attachment_data_or_url TEXT DEFAULT '',
+  due_date TEXT DEFAULT '',
+  passing_score INTEGER NOT NULL DEFAULT 60 CHECK (passing_score BETWEEN 0 AND 100),
+  rubric JSONB NOT NULL DEFAULT '[]'::jsonb,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS assignment_submissions (
+  id TEXT PRIMARY KEY,
+  assignment_id TEXT NOT NULL REFERENCES assignments(id) ON DELETE CASCADE,
+  student_id TEXT NOT NULL,
+  course_id TEXT NOT NULL DEFAULT '',
+  module_id TEXT DEFAULT '',
+  file_name TEXT DEFAULT '',
+  file_data_or_url TEXT DEFAULT '',
+  content TEXT DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'submitted' CHECK (status IN ('not_started', 'submitted', 'graded')),
+  score INTEGER,
+  feedback TEXT DEFAULT '',
+  scores_by_criterion JSONB NOT NULL DEFAULT '{}'::jsonb,
+  submitted_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  graded_at TIMESTAMPTZ
+);
+
+CREATE TABLE IF NOT EXISTS activity_logs (
+  id TEXT PRIMARY KEY,
+  student_id TEXT NOT NULL,
+  course_id TEXT NOT NULL DEFAULT '',
+  module_id TEXT DEFAULT '',
+  lesson_id TEXT DEFAULT '',
+  event_type TEXT NOT NULL,
+  duration_seconds INTEGER NOT NULL DEFAULT 0,
+  metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_activity_logs_student_course ON activity_logs (student_id, course_id);
+CREATE INDEX IF NOT EXISTS idx_activity_logs_course_created ON activity_logs (course_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_assignment_subs_student_course ON assignment_submissions (student_id, course_id);
 
 -- Required composite & lookup indexes
 CREATE INDEX IF NOT EXISTS idx_enrollments_student_course ON enrollments (student_id, course_id);

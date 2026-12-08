@@ -15,10 +15,13 @@ import {
   UploadCloud,
   BrainCircuit,
   Award,
+  Lock,
 } from 'lucide-react';
 import ActionOverflowMenu from './ActionOverflowMenu';
 import { resolveVideoLink } from '../utils/videoLinkResolver';
 import { getCourseExamConfig } from '../services/courseExamSampler';
+import { DEFAULT_SCORE_BANDS, normalizeScoreBands } from '../services/gatingEngine';
+import { updatePlaylistDetails } from '../services/playlistClient';
 
 function resolveLessonIndexCode(lecture, modIndex, lecIndex) {
   const modNum = String(lecture?.moduleNumber || lecture?.modNumber || modIndex + 1).trim();
@@ -36,6 +39,7 @@ export default function CourseStructureTree({
   isTeacher = true,
   onRenameModule,
   onUpdateUnlockRule,
+  onUpdateCourseCompletion,
   onDeleteModule,
   onOpenAddVideo,
   onOpenAddSubLecture,
@@ -68,10 +72,34 @@ export default function CourseStructureTree({
     setShowAddModuleForm(false);
   };
 
+  const [showAssessmentControls, setShowAssessmentControls] = useState(false);
+  const [courseLockAnswers, setCourseLockAnswers] = useState(() =>
+    course?.lock_answers !== undefined ? Boolean(course.lock_answers) : true
+  );
+  const [courseScoreBands, setCourseScoreBands] = useState(() =>
+    normalizeScoreBands(course?.score_bands || course?.scoreBands || DEFAULT_SCORE_BANDS)
+  );
+  const [savingAssessment, setSavingAssessment] = useState(false);
+
+  const handleSaveCourseAssessment = async () => {
+    const cid = course?.id || course?._id;
+    if (!cid) return;
+    setSavingAssessment(true);
+    await updatePlaylistDetails({
+      playlistId: cid,
+      title: course?.title,
+      lockAnswers: courseLockAnswers,
+      scoreBands: normalizeScoreBands(courseScoreBands),
+      userRole: 'teacher',
+    });
+    setSavingAssessment(false);
+    setShowAssessmentControls(false);
+  };
+
   return (
     <div className="space-y-4">
       {/* Course Header */}
-      <div className="pb-3 border-b border-slate-200 dark:border-slate-800">
+      <div className="pb-3 border-b border-slate-200 dark:border-slate-800 space-y-3">
         <div className="flex items-start justify-between gap-3">
           <div className="min-w-0">
             <h3 className="text-base font-extrabold text-slate-900 dark:text-slate-100 truncate">
@@ -81,10 +109,147 @@ export default function CourseStructureTree({
               {course?.description || 'Structured video modules & grounded PDF quizzes'}
             </p>
           </div>
-          <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-indigo-500/10 text-indigo-600 dark:text-indigo-400 border border-indigo-500/25 shrink-0">
-            {courseItems.length} {courseItems.length === 1 ? 'Lecture' : 'Lectures'}
-          </span>
+          <div className="flex items-center gap-2 shrink-0 flex-wrap justify-end">
+            {isTeacher && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => setShowAssessmentControls((s) => !s)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-[11px] font-bold border border-slate-200 dark:border-slate-700 cursor-pointer"
+                >
+                  <Lock className="w-3 h-3 text-indigo-500" />
+                  <span>Assessment Controls</span>
+                </button>
+                <label className="inline-flex items-center gap-1 text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                  <span>Pass %</span>
+                  <input
+                    type="number"
+                    min={0}
+                    max={100}
+                    aria-label="Course required completion percentage"
+                    value={Number(course?.required_completion_percentage ?? course?.requiredCompletionPercentage ?? 100)}
+                    onChange={(e) =>
+                      onUpdateCourseCompletion?.(
+                        course?.id || course?._id,
+                        Math.max(0, Math.min(100, Number(e.target.value) || 0))
+                      )
+                    }
+                    className="w-14 px-1.5 py-0.5 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-[11px] font-mono text-center"
+                  />
+                </label>
+              </>
+            )}
+            <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-indigo-500/10 text-indigo-600 dark:text-indigo-400 border border-indigo-500/25 shrink-0">
+              {courseItems.length} {courseItems.length === 1 ? 'Lecture' : 'Lectures'}
+            </span>
+          </div>
         </div>
+
+        {isTeacher && showAssessmentControls && (
+          <div
+            data-testid="course-assessment-controls"
+            className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-3 text-xs"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label className="inline-flex items-center gap-2 font-bold text-slate-800 dark:text-slate-200 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={courseLockAnswers}
+                  onChange={(e) => setCourseLockAnswers(e.target.checked)}
+                  className="rounded border-slate-300"
+                />
+                <span>Lock Answers Mode for Students (Hide answer keys &amp; explanations)</span>
+              </label>
+              <button
+                type="button"
+                disabled={savingAssessment}
+                onClick={handleSaveCourseAssessment}
+                className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white font-bold cursor-pointer"
+              >
+                {savingAssessment ? 'Saving...' : 'Save Assessment Policy'}
+              </button>
+            </div>
+
+            <div className="space-y-2">
+              <p className="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                Score-Band Workflows
+              </p>
+              {courseScoreBands.map((band, bIdx) => (
+                <div
+                  key={band.id || bIdx}
+                  className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center p-2 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800"
+                >
+                  <div className="sm:col-span-2 flex items-center gap-1">
+                    <input
+                      type="number"
+                      min={0}
+                      max={100}
+                      aria-label={`Band ${bIdx + 1} min %`}
+                      value={band.minPct}
+                      onChange={(e) => {
+                        const val = Math.max(0, Math.min(100, Number(e.target.value) || 0));
+                        setCourseScoreBands((prev) =>
+                          prev.map((x, i) => (i === bIdx ? { ...x, minPct: val } : x))
+                        );
+                      }}
+                      className="w-12 px-1.5 py-1 rounded bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 font-mono text-[11px]"
+                    />
+                    <span>-</span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={100}
+                      aria-label={`Band ${bIdx + 1} max %`}
+                      value={band.maxPct}
+                      onChange={(e) => {
+                        const val = Math.max(0, Math.min(100, Number(e.target.value) || 0));
+                        setCourseScoreBands((prev) =>
+                          prev.map((x, i) => (i === bIdx ? { ...x, maxPct: val } : x))
+                        );
+                      }}
+                      className="w-12 px-1.5 py-1 rounded bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 font-mono text-[11px]"
+                    />
+                  </div>
+                  <input
+                    type="text"
+                    value={band.title}
+                    onChange={(e) =>
+                      setCourseScoreBands((prev) =>
+                        prev.map((x, i) => (i === bIdx ? { ...x, title: e.target.value } : x))
+                      )
+                    }
+                    placeholder="Path title"
+                    className="sm:col-span-3 px-2 py-1 rounded bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-[11px] font-semibold"
+                  />
+                  <input
+                    type="text"
+                    value={band.guidance}
+                    onChange={(e) =>
+                      setCourseScoreBands((prev) =>
+                        prev.map((x, i) => (i === bIdx ? { ...x, guidance: e.target.value } : x))
+                      )
+                    }
+                    placeholder="Guidance"
+                    className="sm:col-span-4 px-2 py-1 rounded bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-[11px]"
+                  />
+                  <select
+                    value={band.action}
+                    onChange={(e) =>
+                      setCourseScoreBands((prev) =>
+                        prev.map((x, i) => (i === bIdx ? { ...x, action: e.target.value } : x))
+                      )
+                    }
+                    className="sm:col-span-3 px-2 py-1 rounded bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-[11px] font-semibold"
+                  >
+                    <option value="lock">Lock Advancement</option>
+                    <option value="unlock_with_revision">Unlock + Revision</option>
+                    <option value="unlock">Unlock Next / Bonus</option>
+                  </select>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Indented Module -> Lesson Tree */}
@@ -138,6 +303,23 @@ export default function CourseStructureTree({
 
                   {isTeacher && (
                     <div className="flex items-center gap-2 shrink-0">
+                      <input
+                        type="number"
+                        min={0}
+                        max={100}
+                        title="Required completion % to mark module complete"
+                        aria-label={`Required completion percentage for ${mod.title}`}
+                        value={Number(mod.required_completion_percentage ?? mod.requiredCompletionPercentage ?? 100)}
+                        onChange={(e) =>
+                          onUpdateUnlockRule?.(
+                            mod.id,
+                            'required_pct',
+                            Math.max(0, Math.min(100, Number(e.target.value) || 0))
+                          )
+                        }
+                        className="w-14 px-1.5 py-1 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-[11px] font-mono text-center text-slate-700 dark:text-slate-200"
+                      />
+
                       <select
                         ref={(el) => {
                           unlockSelectRefs.current[mod.id] = el;

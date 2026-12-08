@@ -64,6 +64,8 @@ import {
   deletePlaylist,
   normalizeCourseModules,
   updateModuleUnlockRule,
+  listLearnerActivityLogs,
+  computeTimeSpentRollups,
 } from '../services/playlistClient';
 import {
   listPracticalAssignments,
@@ -123,6 +125,10 @@ export default function TeacherStudio({
   const [sigDrafts, setSigDrafts] = useState({});
 
   const [activeTab, setActiveTab] = useState('courses');
+  const [directScoreDrafts, setDirectScoreDrafts] = useState({});
+  const [activityStudentFilter, setActivityStudentFilter] = useState('');
+  const [activityCourseFilter, setActivityCourseFilter] = useState('');
+  const [activityEventFilter, setActivityEventFilter] = useState('');
   const [selectedCourseId, setSelectedCourseId] = useState(null);
   const [courseSearch, setCourseSearch] = useState('');
   const [uploadModalOpen, setUploadModalOpen] = useState(false);
@@ -856,6 +862,17 @@ export default function TeacherStudio({
             >
               Cohort Radar
             </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('activity')}
+              className={`px-3 py-1.5 rounded-xl text-xs font-bold whitespace-nowrap transition-colors cursor-pointer ${
+                activeTab === 'activity'
+                  ? 'bg-indigo-600 text-white shadow-sm'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+              }`}
+            >
+              Activity Log
+            </button>
           </div>
         </div>
 
@@ -1039,7 +1056,24 @@ export default function TeacherStudio({
                     setToastMessage(`Renamed module to "${nextTitle}".`);
                     setTimeout(() => setToastMessage(null), 4000);
                   }}
-                  onUpdateUnlockRule={async (moduleId, ruleType, customDateValue) => {
+                  onUpdateCourseCompletion={async (playlistId, pct) => {
+                    await updatePlaylistDetails({
+                      playlistId,
+                      requiredCompletionPercentage: pct,
+                      userRole,
+                    });
+                    setPlaylistStore(listTeacherPlaylists());
+                  }}
+                  onUpdateUnlockRule={async (moduleId, ruleType, customValue) => {
+                    if (ruleType === 'required_pct') {
+                      await updateModuleUnlockRule({
+                        moduleId,
+                        requiredCompletionPercentage: customValue,
+                        userRole,
+                      });
+                      setPlaylistStore(listTeacherPlaylists());
+                      return;
+                    }
                     const unlockRule =
                       ruleType === 'mastery'
                         ? { type: 'mastery', minScorePercent: 60 }
@@ -1049,7 +1083,7 @@ export default function TeacherStudio({
                             unlockAt: new Date(Date.now() + 86400000).toISOString().slice(0, 16),
                           }
                         : ruleType === 'date_value'
-                        ? { type: 'date', unlockAt: customDateValue }
+                        ? { type: 'date', unlockAt: customValue }
                         : { type: 'none' };
                     await updateModuleUnlockRule({ moduleId, unlockRule, userRole });
                     setPlaylistStore(listTeacherPlaylists());
@@ -1762,10 +1796,26 @@ export default function TeacherStudio({
                           <p className="text-[11px] font-mono text-indigo-600 dark:text-indigo-400 break-all">
                             {sub.content || sub.fileName}
                           </p>
+                          {(sub.fileDataOrUrl && (sub.fileDataOrUrl.startsWith('data:') || sub.fileDataOrUrl.startsWith('http'))) && (
+                            <a
+                              href={sub.fileDataOrUrl}
+                              download={sub.fileName || 'submission'}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="inline-block mt-1 text-[11px] font-bold text-emerald-600 dark:text-emerald-400 underline"
+                            >
+                              Download Submission ({sub.fileName || 'File'})
+                            </a>
+                          )}
                         </div>
-                        <span className="font-mono font-bold text-emerald-600 dark:text-emerald-400">
-                          Live Total: {liveEarned}/{liveMax} ({livePct}%)
-                        </span>
+                        <div className="flex items-center gap-2">
+                          <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-indigo-500/10 text-indigo-600 dark:text-indigo-300">
+                            {sub.status === 'graded' ? `Graded (${sub.scorePct ?? sub.score ?? 0}%)` : 'Submitted'}
+                          </span>
+                          <span className="font-mono font-bold text-emerald-600 dark:text-emerald-400">
+                            Live Total: {liveEarned}/{liveMax} ({livePct}%)
+                          </span>
+                        </div>
                       </div>
 
                       <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
@@ -1798,6 +1848,17 @@ export default function TeacherStudio({
 
                       <div className="flex flex-col sm:flex-row gap-2">
                         <input
+                          type="number"
+                          min={0}
+                          max={100}
+                          placeholder="Score %"
+                          value={directScoreDrafts[sub.id] ?? ''}
+                          onChange={(e) =>
+                            setDirectScoreDrafts((prev) => ({ ...prev, [sub.id]: e.target.value }))
+                          }
+                          className="w-24 px-2.5 py-1.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 font-mono"
+                        />
+                        <input
                           type="text"
                           value={rubricFeedbackDrafts[sub.id] ?? sub.feedback ?? ''}
                           onChange={(e) =>
@@ -1809,22 +1870,145 @@ export default function TeacherStudio({
                         <button
                           type="button"
                           onClick={() => {
+                            const directRaw = directScoreDrafts[sub.id];
+                            const hasDirect = directRaw !== undefined && directRaw !== '';
                             gradeAssignmentSubmission({
                               submissionId: sub.id,
                               scoresByCriterion: scores,
+                              score: hasDirect ? Number(directRaw) : null,
                               feedback: rubricFeedbackDrafts[sub.id] ?? sub.feedback ?? '',
                             });
                             setSubmissionVersion((v) => v + 1);
-                            setToastMessage(`Graded ${sub.studentName}'s assignment (${livePct}%).`);
+                            setToastMessage(`Graded ${sub.studentName}'s assignment (${hasDirect ? directRaw : livePct}%).`);
                           }}
                           className="px-4 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold cursor-pointer"
                         >
-                          Save Rubric Grade
+                          Save Grade
                         </button>
                       </div>
                     </div>
                   );
                 })
+              )}
+            </div>
+          );
+        })()}
+
+        {/* TAB 8: Learner Activity & Time-Spent Log */}
+        {activeTab === 'activity' && (() => {
+          const filteredLogs = listLearnerActivityLogs({
+            studentId: activityStudentFilter,
+            courseId: activityCourseFilter,
+            eventType: activityEventFilter,
+          });
+          const rollups = computeTimeSpentRollups({
+            studentId: activityStudentFilter,
+            courseId: activityCourseFilter,
+            modules: activityCourseFilter ? normalizeCourseModules(activityCourseFilter, playlistStore) : [],
+          });
+          const formatMins = (secs) => {
+            const m = Math.floor((secs || 0) / 60);
+            const s = (secs || 0) % 60;
+            return m > 0 ? `${m}m ${s}s` : `${s}s`;
+          };
+
+          return (
+            <div data-testid="teacher-activity-log-view" className="space-y-4">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <select
+                  aria-label="Filter activity by student"
+                  value={activityStudentFilter}
+                  onChange={(e) => setActivityStudentFilter(e.target.value)}
+                  className="px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs"
+                >
+                  <option value="">All Students</option>
+                  {activeStudents.map((stu) => (
+                    <option key={stu.id} value={stu.id}>
+                      {stu.name}
+                    </option>
+                  ))}
+                </select>
+                <select
+                  aria-label="Filter activity by course"
+                  value={activityCourseFilter}
+                  onChange={(e) => setActivityCourseFilter(e.target.value)}
+                  className="px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs"
+                >
+                  <option value="">All Courses</option>
+                  {playlists.map((pl) => {
+                    const pid = getEntityId(pl);
+                    return (
+                      <option key={pid} value={pid}>
+                        {pl.title}
+                      </option>
+                    );
+                  })}
+                </select>
+                <select
+                  aria-label="Filter activity by event type"
+                  value={activityEventFilter}
+                  onChange={(e) => setActivityEventFilter(e.target.value)}
+                  className="px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs"
+                >
+                  <option value="">All Event Types</option>
+                  <option value="video_watch">Video Watch</option>
+                  <option value="quiz_submit">Quiz Submit</option>
+                  <option value="assignment_submit">Assignment Submit</option>
+                  <option value="pdf_read">PDF Read</option>
+                </select>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+                <div className="p-3.5 rounded-2xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                  <p className="text-[11px] font-bold text-slate-500 uppercase">Total Active Time</p>
+                  <p className="text-lg font-black text-indigo-600 dark:text-indigo-400 font-mono">
+                    {formatMins(rollups.courseTotalSeconds)}
+                  </p>
+                </div>
+                <div className="p-3.5 rounded-2xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                  <p className="text-[11px] font-bold text-slate-500 uppercase">Tracked Events</p>
+                  <p className="text-lg font-black text-slate-900 dark:text-slate-100 font-mono">
+                    {filteredLogs.length}
+                  </p>
+                </div>
+                <div className="p-3.5 rounded-2xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                  <p className="text-[11px] font-bold text-slate-500 uppercase">Active Modules</p>
+                  <p className="text-lg font-black text-emerald-600 dark:text-emerald-400 font-mono">
+                    {Object.keys(rollups.byModule).length}
+                  </p>
+                </div>
+              </div>
+
+              {filteredLogs.length === 0 ? (
+                <p className="text-xs text-slate-500 dark:text-slate-400 py-6 text-center">
+                  No learner activity logs match the selected filters yet.
+                </p>
+              ) : (
+                <div className="space-y-2 max-h-[420px] overflow-y-auto">
+                  {filteredLogs.slice(0, 100).map((log) => (
+                    <div
+                      key={log.id}
+                      className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs"
+                    >
+                      <div className="space-y-0.5">
+                        <p className="font-bold text-slate-900 dark:text-slate-100">
+                          {log.student_id} • <span className="text-indigo-600 dark:text-indigo-400">{log.event_type}</span>
+                        </p>
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400 font-mono">
+                          Course: {log.course_id || '—'} {log.lesson_id ? `• Lesson: ${log.lesson_id}` : ''}
+                        </p>
+                      </div>
+                      <div className="text-right">
+                        <p className="font-mono font-bold text-emerald-600 dark:text-emerald-400">
+                          +{formatMins(log.duration_seconds)}
+                        </p>
+                        <p className="text-[10px] text-slate-400">
+                          {new Date(log.created_at).toLocaleString()}
+                        </p>
+                      </div>
+                    </div>
+                  ))}
+                </div>
               )}
             </div>
           );

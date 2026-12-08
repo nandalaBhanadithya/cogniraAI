@@ -21,6 +21,9 @@ export default function AssignmentBuilderModal({
   const [prompt, setPrompt] = useState('');
   const [submissionMode, setSubmissionMode] = useState('github_url');
   const [dueDate, setDueDate] = useState('');
+  const [passingScore, setPassingScore] = useState(60);
+  const [attachmentName, setAttachmentName] = useState('');
+  const [attachmentDataOrUrl, setAttachmentDataOrUrl] = useState('');
   const [rubric, setRubric] = useState(DEFAULT_RUBRIC);
   const [error, setError] = useState('');
 
@@ -54,6 +57,9 @@ export default function AssignmentBuilderModal({
       prompt,
       submissionMode,
       dueDate,
+      passingScore,
+      attachmentName,
+      attachmentDataOrUrl,
       rubric,
     });
     if (!res.ok) {
@@ -138,6 +144,40 @@ export default function AssignmentBuilderModal({
                 onChange={(e) => setDueDate(e.target.value)}
                 className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800"
               />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label className="block font-bold mb-1">Passing Score (%)</label>
+              <input
+                type="number"
+                min={0}
+                max={100}
+                value={passingScore}
+                onChange={(e) => setPassingScore(Math.max(0, Math.min(100, Number(e.target.value) || 0)))}
+                className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 font-mono"
+              />
+            </div>
+            <div>
+              <label className="block font-bold mb-1">Brief Attachment (Optional)</label>
+              <input
+                type="file"
+                onChange={(e) => {
+                  const f = e.target.files?.[0];
+                  if (!f) return;
+                  setAttachmentName(f.name);
+                  const reader = new FileReader();
+                  reader.onload = () => setAttachmentDataOrUrl(String(reader.result || ''));
+                  reader.readAsDataURL(f);
+                }}
+                className="w-full text-xs text-slate-500 dark:text-slate-400"
+              />
+              {attachmentName && (
+                <p className="text-[11px] text-emerald-600 dark:text-emerald-400 mt-1">
+                  Attached: {attachmentName}
+                </p>
+              )}
             </div>
           </div>
 

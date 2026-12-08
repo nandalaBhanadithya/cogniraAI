@@ -23,6 +23,12 @@ import {
 import { issueOrEvaluateCourseCertificate } from '../../services/governanceService';
 import { recordCourseExamResult } from '../../services/courseExamSampler';
 import {
+  DEFAULT_SCORE_BANDS,
+  evaluateScoreBand,
+  sanitizeQuizResultForRole,
+} from '../../services/gatingEngine';
+import { recordAssessmentBandOutcome } from '../../services/playlistClient';
+import {
   DEFAULT_STUDENT_ID,
   getCachedQuizAttempts,
   saveFlashcards,
@@ -82,6 +88,9 @@ export default function FullViewQuizArena({
   feedbackMode = 'immediate',
   fullScreen = true,
   isPreviewMode = false,
+  lockAnswers = true,
+  scoreBands = null,
+  userRole = 'student',
   onBack,
   onRetake,
   onCompleted,
@@ -108,6 +117,8 @@ export default function FullViewQuizArena({
   const autoSubmittedRef = useRef(false);
   const handleSubmitRef = useRef(null);
 
+  const isPrivilegedRole = isPreviewMode || userRole === 'teacher' || userRole === 'admin';
+  const answersLockedForStudent = Boolean(lockAnswers && !isPrivilegedRole);
   const isCourseExam = mode === 'course_exam';
   const totalCountdownSecs = Math.max(1, Math.round(Number(timeLimitMinutes || 45) * 60));
   const remainingSeconds = isCourseExam
@@ -286,8 +297,20 @@ export default function FullViewQuizArena({
           .map((r) => r.conceptTag)
       )
     );
+    const weakTopicCounts = perQuestionResults.reduce((acc, r) => {
+      if (!r.isCorrect) {
+        const tag = r.conceptTag || cleanTopic || 'General Concept';
+        acc[tag] = (acc[tag] || 0) + 1;
+      }
+      return acc;
+    }, {});
+    const weakTopics = Object.entries(weakTopicCounts).map(([topic, missedCount]) => ({
+      topic,
+      missedCount,
+    }));
+    const scoreBand = evaluateScoreBand(scorePercent, scoreBands || DEFAULT_SCORE_BANDS);
 
-    const enrichedResult = {
+    const rawResult = {
       ...(res || {}),
       score_percentage: scorePercent,
       correct_count: correctCount,
@@ -297,12 +320,34 @@ export default function FullViewQuizArena({
       time_spent_seconds: timeSpentSeconds,
       perQuestionResults,
       weakConcepts,
+      weak_topics: weakTopics,
+      score_band: scoreBand,
+    };
+
+    const { result: sanitizedResult, questions: sanitizedQuestions } = sanitizeQuizResultForRole({
+      result: rawResult,
+      questions: cleanQuestions,
+      role: isPrivilegedRole ? 'teacher' : 'student',
+      lockAnswers,
+    });
+    const enrichedResult = {
+      ...sanitizedResult,
+      sanitizedQuestions,
     };
 
     setSubmitting(false);
     setResult(enrichedResult);
 
     if (!isPreviewMode) {
+      if (lectureId) {
+        recordAssessmentBandOutcome({
+          itemId: lectureId,
+          studentId: userId,
+          scorePercent,
+          scoreBand,
+          weakTopics,
+        });
+      }
       const nextCount = incrementQuizAttempt(userId, quizKey);
       setAttemptsUsed(nextCount);
 
@@ -400,7 +445,7 @@ export default function FullViewQuizArena({
         <QuizResultReport
           quizTitle={cleanTopic}
           result={result}
-          questions={cleanQuestions}
+          questions={result.sanitizedQuestions || cleanQuestions}
           answers={answers}
           attemptsUsed={attemptsUsed}
           maxAttempts={MAX_QUIZ_ATTEMPTS}
@@ -409,6 +454,8 @@ export default function FullViewQuizArena({
           peerPercentile={cohortStats.peerPercentile}
           unlockedCert={unlockedCert}
           isPreviewMode={isPreviewMode}
+          lockAnswers={answersLockedForStudent}
+          isTeacherOrAdmin={isPrivilegedRole}
           onRetake={handleRetakeInternal}
           onContinue={() => onBack?.()}
         />
@@ -563,7 +610,7 @@ export default function FullViewQuizArena({
                   {(activeQ.options || []).map((opt, oIdx) => {
                     const isPicked = activePicked === oIdx;
                     const isCorrectOpt = oIdx === activeCorrectIdx;
-                    const reveal = isActiveLocked;
+                    const reveal = isActiveLocked && !answersLockedForStudent;
 
                     let cardCls =
                       'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-200 hover:border-indigo-400/60';
@@ -626,7 +673,7 @@ export default function FullViewQuizArena({
                 </div>
 
                 {/* Immediate Reveal: View Explanation + Add to Flashcards */}
-                {isActiveLocked && (
+                {isActiveLocked && !answersLockedForStudent && (
                   <div className="pt-2 space-y-3">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <button

@@ -48,6 +48,9 @@ export function createPracticalAssignment({
   prompt,
   submissionMode = 'github_url', // 'github_url' | 'code_text' | 'file_upload'
   dueDate = '',
+  passingScore = 60,
+  attachmentName = '',
+  attachmentDataOrUrl = '',
   rubric = [],
 }) {
   const cleanTitle = String(title || '').trim();
@@ -72,6 +75,7 @@ export function createPracticalAssignment({
     return { ok: false, error: 'Rubric must contain 3 to 5 grading criteria.' };
   }
 
+  const safePassing = Math.max(0, Math.min(100, Number(passingScore ?? 60)));
   const record = {
     id: `asgn-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
     courseId,
@@ -80,6 +84,9 @@ export function createPracticalAssignment({
     prompt: cleanPrompt,
     submissionMode: mode,
     dueDate,
+    passingScore: Number.isFinite(safePassing) ? safePassing : 60,
+    attachmentName: String(attachmentName || '').trim(),
+    attachmentDataOrUrl: String(attachmentDataOrUrl || ''),
     rubric: normalizedRubric,
     totalMaxPoints: normalizedRubric.reduce((s, r) => s + r.maxPoints, 0),
     createdAt: new Date().toISOString(),
@@ -89,7 +96,46 @@ export function createPracticalAssignment({
   const next = [record, ...current];
   memAssignments = next;
   writeList(ASSIGNMENTS_KEY, next);
+  try {
+    window.dispatchEvent(new CustomEvent('cognira:playlist-updated'));
+  } catch {
+    // ignore
+  }
   return { ok: true, assignment: record };
+}
+
+export function updatePracticalAssignment({
+  assignmentId,
+  title,
+  prompt,
+  dueDate,
+  passingScore,
+  attachmentName,
+  attachmentDataOrUrl,
+}) {
+  const current = readList(ASSIGNMENTS_KEY, memAssignments);
+  let updated = null;
+  const next = current.map((a) => {
+    if (a.id !== assignmentId) return a;
+    updated = {
+      ...a,
+      ...(title !== undefined ? { title: String(title).trim() || a.title } : {}),
+      ...(prompt !== undefined ? { prompt: String(prompt).trim() || a.prompt } : {}),
+      ...(dueDate !== undefined ? { dueDate } : {}),
+      ...(passingScore !== undefined
+        ? { passingScore: Math.max(0, Math.min(100, Number(passingScore) || 0)) }
+        : {}),
+      ...(attachmentName !== undefined ? { attachmentName: String(attachmentName || '') } : {}),
+      ...(attachmentDataOrUrl !== undefined
+        ? { attachmentDataOrUrl: String(attachmentDataOrUrl || '') }
+        : {}),
+      updatedAt: new Date().toISOString(),
+    };
+    return updated;
+  });
+  memAssignments = next;
+  writeList(ASSIGNMENTS_KEY, next);
+  return { ok: Boolean(updated), assignment: updated };
 }
 
 export function listPracticalAssignments(courseId = null) {
@@ -111,14 +157,16 @@ export function listAssignmentSubmissions({ courseId = null, studentId = null } 
 export function submitPracticalAssignment({
   assignmentId,
   courseId,
+  moduleId = null,
   studentId = DEFAULT_STUDENT_ID,
   studentName = 'Student',
   submissionMode = 'github_url',
   content = '',
   fileName = '',
+  fileDataOrUrl = '',
 }) {
   const cleanContent = String(content || '').trim();
-  if (!cleanContent && !fileName) {
+  if (!cleanContent && !fileName && !fileDataOrUrl) {
     return { ok: false, error: 'Please provide your submission URL, code, or file.' };
   }
   const all = readList(SUBMISSIONS_KEY, memSubmissions);
@@ -130,16 +178,19 @@ export function submitPracticalAssignment({
     id: existingIdx >= 0 ? all[existingIdx].id : `sub-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
     assignmentId,
     courseId,
+    moduleId,
     studentId,
     studentName,
     submissionMode,
     content: cleanContent,
     fileName,
+    fileDataOrUrl: String(fileDataOrUrl || cleanContent || ''),
     status: 'submitted', // 'submitted' | 'graded'
     scoresByCriterion: {},
     totalEarned: 0,
     totalMax: 0,
     scorePct: null,
+    score: null,
     feedback: '',
     submittedAt: new Date().toISOString(),
     gradedAt: null,
@@ -151,12 +202,18 @@ export function submitPracticalAssignment({
       : [sub, ...all];
   memSubmissions = next;
   writeList(SUBMISSIONS_KEY, next);
+  try {
+    window.dispatchEvent(new CustomEvent('cognira:playlist-updated'));
+  } catch {
+    // ignore
+  }
   return { ok: true, submission: sub };
 }
 
 export function gradeAssignmentSubmission({
   submissionId,
   scoresByCriterion = {},
+  score = null,
   feedback = '',
   gradedBy = 'Dr. Aris Thorne',
 }) {
@@ -180,7 +237,11 @@ export function gradeAssignmentSubmission({
     totalMax += maxP;
   }
 
-  const scorePct = totalMax > 0 ? Math.round((totalEarned / totalMax) * 100) : 0;
+  const computedPct = totalMax > 0 ? Math.round((totalEarned / totalMax) * 100) : 0;
+  const scorePct =
+    score !== null && score !== undefined && Number.isFinite(Number(score))
+      ? Math.max(0, Math.min(100, Math.round(Number(score))))
+      : computedPct;
 
   const updated = {
     ...target,
@@ -189,6 +250,7 @@ export function gradeAssignmentSubmission({
     totalEarned,
     totalMax,
     scorePct,
+    score: scorePct,
     feedback: String(feedback || '').trim(),
     gradedBy,
     gradedAt: new Date().toISOString(),
@@ -197,6 +259,11 @@ export function gradeAssignmentSubmission({
   const next = submissions.map((s) => (s.id === submissionId ? updated : s));
   memSubmissions = next;
   writeList(SUBMISSIONS_KEY, next);
+  try {
+    window.dispatchEvent(new CustomEvent('cognira:playlist-updated'));
+  } catch {
+    // ignore
+  }
 
   // Feed into active learning & certificate unlock if >=80%
   if (scorePct >= 80) {
@@ -211,6 +278,31 @@ export function gradeAssignmentSubmission({
   }
 
   return { ok: true, submission: updated };
+}
+
+export function isModuleAssignmentComplete({ courseId, moduleId, studentId = DEFAULT_STUDENT_ID }) {
+  const modAssignments = listPracticalAssignments(courseId).filter(
+    (a) => !moduleId || String(a.moduleId || '') === String(moduleId)
+  );
+  if (modAssignments.length === 0) return { hasAssignments: false, isComplete: true, completedCount: 0, totalCount: 0 };
+  const subs = listAssignmentSubmissions({ courseId, studentId });
+  let completedCount = 0;
+  for (const asgn of modAssignments) {
+    const sub = subs.find((s) => s.assignmentId === asgn.id);
+    if (!sub) continue;
+    const passing = Number(asgn.passingScore ?? 60);
+    if (sub.status === 'submitted') {
+      completedCount += 1;
+    } else if (sub.status === 'graded' && Number(sub.scorePct ?? sub.score ?? 0) >= passing) {
+      completedCount += 1;
+    }
+  }
+  return {
+    hasAssignments: true,
+    isComplete: completedCount >= modAssignments.length,
+    completedCount,
+    totalCount: modAssignments.length,
+  };
 }
 
 export function computeStudentCombinedRating(studentId = DEFAULT_STUDENT_ID, courseId = null) {

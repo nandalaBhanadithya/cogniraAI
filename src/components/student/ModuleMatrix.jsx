@@ -1,6 +1,6 @@
 // src/components/student/ModuleMatrix.jsx
 import React, { useState } from 'react';
-import { CheckCircle2, AlertTriangle, FileText, Play, BookOpen, Video } from 'lucide-react';
+import { CheckCircle2, AlertTriangle, FileText, Play, BookOpen, Video, Lock } from 'lucide-react';
 
 function isPdfModule(item) {
   if (!item || typeof item !== 'object') return false;
@@ -192,10 +192,21 @@ export default function ModuleMatrix({
                           </button>
                           <button
                             type="button"
+                            disabled={Boolean(mod?.isLocked)}
+                            title={mod?.isLocked ? mod.lockReason : undefined}
                             onClick={() => onLaunchModule?.(mod)}
-                            className="inline-flex items-center space-x-1 px-3 py-1.5 rounded-xl bg-indigo-500 hover:bg-indigo-600 text-white text-xs font-bold cursor-pointer"
+                            className={`inline-flex items-center space-x-1 px-3 py-1.5 rounded-xl text-xs font-bold ${
+                              mod?.isLocked
+                                ? 'bg-slate-200 dark:bg-slate-800 text-rose-500 dark:text-rose-400 cursor-not-allowed'
+                                : 'bg-indigo-500 hover:bg-indigo-600 text-white cursor-pointer'
+                            }`}
                           >
-                            {isRef ? (
+                            {mod?.isLocked ? (
+                              <>
+                                <Lock className="w-3 h-3" />
+                                <span>{mod.lockReason || 'Locked'}</span>
+                              </>
+                            ) : isRef ? (
                               <>
                                 <BookOpen className="w-3 h-3" />
                                 <span>

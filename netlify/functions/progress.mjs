@@ -194,23 +194,51 @@ export default async (req) => {
       // 1. Passive Learning: POST /api/progress/{item_id}/video-complete
       if (action === 'video-complete') {
         const now = new Date().toISOString();
-        const watchedPct = Math.min(100, Math.max(0, Number(body.watchedPct ?? body.watched_pct ?? 100)));
-        const completed = body.video_completed !== undefined ? Boolean(body.video_completed) : watchedPct >= 90;
+        const existing = await progressCol.findOne({ _id: progressId });
+        const safeDur = Math.max(1, Number(body.duration_seconds ?? existing?.duration_seconds ?? 1));
+        const safePos = Math.max(0, Math.min(safeDur, Number(body.last_position_seconds ?? 0)));
+        const totalBuckets = Math.max(1, Math.ceil(safeDur / 5));
+
+        const prevBuckets = Array.isArray(existing?.watched_buckets) ? existing.watched_buckets : [];
+        const inBuckets = Array.isArray(body.watched_buckets) ? body.watched_buckets : [];
+        const bucketSet = new Set(
+          [...prevBuckets, ...inBuckets]
+            .map((b) => Math.floor(Number(b)))
+            .filter((b) => Number.isFinite(b) && b >= 0 && b < totalBuckets)
+        );
+        if (safePos > 0) {
+          bucketSet.add(Math.min(totalBuckets - 1, Math.floor(safePos / 5)));
+        }
+        const mergedBuckets = Array.from(bucketSet).sort((a, b) => a - b);
+        const computedPct = Math.min(100, Math.round((mergedBuckets.length / totalBuckets) * 100));
+        const prevPct = Number(existing?.watch_percentage ?? existing?.watched_pct ?? 0);
+        const watchPct = Math.max(prevPct, computedPct);
+        const completed = Boolean(existing?.is_completed || existing?.video_completed || watchPct >= 90);
+
         await progressCol.updateOne(
           { _id: progressId },
           {
             $set: {
               student_id: studentId,
+              course_id: String(body.course_id || existing?.course_id || ''),
               playlist_item_id: itemId,
-              watched_pct: watchedPct,
+              watched_pct: watchPct,
+              watch_percentage: watchPct,
+              last_position_seconds: safePos,
+              duration_seconds: safeDur,
+              watched_buckets: mergedBuckets,
               video_completed: completed,
-              passive_learning_completed_at: now,
+              is_completed: completed,
+              passive_learning_completed_at: completed
+                ? existing?.passive_learning_completed_at || now
+                : existing?.passive_learning_completed_at || null,
+              updated_at: now,
             },
           },
           { upsert: true }
         );
         const updated = await progressCol.findOne({ _id: progressId });
-        return Response.json({ configured: true, progress: updated });
+        return Response.json({ configured: true, ok: true, progress: updated });
       }
 
       // 2. Active Completion: POST /api/progress/{item_id}/submit-quiz

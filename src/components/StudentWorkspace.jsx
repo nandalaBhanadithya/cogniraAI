@@ -44,7 +44,10 @@ import {
   getStudentLessonProgress,
   hydratePlaylistsFromCloud,
   hydrateProgressFromCloud,
+  normalizeCourseModules,
 } from '../services/playlistClient';
+import { evaluateSubModuleLock, computeCourseProgress } from '../services/gatingEngine';
+import { flushOfflineQueue } from '../services/offlineSyncQueue';
 import { evaluateQuizTelemetry, stripQuizMetadata } from '../services/quizEngine';
 import StudySideDrawer from './StudySideDrawer';
 import StudentPlaylistView from './StudentPlaylistView';
@@ -368,9 +371,12 @@ export default function StudentWorkspace({
 
   const passivePct = (() => {
     const sid = studentId || DEFAULT_STUDENT_ID;
-    const videoUnits = playlistItems.map((it) =>
-      getProgressForItem(it?.id || it?._id)?.video_completed ? 100 : 0
-    );
+    const videoUnits = playlistItems.map((it) => {
+      const lp = getProgressForItem(it?.id || it?._id);
+      return lp?.video_completed
+        ? 100
+        : Math.min(100, Math.round(Number(lp?.watch_percentage ?? lp?.watched_pct ?? 0)));
+    });
     const pdfUnits = courseScopedMaterials.map((mat) => {
       const matId = mat?._id || mat?.id;
       const prog = getCachedPdfPageProgress(matId, mat?.pageCount || 1, sid);
@@ -435,8 +441,18 @@ export default function StudentWorkspace({
       window.removeEventListener('cognira-playlist-updated', onPlaylistSync);
     };
     const onBadgeUpdated = () => setBadgeRefreshTick((t) => t + 1);
+    const onOnline = async () => {
+      const sid = studentId || DEFAULT_STUDENT_ID;
+      await flushOfflineQueue().catch(() => null);
+      await hydrateProgressFromCloud(sid, { force: true }).catch(() => null);
+      setLessonProgress(getStudentLessonProgress(sid));
+    };
     window.addEventListener('cognira-module-badge-updated', onBadgeUpdated);
-    return () => window.removeEventListener('cognira-module-badge-updated', onBadgeUpdated);
+    window.addEventListener('online', onOnline);
+    return () => {
+      window.removeEventListener('cognira-module-badge-updated', onBadgeUpdated);
+      window.removeEventListener('online', onOnline);
+    };
   }, [studentId]);
 
   const personalBestScore =
@@ -513,9 +529,35 @@ export default function StudentWorkspace({
     const q = (effectiveSearchQuery || '').trim().toLowerCase();
     const list = [];
     if (playlistItems.length > 0) {
+      const sid = studentId || DEFAULT_STUDENT_ID;
+      const cid = selectedPlaylist?.id || selectedPlaylist?._id || '';
+      const mods = cid ? normalizeCourseModules(cid) : [];
+      const courseStats = computeCourseProgress(selectedPlaylist, mods, lessonProgress, {
+        materials: courseScopedMaterials,
+        studentId: sid,
+      });
       playlistItems.forEach((it, idx) => {
         const itemId = it?.id || it?._id;
         const lp = getProgressForItem(itemId);
+        const ownerMod = mods.find((m) =>
+          (m.lectures || []).some((l) => (l.id || l._id) === itemId)
+        );
+        const lecIdx = ownerMod
+          ? (ownerMod.lectures || []).findIndex((l) => (l.id || l._id) === itemId)
+          : idx;
+        const lockRes = evaluateSubModuleLock({
+          lesson: it,
+          lessonIndex: lecIdx,
+          module: ownerMod,
+          moduleLectures: ownerMod?.lectures || playlistItems,
+          allModules: mods,
+          allLectures: playlistItems,
+          progressMap: lessonProgress,
+          courseProgressPct: courseStats.progressPct,
+          moduleProgressPct: courseStats.progressPct,
+          materials: courseScopedMaterials,
+          studentId: sid,
+        });
         const modNotes = savedNotes.filter(
           (n) => (n?.materialId || n?.sourceTitle) && (n?.materialId === itemId || n?.sourceTitle === it?.title)
         ).length;
@@ -524,10 +566,14 @@ export default function StudentWorkspace({
           code: it?.code || `M${idx + 1}`,
           title: it?.title || 'Untitled Module',
           subtitle: selectedPlaylist?.title || 'Assigned Playlist Module',
-          passivePct: lp?.video_completed ? 100 : lp?.passive_pct ?? 0,
+          passivePct: lp?.video_completed
+            ? 100
+            : Math.min(100, Math.round(Number(lp?.watch_percentage ?? lp?.watched_pct ?? lp?.passive_pct ?? 0))),
           activePct: lp?.best_quiz_score ?? null,
           notesCount: modNotes,
           type: 'playlist',
+          isLocked: lockRes.isLocked,
+          lockReason: lockRes.lockReason,
           raw: it,
         });
       });
@@ -585,13 +631,6 @@ export default function StudentWorkspace({
   })();
 
   const progressPercent = activeVideo ? (currentVideoTime / activeVideo.duration) * 100 : 0;
-
-  const handleScrubberClick = (e) => {
-    const rect = e.currentTarget.getBoundingClientRect();
-    const clickX = e.clientX - rect.left;
-    const ratio = Math.max(0, Math.min(1, clickX / rect.width));
-    onSeekTime(Math.round(ratio * activeVideo.duration));
-  };
 
   // --- Video Fullscreen Theater Toggle ---
   const handleToggleVideoFullscreen = async () => {
@@ -1140,6 +1179,11 @@ export default function StudentWorkspace({
                   <ModuleMatrix
                     modules={matrixModules}
                     onLaunchModule={(mod) => {
+                      if (mod?.isLocked) {
+                        setNotificationToast(mod.lockReason || 'Complete previous lesson first');
+                        setTimeout(() => setNotificationToast(''), 3500);
+                        return;
+                      }
                       if (onLaunchTheater && mod?.type === 'playlist') {
                         onLaunchTheater();
                         return;
@@ -1149,8 +1193,39 @@ export default function StudentWorkspace({
                         setDrawerPage(mod.lastPage || 1);
                         setDrawerTab('cheatsheets');
                         setDrawerOpen(true);
-                      } else if (mod?.type === 'video') handleOpenVideoModule(mod.raw);
-                      else setStudentTab('playlists');
+                      } else if (mod?.type === 'video') {
+                        const rawLec = mod.raw;
+                        const cid = rawLec?.playlist_id || rawLec?.playlistId || selectedPlaylist?.id || '';
+                        const mods = cid ? normalizeCourseModules(cid) : [];
+                        const ownerMod = mods.find((m) =>
+                          (m.lectures || []).some((l) => (l.id || l._id) === (rawLec?.id || rawLec?._id))
+                        );
+                        const lecIdx = ownerMod
+                          ? (ownerMod.lectures || []).findIndex(
+                              (l) => (l.id || l._id) === (rawLec?.id || rawLec?._id)
+                            )
+                          : 0;
+                        const courseStats = computeCourseProgress(selectedPlaylist, mods, lessonProgress);
+                        const lockRes = evaluateSubModuleLock({
+                          lesson: rawLec,
+                          lessonIndex: lecIdx,
+                          module: ownerMod,
+                          moduleLectures: ownerMod?.lectures || [],
+                          allModules: mods,
+                          allLectures: playlistItems,
+                          progressMap: lessonProgress,
+                          courseProgressPct: courseStats.progressPct,
+                          moduleProgressPct: courseStats.progressPct,
+                          materials: courseScopedMaterials,
+                          studentId: studentId || DEFAULT_STUDENT_ID,
+                        });
+                        if (lockRes.isLocked) {
+                          setNotificationToast(lockRes.lockReason);
+                          setTimeout(() => setNotificationToast(''), 3500);
+                          return;
+                        }
+                        handleOpenVideoModule(rawLec);
+                      } else setStudentTab('playlists');
                     }}
                     onOpenNotes={() => {
                       setDrawerTab('notes');
@@ -1243,16 +1318,11 @@ export default function StudentWorkspace({
 
                 {/* Video Controls Bar */}
                 <div className="relative z-10 p-4 bg-gradient-to-t from-slate-950 via-slate-950/90 to-transparent space-y-2">
-                  <div
-                    onClick={handleScrubberClick}
-                    className="relative h-2 bg-slate-700/80 hover:h-3 rounded-full cursor-pointer transition-all flex items-center"
-                  >
+                  <div className="relative h-2 bg-slate-700/80 rounded-full pointer-events-none select-none flex items-center">
                     <div
                       className="h-full bg-indigo-500 rounded-full relative"
                       style={{ width: `${progressPercent}%` }}
-                    >
-                      <span className="absolute right-0 top-1/2 -translate-y-1/2 w-3.5 h-3.5 bg-white rounded-full shadow-md" />
-                    </div>
+                    />
                   </div>
 
                   <div className="flex items-center justify-between text-white text-xs pt-1">
@@ -1263,20 +1333,6 @@ export default function StudentWorkspace({
                         className="p-1.5 rounded-lg hover:bg-white/10 cursor-pointer"
                       >
                         {isPlaying ? <Pause className="w-5 h-5" /> : <Play className="w-5 h-5" />}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => onSeekTime(Math.max(0, currentVideoTime - 10))}
-                        className="p-1.5 rounded-lg hover:bg-white/10 text-slate-300 cursor-pointer"
-                      >
-                        <RotateCcw className="w-4 h-4" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => onSeekTime(Math.min(activeVideo.duration, currentVideoTime + 10))}
-                        className="p-1.5 rounded-lg hover:bg-white/10 text-slate-300 cursor-pointer"
-                      >
-                        <RotateCw className="w-4 h-4" />
                       </button>
                       <span className="font-mono text-xs text-slate-200">
                         {formatTime(currentVideoTime)} / {formatTime(activeVideo?.duration || 0)}

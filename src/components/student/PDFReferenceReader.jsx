@@ -10,6 +10,7 @@ import {
   ZoomOut,
   PenLine,
   CheckCircle2,
+  Download,
 } from 'lucide-react';
 import FloatingNotepad from '../FloatingNotepad';
 import { getPdfPageProgress, markPdfPageRead } from '../../services/theaterSync';
@@ -54,8 +55,13 @@ export default function PDFReferenceReader({
   initialPage = 1,
   userId = DEFAULT_STUDENT_ID,
   courseId = 'general',
+  userRole = 'student',
+  assetType = 'pdf',
+  slides = [],
+  downloadUrl = '',
   onBack,
 }) {
+  const isPrivileged = userRole === 'teacher' || userRole === 'admin';
   const [vaultTotalPages, setVaultTotalPages] = useState(0);
   const [vaultPages, setVaultPages] = useState([]);
   const [vaultBlobUrl, setVaultBlobUrl] = useState('');
@@ -65,7 +71,9 @@ export default function PDFReferenceReader({
   const pdfUrl = vaultBlobUrl || propPdfUrl;
   const safeTotal = Math.max(
     1,
-    Number(vaultTotalPages || totalPages || conceptIndex.length || 1)
+    assetType === 'ppt' || assetType === 'docx'
+      ? Number(slides?.length || totalPages || 1)
+      : Number(vaultTotalPages || totalPages || conceptIndex.length || 1)
   );
   const [activePage, setActivePage] = useState(
     Math.min(safeTotal, Math.max(1, Number(initialPage || 1)))
@@ -79,6 +87,17 @@ export default function PDFReferenceReader({
   useEffect(() => {
     setActivePage((prev) => Math.min(safeTotal, Math.max(1, prev)));
   }, [safeTotal]);
+
+  useEffect(() => {
+    if (isPrivileged) return undefined;
+    const blockPrintSave = (e) => {
+      if ((e.ctrlKey || e.metaKey) && ['p', 's'].includes(String(e.key || '').toLowerCase())) {
+        e.preventDefault();
+      }
+    };
+    window.addEventListener('keydown', blockPrintSave);
+    return () => window.removeEventListener('keydown', blockPrintSave);
+  }, [isPrivileged]);
 
   // Hybrid PDF loader: IndexedDB O(1) cache first, then HTTPS fetch + local IndexedDB caching
   useEffect(() => {
@@ -264,8 +283,16 @@ export default function PDFReferenceReader({
   return (
     <div
       data-testid="pdf-reference-reader"
-      className="fixed inset-0 z-50 w-screen h-screen bg-slate-50 dark:bg-[#090d16] text-slate-900 dark:text-slate-100 flex flex-col overflow-hidden"
+      onContextMenu={(e) => {
+        if (!isPrivileged) e.preventDefault();
+      }}
+      className={`fixed inset-0 z-50 w-screen h-screen bg-slate-50 dark:bg-[#090d16] text-slate-900 dark:text-slate-100 flex flex-col overflow-hidden ${
+        !isPrivileged ? 'select-none' : ''
+      }`}
     >
+      {!isPrivileged && (
+        <style>{`@media print { [data-testid="pdf-reference-reader"] { display: none !important; } }`}</style>
+      )}
       {/* Slim Full-Screen Header */}
       <header className="h-14 px-4 sm:px-6 border-b border-slate-200 dark:border-slate-800/80 bg-white dark:bg-[#090d16] flex items-center justify-between gap-3 shrink-0">
         <div className="flex items-center gap-3 min-w-0">
@@ -279,10 +306,24 @@ export default function PDFReferenceReader({
           </button>
           <div className="min-w-0">
             <p className="text-[10px] font-bold uppercase tracking-wider text-amber-600 dark:text-amber-400">
-              Reference Material Reader
+              {assetType === 'ppt'
+                ? 'Slide Deck Viewer'
+                : assetType === 'docx'
+                ? 'Document Viewer (Read-Only)'
+                : 'Reference Material Reader'}
             </p>
             <h1 className="text-xs sm:text-sm font-extrabold truncate">{cleanTitle}</h1>
           </div>
+          {isPrivileged && (downloadUrl || pdfUrl) && (
+            <a
+              href={downloadUrl || pdfUrl}
+              download={cleanTitle}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-bold shrink-0"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>Download</span>
+            </a>
+          )}
         </div>
 
         <div className="flex items-center gap-2.5 shrink-0">
@@ -389,14 +430,33 @@ export default function PDFReferenceReader({
             </div>
           )}
 
-          {pdfUrl ? (
+          {assetType === 'ppt' || assetType === 'docx' ? (
+            <div
+              data-testid={assetType === 'docx' ? 'docx-readonly-viewer' : 'ppt-slide-viewer'}
+              className="flex-1 min-h-[480px] rounded-3xl border border-slate-200 dark:border-slate-800 bg-slate-950 text-slate-100 p-8 flex flex-col justify-center space-y-4"
+            >
+              <span className="text-xs font-bold uppercase tracking-wider text-amber-400">
+                {assetType === 'docx' ? 'Section' : 'Slide'} {activePage} of {safeTotal}
+              </span>
+              <h2 className="text-2xl font-extrabold text-indigo-300">
+                {slides[activePage - 1]?.title || `${cleanTitle} — ${assetType === 'docx' ? 'Section' : 'Slide'} ${activePage}`}
+              </h2>
+              <p className="text-sm sm:text-base text-slate-300 leading-relaxed whitespace-pre-wrap">
+                {slides[activePage - 1]?.body || 'Controlled in-app read-only document viewer.'}
+              </p>
+            </div>
+          ) : pdfUrl ? (
             <div
               data-testid="pdf-binary-viewer"
               className="flex-1 min-h-[480px] rounded-3xl overflow-hidden border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950"
             >
               <iframe
                 title={cleanTitle}
-                src={`${pdfUrl}#page=${activePage}&zoom=${zoomPct}`}
+                src={
+                  isPrivileged
+                    ? `${pdfUrl}#page=${activePage}&zoom=${zoomPct}`
+                    : `${pdfUrl}#page=${activePage}&zoom=${zoomPct}&toolbar=0&navpanes=0`
+                }
                 className="w-full h-full min-h-[520px] border-0"
               />
             </div>

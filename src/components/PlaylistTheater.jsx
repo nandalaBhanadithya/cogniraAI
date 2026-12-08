@@ -20,6 +20,8 @@ import {
   Plus,
   Lock,
   Award,
+  Volume2,
+  VolumeX,
 } from 'lucide-react';
 import FloatingNotepad from './FloatingNotepad';
 import PDFReferenceReader from './student/PDFReferenceReader';
@@ -38,6 +40,8 @@ import {
   hydrateProgressFromCloud,
   getStudentAliasIds,
   markLessonVideoCompleted,
+  recordLessonVideoPlayback,
+  recordLearnerActivity,
   getEmbedVideoUrl,
   sampleSixUniqueLectureMcqs,
   normalizeCourseModules,
@@ -65,6 +69,12 @@ import {
   submitPracticalAssignment,
 } from '../services/practicalAssignmentService';
 import { sampleQuizQuestions } from '../services/quizSampler';
+import {
+  evaluateSubModuleLock,
+  resolveLockAnswers,
+  resolveScoreBands,
+} from '../services/gatingEngine';
+import { flushOfflineQueue } from '../services/offlineSyncQueue';
 import {
   buildProportionalCourseExam,
   getCourseExamConfig,
@@ -188,6 +198,7 @@ export default function PlaylistTheater({
   );
   const activeItem = items.find((it) => (it?.id || it?._id) === activeItemId) || items[0] || null;
   const activeVideoId = activeItem?.id || activeItem?._id || 'default-video';
+  const embed = getEmbedVideoUrl(activeItem?.video_url);
 
   const fullscreenRef = useRef(null);
   const videoElRef = useRef(null);
@@ -207,6 +218,7 @@ export default function PlaylistTheater({
   const [activeAssignment, setActiveAssignment] = useState(null);
   const [assignmentDraft, setAssignmentDraft] = useState('');
   const [assignmentFileName, setAssignmentFileName] = useState('');
+  const [assignmentFileDataUrl, setAssignmentFileDataUrl] = useState('');
   const [assignmentNotice, setAssignmentNotice] = useState('');
   const [assignmentVersion, setAssignmentVersion] = useState(0);
   const [playbackSpeed, setPlaybackSpeed] = useState(() =>
@@ -236,6 +248,20 @@ export default function PlaylistTheater({
     listUserModuleBadges(effectiveStudentId, activeCourseId)
   );
   const [recentEarnedBadge, setRecentEarnedBadge] = useState(null);
+  const [videoSyncStatus, setVideoSyncStatus] = useState('idle'); // 'idle' | 'synced' | 'queued'
+  const [resumedFromSec, setResumedFromSec] = useState(0);
+  const [videoDuration, setVideoDuration] = useState(durationSecs);
+  const [isMuted, setIsMuted] = useState(false);
+  const lastPeriodicSyncRef = useRef(0);
+  const lastAllowedTimeRef = useRef(0);
+  const isProgrammaticSeekRef = useRef(false);
+  const hasResumedItemRef = useRef({});
+  const playbackSnapshotRef = useRef({
+    itemId: '',
+    courseId: '',
+    currentTime: 0,
+    duration: durationSecs,
+  });
 
   useEffect(() => {
     setEarnedBadges(listUserModuleBadges(effectiveStudentId, activeCourseId));
@@ -277,7 +303,9 @@ export default function PlaylistTheater({
       modLectures.forEach((lec) => {
         const lid = lec.id || lec._id;
         const lp = progressMap[lid] || {};
-        const videoScore = lp.video_completed ? 100 : 0;
+        const videoScore = lp.video_completed
+          ? 100
+          : Math.min(100, Math.round(Number(lp.watch_percentage ?? lp.watched_pct ?? 0)));
         const quizScore = lp.active_learning_completed ? 100 : 0;
         const lecChunks = itemChunks.filter((c) => c.playlist_item_id === lid);
         const lecPdfId =
@@ -323,6 +351,58 @@ export default function PlaylistTheater({
     isPreviewMode,
   ]);
 
+  const subModuleLocksById = useMemo(() => {
+    const lockMap = {};
+    courseModules.forEach((mod) => {
+      const modLectures = Array.isArray(mod?.lectures) ? mod.lectures : [];
+      const modPct = moduleProgressById[mod.id]?.pct || 0;
+      modLectures.forEach((lec, lecIdx) => {
+        const lid = lec.id || lec._id;
+        if (!lid) return;
+        lockMap[lid] = evaluateSubModuleLock({
+          lesson: lec,
+          lessonIndex: lecIdx,
+          module: mod,
+          moduleLectures: modLectures,
+          allModules: courseModules,
+          allLectures: items,
+          progressMap,
+          courseProgressPct: entireCourseCompletionPct,
+          moduleProgressPct: modPct,
+          pdfProgressById,
+          itemChunks,
+          materials,
+          studentId: effectiveStudentId,
+          course: activePlaylist,
+          isPreviewMode,
+        });
+      });
+    });
+    return lockMap;
+  }, [
+    courseModules,
+    items,
+    progressMap,
+    moduleProgressById,
+    entireCourseCompletionPct,
+    pdfProgressById,
+    itemChunks,
+    materials,
+    effectiveStudentId,
+    isPreviewMode,
+  ]);
+
+  useEffect(() => {
+    if (isPreviewMode || !activeItemId) return;
+    if (subModuleLocksById[activeItemId]?.isLocked) {
+      const firstUnlocked = items.find((it) => !subModuleLocksById[it.id || it._id]?.isLocked);
+      const fallbackId = firstUnlocked?.id || firstUnlocked?._id;
+      if (fallbackId && fallbackId !== activeItemId) {
+        setActiveItemId(fallbackId);
+      }
+    }
+  }, [activeItemId, subModuleLocksById, items, isPreviewMode]);
+
   const certificateEligibility = useMemo(() => {
     if (isPreviewMode || !activeCourseId) return null;
     return evaluateCertificateEligibility(effectiveStudentId, activeCourseId);
@@ -367,6 +447,105 @@ export default function PlaylistTheater({
     return () => document.removeEventListener('fullscreenchange', onFullscreenChange);
   }, []);
 
+  const flushVideoSnapshot = useCallback(
+    ({ keepalive = false } = {}) => {
+      if (isPreviewMode || !effectiveStudentId) return;
+      const snap = playbackSnapshotRef.current;
+      const targetId = snap?.itemId || activeVideoId;
+      if (!targetId) return;
+      const liveEl = videoElRef.current;
+      const pos =
+        liveEl && snap?.itemId === activeVideoId && Number.isFinite(liveEl.currentTime)
+          ? liveEl.currentTime
+          : snap?.currentTime || currentTimeRef.current || 0;
+      const dur =
+        liveEl && snap?.itemId === activeVideoId && Number.isFinite(liveEl.duration) && liveEl.duration > 0
+          ? liveEl.duration
+          : snap?.duration || videoDuration || durationSecs;
+      saveVideoResumeState({
+        userId: effectiveStudentId,
+        courseId: snap?.courseId || activeCourseId,
+        lectureId: targetId,
+        lastWatchedSeconds: Math.floor(pos),
+        durationSeconds: dur,
+      });
+      recordLessonVideoPlayback({
+        itemId: targetId,
+        courseId: snap?.courseId || activeCourseId,
+        studentId: effectiveStudentId,
+        currentTime: pos,
+        duration: dur,
+        sync: true,
+        keepalive,
+      }).then((res) => {
+        if (res?.syncStatus) setVideoSyncStatus(res.syncStatus);
+        setProgressMap(getStudentLessonProgress(effectiveStudentId));
+      });
+    },
+    [isPreviewMode, effectiveStudentId, activeVideoId, activeCourseId, videoDuration, durationSecs]
+  );
+
+  useEffect(() => {
+    setCurrentTime(0);
+    setResumedFromSec(0);
+    lastAllowedTimeRef.current = 0;
+    lastPeriodicSyncRef.current = 0;
+    playbackSnapshotRef.current = {
+      itemId: activeVideoId,
+      courseId: activeCourseId,
+      currentTime: 0,
+      duration: durationSecs,
+    };
+  }, [activeVideoId, activeCourseId, durationSecs]);
+
+  useEffect(() => {
+    if (isPreviewMode || !effectiveStudentId) return undefined;
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        flushVideoSnapshot({ keepalive: true });
+      }
+    };
+    const onPageHide = () => {
+      flushVideoSnapshot({ keepalive: true });
+    };
+    const onOnline = async () => {
+      await flushOfflineQueue().catch(() => null);
+      await hydrateProgressFromCloud(effectiveStudentId, { force: true }).catch(() => null);
+      setProgressMap(getStudentLessonProgress(effectiveStudentId));
+      setVideoSyncStatus('synced');
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('pagehide', onPageHide);
+    window.addEventListener('beforeunload', onPageHide);
+    window.addEventListener('online', onOnline);
+    return () => {
+      flushVideoSnapshot({ keepalive: true });
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('pagehide', onPageHide);
+      window.removeEventListener('beforeunload', onPageHide);
+      window.removeEventListener('online', onOnline);
+    };
+  }, [isPreviewMode, effectiveStudentId, flushVideoSnapshot]);
+
+  useEffect(() => {
+    const el = videoElRef.current;
+    if (!el || !activeVideoId || hasResumedItemRef.current[activeVideoId]) return;
+    if (el.readyState < 1) return;
+    const serverSavedPos = Number(progressMap[activeVideoId]?.last_position_seconds || 0);
+    const dur = Number(el.duration || videoDuration || durationSecs);
+    if (serverSavedPos > 2 && dur - serverSavedPos > 5 && (el.currentTime || 0) < 2) {
+      hasResumedItemRef.current[activeVideoId] = true;
+      isProgrammaticSeekRef.current = true;
+      lastAllowedTimeRef.current = serverSavedPos;
+      el.currentTime = serverSavedPos;
+      setCurrentTime(Math.floor(serverSavedPos));
+      setResumedFromSec(Math.floor(serverSavedPos));
+      setTimeout(() => {
+        isProgrammaticSeekRef.current = false;
+      }, 100);
+    }
+  }, [progressMap, activeVideoId, videoDuration, durationSecs]);
+
   useEffect(() => {
     const DOUBT_KEYS = new Set([
       'cogniraai_doubt_messages',
@@ -391,39 +570,23 @@ export default function PlaylistTheater({
   }, [activeCourseId, effectiveStudentId]);
 
   useEffect(() => {
-    if (!isPlaying || viewMode !== 'lecture') return;
+    if (!isPlaying || viewMode !== 'lecture' || embed.type === 'video' || embed.type === 'iframe') {
+      return undefined;
+    }
     const timer = setInterval(() => {
-      setCurrentTime((prev) => Math.min(durationSecs, prev + 1));
+      setCurrentTime((prev) => Math.min(durationSecs, prev + playbackSpeed));
     }, 1000);
     return () => clearInterval(timer);
-  }, [isPlaying, viewMode, activeVideoId]);
+  }, [isPlaying, viewMode, activeVideoId, embed.type, playbackSpeed, durationSecs]);
 
   useEffect(() => {
-    const persistNow = () => {
-      const pos = videoElRef.current
-        ? Math.floor(videoElRef.current.currentTime || 0)
-        : currentTimeRef.current;
-      const dur = videoElRef.current?.duration || durationSecs;
-      saveVideoResumeState({
-        userId: effectiveStudentId,
-        courseId: activeCourseId,
-        lectureId: activeVideoId,
-        lastWatchedSeconds: pos,
-        durationSeconds: dur,
-      });
-    };
-
-    const intervalId = isPlaying ? setInterval(persistNow, 15_000) : null;
-    const onVisChange = () => {
-      if (document.visibilityState === 'hidden') persistNow();
-    };
-    document.addEventListener('visibilitychange', onVisChange);
+    const intervalId = isPlaying
+      ? setInterval(() => flushVideoSnapshot({ keepalive: false }), 15_000)
+      : null;
     return () => {
       if (intervalId) clearInterval(intervalId);
-      document.removeEventListener('visibilitychange', onVisChange);
-      persistNow();
     };
-  }, [isPlaying, effectiveStudentId, activeCourseId, activeVideoId]);
+  }, [isPlaying, flushVideoSnapshot]);
 
   useEffect(() => {
     if (viewMode !== 'lecture') return undefined;
@@ -441,6 +604,10 @@ export default function PlaylistTheater({
           return;
         }
       }
+      if (!isPreviewMode && (e.ctrlKey || e.metaKey) && String(e.key || '').toLowerCase() === 's') {
+        e.preventDefault();
+        return;
+      }
       if (e.code === 'Space') {
         e.preventDefault();
         if (videoElRef.current) {
@@ -454,12 +621,12 @@ export default function PlaylistTheater({
         } else {
           setIsPlaying((p) => !p);
         }
-      } else if (e.code === 'ArrowLeft') {
+      } else if (e.code === 'ArrowLeft' && isPreviewMode) {
         e.preventDefault();
         const nextT = Math.max(0, currentTimeRef.current - 10);
         setCurrentTime(nextT);
         if (videoElRef.current) videoElRef.current.currentTime = nextT;
-      } else if (e.code === 'ArrowRight') {
+      } else if (e.code === 'ArrowRight' && isPreviewMode) {
         e.preventDefault();
         const dur = videoElRef.current?.duration || durationSecs;
         const nextT = Math.min(dur, currentTimeRef.current + 10);
@@ -469,10 +636,11 @@ export default function PlaylistTheater({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [viewMode]);
+  }, [viewMode, isPreviewMode]);
 
   const handleSelectSpeed = (speed) => {
-    const next = savePreferredPlaybackSpeed(effectiveStudentId, speed);
+    const allowedSpeed = [1, 1.25, 1.5, 2].includes(Number(speed)) ? Number(speed) : 1;
+    const next = savePreferredPlaybackSpeed(effectiveStudentId, allowedSpeed);
     setPlaybackSpeed(next);
     if (videoElRef.current) {
       videoElRef.current.playbackRate = next;
@@ -561,6 +729,7 @@ export default function PlaylistTheater({
   const openPdfReaderForItem = async (item) => {
     if (!item) return;
     const itemId = item.id || item._id;
+    if (subModuleLocksById[itemId]?.isLocked) return;
     setActiveItemId(itemId);
     const chunks = itemChunks.filter((c) => c.playlist_item_id === itemId);
     const preferredPdfId =
@@ -691,6 +860,7 @@ export default function PlaylistTheater({
   const handleOpenQuiz = (item) => {
     if (!item) return;
     const iid = item.id || item._id;
+    if (subModuleLocksById[iid]?.isLocked) return;
     const sampled = sampleQuizQuestions({
       userId: effectiveStudentId,
       courseId: activeCourseId,
@@ -714,7 +884,6 @@ export default function PlaylistTheater({
     setViewMode('quiz');
   };
 
-  const embed = getEmbedVideoUrl(activeItem?.video_url);
   const transcriptCues = useMemo(
     () =>
       parseVttToCues(
@@ -754,6 +923,11 @@ export default function PlaylistTheater({
   }, [activeCueId, autoScroll, sidebarTab]);
 
   const handleSeekToCue = (cue) => {
+    if (!isPreviewMode) {
+      setSeekNotice('Playback seeking is locked for students');
+      setTimeout(() => setSeekNotice(''), 2500);
+      return;
+    }
     if (embed.type === 'iframe') {
       setSeekNotice('Timestamp seeking requires a direct cloud video upload');
       setTimeout(() => setSeekNotice(''), 3500);
@@ -910,7 +1084,10 @@ export default function PlaylistTheater({
           lectureId={quizItem.id || quizItem._id}
           topicTitle={quizItem.title}
           questions={sampledQuizMcqs}
-          isPreviewMode={false}
+          isPreviewMode={isPreviewMode}
+          lockAnswers={resolveLockAnswers({ course: activePlaylist, lesson: quizItem })}
+          scoreBands={resolveScoreBands({ course: activePlaylist, lesson: quizItem })}
+          userRole={isPreviewMode ? 'teacher' : 'student'}
           onBack={() => setViewMode('lecture')}
           onCompleted={(quizResult) => {
             setProgressMap(getStudentLessonProgress(effectiveStudentId));
@@ -952,6 +1129,9 @@ export default function PlaylistTheater({
             mode="course_exam"
             timeLimitMinutes={examCfg.timeLimitMinutes}
             isPreviewMode={isPreviewMode}
+            lockAnswers={resolveLockAnswers({ course: activePlaylist })}
+            scoreBands={resolveScoreBands({ course: activePlaylist })}
+            userRole={isPreviewMode ? 'teacher' : 'student'}
             fullScreen={true}
             onBack={() => setViewMode('lecture')}
             onRetake={() => {
@@ -983,14 +1163,42 @@ export default function PlaylistTheater({
                   </p>
                   <h2 className="text-lg font-extrabold text-slate-100">{activeAssignment.title}</h2>
                 </div>
-                {activeAssignment.dueDate && (
-                  <span className="text-xs font-mono text-amber-400">Due: {activeAssignment.dueDate}</span>
-                )}
+                <div className="flex items-center gap-2 shrink-0">
+                  {activeAssignment.dueDate && (
+                    <span className="text-xs font-mono text-amber-400">Due: {activeAssignment.dueDate}</span>
+                  )}
+                  <span
+                    className={`px-2.5 py-1 rounded-full text-[11px] font-bold ${
+                      mySub?.status === 'graded'
+                        ? 'bg-emerald-500/20 text-emerald-300'
+                        : mySub?.status === 'submitted'
+                        ? 'bg-indigo-500/20 text-indigo-300'
+                        : 'bg-slate-800 text-slate-300'
+                    }`}
+                  >
+                    {mySub?.status === 'graded'
+                      ? 'Graded'
+                      : mySub?.status === 'submitted'
+                      ? `Submitted • ${new Date(mySub.submittedAt).toLocaleString()}`
+                      : 'Not Started'}
+                  </span>
+                </div>
               </div>
 
               <p className="text-xs sm:text-sm text-slate-300 leading-relaxed whitespace-pre-wrap">
                 {activeAssignment.prompt}
               </p>
+
+              {activeAssignment.attachmentName && activeAssignment.attachmentDataOrUrl && (
+                <a
+                  href={activeAssignment.attachmentDataOrUrl}
+                  download={activeAssignment.attachmentName}
+                  className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-indigo-300 text-xs font-bold border border-slate-700"
+                >
+                  <FileText className="w-4 h-4" />
+                  <span>Download Assignment Brief ({activeAssignment.attachmentName})</span>
+                </a>
+              )}
 
               <div className="space-y-2">
                 <h3 className="text-xs font-bold uppercase tracking-wider text-slate-400">
@@ -1035,6 +1243,9 @@ export default function PlaylistTheater({
                       if (f) {
                         setAssignmentFileName(f.name);
                         setAssignmentDraft(`file://${f.name}`);
+                        const reader = new FileReader();
+                        reader.onload = () => setAssignmentFileDataUrl(String(reader.result || ''));
+                        reader.readAsDataURL(f);
                       }
                     }}
                     className="text-xs text-slate-300"
@@ -1062,16 +1273,26 @@ export default function PlaylistTheater({
                     const res = submitPracticalAssignment({
                       assignmentId: activeAssignment.id,
                       courseId: activeCourseId,
+                      moduleId: activeAssignment.moduleId || null,
                       studentId: effectiveStudentId,
                       studentName: resolvedStudentName,
                       submissionMode: activeAssignment.submissionMode,
                       content: assignmentDraft,
                       fileName: assignmentFileName,
+                      fileDataOrUrl: assignmentFileDataUrl || assignmentDraft,
                     });
                     if (!res.ok) {
                       setAssignmentNotice(res.error);
                       return;
                     }
+                    recordLearnerActivity({
+                      studentId: effectiveStudentId,
+                      courseId: activeCourseId,
+                      moduleId: activeAssignment.moduleId || '',
+                      eventType: 'assignment_submit',
+                      durationSeconds: 10,
+                      metadata: { assignmentId: activeAssignment.id, title: activeAssignment.title },
+                    });
                     setAssignmentNotice('Assignment submitted successfully!');
                     setAssignmentVersion((v) => v + 1);
                   }}
@@ -1090,6 +1311,7 @@ export default function PlaylistTheater({
           <PDFReferenceReader
             pdfId={pdfSession.pdfId}
             title={pdfSession.title}
+            pdfUrl={pdfSession.pdfUrl || ''}
             totalPages={pdfSession.pages.length}
             conceptIndex={pdfSession.pages.map((p) => ({
               sectionTitle: `Section ${p.pageNumber}`,
@@ -1100,6 +1322,10 @@ export default function PlaylistTheater({
             initialPage={pdfCurrentPage}
             userId={effectiveStudentId}
             courseId={activeCourseId}
+            userRole={isPreviewMode ? 'teacher' : 'student'}
+            assetType={pdfSession.assetType || 'pdf'}
+            slides={pdfSession.slides || []}
+            downloadUrl={pdfSession.downloadUrl || ''}
             onBack={() => setViewMode('lecture')}
           />
         </div>
@@ -1113,7 +1339,51 @@ export default function PlaylistTheater({
             } flex flex-col gap-5`}
           >
             <div className="rounded-3xl overflow-hidden bg-slate-950 border border-slate-800 shadow-xl relative">
-              {embed.type === 'iframe' ? (
+              {activeItem?.content_type === 'document' && activeItem?.primary_document ? (
+                <div className="aspect-video bg-slate-950 flex flex-col items-center justify-center p-6 text-center space-y-4">
+                  <div className="p-3.5 rounded-2xl bg-indigo-500/15 text-indigo-400">
+                    <FileText className="w-8 h-8" />
+                  </div>
+                  <div className="space-y-1 max-w-md">
+                    <p className="text-[11px] font-bold uppercase tracking-wider text-amber-400">
+                      Primary Lesson Document ({String(activeItem.primary_document.type || 'PDF').toUpperCase()})
+                    </p>
+                    <h3 className="text-base font-extrabold text-slate-100">
+                      {activeItem.primary_document.title || activeItem.title}
+                    </h3>
+                    <p className="text-xs text-slate-400">
+                      Open in the read-only in-app viewer to track completion progress.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const doc = activeItem.primary_document;
+                      const slidesList =
+                        Array.isArray(doc.slides) && doc.slides.length > 0
+                          ? doc.slides
+                          : [{ slideNumber: 1, title: doc.title || activeItem.title, body: 'Read-only in-app document.' }];
+                      setPdfSession({
+                        pdfId: doc.id || `doc-${activeVideoId}`,
+                        title: doc.title || activeItem.title,
+                        assetType: doc.type || 'pdf',
+                        pdfUrl: doc.type === 'pdf' ? doc.dataUrl || '' : '',
+                        slides: slidesList,
+                        downloadUrl: doc.dataUrl || '',
+                        pages: slidesList.map((s, idx) => ({
+                          pageNumber: s.slideNumber || idx + 1,
+                          text: s.body || '',
+                        })),
+                      });
+                      setPdfCurrentPage(1);
+                      setViewMode('pdf');
+                    }}
+                    className="px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold cursor-pointer"
+                  >
+                    Open Read-Only Document Viewer
+                  </button>
+                </div>
+              ) : embed.type === 'iframe' ? (
                 <div className="relative w-full aspect-video overflow-hidden rounded-xl bg-black">
                   <iframe
                     src={embed.embedUrl}
@@ -1133,46 +1403,180 @@ export default function PlaylistTheater({
                 <div className="relative bg-black">
                   <video
                     ref={videoElRef}
-                    controls
-                    controlsList="nodownload"
+                    controls={isPreviewMode}
+                    controlsList="nodownload noplaybackrate"
                     disablePictureInPicture
+                    muted={isMuted}
                     src={embed.embedUrl}
+                    onContextMenu={(e) => {
+                      if (!isPreviewMode) e.preventDefault();
+                    }}
                     onLoadedMetadata={(e) => {
                       const el = e.currentTarget;
                       el.playbackRate = playbackSpeed;
+                      const serverSavedPos = Number(
+                        progressMap[activeVideoId]?.last_position_seconds || 0
+                      );
                       const resume = getVideoResumeState({
                         userId: effectiveStudentId,
                         courseId: activeCourseId,
                         lectureId: activeVideoId,
                       });
+                      const bestSavedPos = Math.max(serverSavedPos, Number(resume.lastWatchedSeconds || 0));
                       const dur = Number(el.duration || durationSecs);
+                      setVideoDuration(Math.max(1, Math.round(dur)));
                       const targetPos =
-                        resume.lastWatchedSeconds > 0 && dur - resume.lastWatchedSeconds > 5
-                          ? resume.lastWatchedSeconds
-                          : 0;
+                        bestSavedPos > 2 && dur - bestSavedPos > 5 ? bestSavedPos : 0;
+                      playbackSnapshotRef.current = {
+                        itemId: activeVideoId,
+                        courseId: activeCourseId,
+                        currentTime: targetPos,
+                        duration: dur,
+                      };
                       if (targetPos > 0) {
+                        hasResumedItemRef.current[activeVideoId] = true;
+                        isProgrammaticSeekRef.current = true;
+                        lastAllowedTimeRef.current = targetPos;
                         el.currentTime = targetPos;
-                        setCurrentTime(targetPos);
+                        setCurrentTime(Math.floor(targetPos));
+                        setResumedFromSec(Math.floor(targetPos));
+                        setTimeout(() => {
+                          isProgrammaticSeekRef.current = false;
+                        }, 100);
+                      } else {
+                        lastAllowedTimeRef.current = 0;
+                        setResumedFromSec(0);
+                      }
+                    }}
+                    onSeeking={(e) => {
+                      if (isPreviewMode || isProgrammaticSeekRef.current) return;
+                      const el = e.currentTarget;
+                      const allowed = lastAllowedTimeRef.current || 0;
+                      if (Math.abs((el.currentTime || 0) - allowed) > 1.5) {
+                        isProgrammaticSeekRef.current = true;
+                        el.currentTime = allowed;
+                        setSeekNotice('Playback scrubbing is locked for students');
+                        setTimeout(() => setSeekNotice(''), 2500);
+                        setTimeout(() => {
+                          isProgrammaticSeekRef.current = false;
+                        }, 80);
+                      }
+                    }}
+                    onRateChange={(e) => {
+                      if (isPreviewMode) return;
+                      const el = e.currentTarget;
+                      const allowedSpeed = [1, 1.25, 1.5, 2].includes(playbackSpeed)
+                        ? playbackSpeed
+                        : 1;
+                      if (Math.abs((el.playbackRate || 1) - allowedSpeed) > 0.01) {
+                        el.playbackRate = allowedSpeed;
                       }
                     }}
                     onPlay={() => setIsPlaying(true)}
                     onPause={(e) => {
                       setIsPlaying(false);
+                      const el = e.currentTarget;
+                      const rawPos = Number(el.currentTime || 0);
+                      const pos = Math.floor(rawPos);
+                      const dur = Number(el.duration || videoDuration || durationSecs);
+                      lastAllowedTimeRef.current = rawPos;
+                      playbackSnapshotRef.current = {
+                        itemId: activeVideoId,
+                        courseId: activeCourseId,
+                        currentTime: rawPos,
+                        duration: dur,
+                      };
                       saveVideoResumeState({
                         userId: effectiveStudentId,
                         courseId: activeCourseId,
                         lectureId: activeVideoId,
-                        lastWatchedSeconds: Math.floor(e.currentTarget.currentTime || 0),
-                        durationSeconds: e.currentTarget.duration || durationSecs,
+                        lastWatchedSeconds: pos,
+                        durationSeconds: dur,
                       });
+                      if (!isPreviewMode) {
+                        recordLessonVideoPlayback({
+                          itemId: activeVideoId,
+                          courseId: activeCourseId,
+                          studentId: effectiveStudentId,
+                          currentTime: rawPos,
+                          duration: dur,
+                          sync: true,
+                        }).then((res) => {
+                          if (res?.syncStatus) setVideoSyncStatus(res.syncStatus);
+                          setProgressMap(getStudentLessonProgress(effectiveStudentId));
+                        });
+                      }
                     }}
-                    onTimeUpdate={(e) => setCurrentTime(Math.floor(e.currentTarget.currentTime || 0))}
-                    onEnded={() => {
-                      markLessonVideoCompleted({
+                    onTimeUpdate={(e) => {
+                      const el = e.currentTarget;
+                      const rawPos = Number(el.currentTime || 0);
+                      const pos = Math.floor(rawPos);
+                      const dur = Number(el.duration || videoDuration || durationSecs);
+                      if (!isProgrammaticSeekRef.current) {
+                        lastAllowedTimeRef.current = rawPos;
+                      }
+                      playbackSnapshotRef.current = {
                         itemId: activeVideoId,
+                        courseId: activeCourseId,
+                        currentTime: rawPos,
+                        duration: dur,
+                      };
+                      setCurrentTime(pos);
+                      if (!isPreviewMode && activeVideoId) {
+                        const nowMs = Date.now();
+                        const shouldSync = nowMs - lastPeriodicSyncRef.current >= 15000;
+                        if (shouldSync) lastPeriodicSyncRef.current = nowMs;
+                        const prevPct = Number(
+                          progressMap[activeVideoId]?.watch_percentage ??
+                            progressMap[activeVideoId]?.watched_pct ??
+                            0
+                        );
+                        recordLessonVideoPlayback({
+                          itemId: activeVideoId,
+                          courseId: activeCourseId,
+                          studentId: effectiveStudentId,
+                          currentTime: rawPos,
+                          duration: dur,
+                          sync: shouldSync,
+                        }).then((res) => {
+                          const nextPct = Number(
+                            res?.progress?.watch_percentage ?? res?.progress?.watched_pct ?? 0
+                          );
+                          if (shouldSync && res?.syncStatus) {
+                            setVideoSyncStatus(res.syncStatus);
+                            recordLearnerActivity({
+                              studentId: effectiveStudentId,
+                              courseId: activeCourseId,
+                              lessonId: activeVideoId,
+                              eventType: 'video_watch',
+                              durationSeconds: Math.round(15 * (playbackSpeed || 1)),
+                            });
+                          }
+                          if (shouldSync || nextPct > prevPct) {
+                            setProgressMap(getStudentLessonProgress(effectiveStudentId));
+                          }
+                        });
+                      }
+                    }}
+                    onEnded={(e) => {
+                      setIsPlaying(false);
+                      const dur = Number(e.currentTarget?.duration || videoDuration || durationSecs);
+                      lastAllowedTimeRef.current = dur;
+                      playbackSnapshotRef.current = {
+                        itemId: activeVideoId,
+                        courseId: activeCourseId,
+                        currentTime: dur,
+                        duration: dur,
+                      };
+                      recordLessonVideoPlayback({
+                        itemId: activeVideoId,
+                        courseId: activeCourseId,
                         studentId: effectiveStudentId,
-                        watchedPct: 100,
-                      }).then(() => {
+                        currentTime: dur,
+                        duration: dur,
+                        sync: true,
+                      }).then((res) => {
+                        if (res?.syncStatus) setVideoSyncStatus(res.syncStatus);
                         setProgressMap(getStudentLessonProgress(effectiveStudentId));
                       });
                     }}
@@ -1188,39 +1592,111 @@ export default function PlaylistTheater({
                       />
                     )}
                   </video>
-                  <div className="px-4 py-2 bg-slate-950/90 border-t border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs">
-                    <span className="text-slate-400 font-mono">
-                      {formatSecs(currentTime)}
-                    </span>
-                    <div className="flex items-center gap-1.5">
-                      {[1, 1.25, 1.5, 2].map((spd) => (
+                  <div className="px-4 py-3 bg-slate-950/95 border-t border-slate-800 space-y-2.5 text-xs">
+                    <div
+                      aria-label="Locked playback progress"
+                      className="w-full h-1.5 rounded-full bg-slate-800 overflow-hidden pointer-events-none select-none"
+                    >
+                      <div
+                        className="h-full bg-indigo-500 transition-[width] duration-200"
+                        style={{
+                          width: `${Math.min(100, Math.round((currentTime / Math.max(1, videoDuration)) * 100))}%`,
+                        }}
+                      />
+                    </div>
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div className="flex items-center gap-2.5 flex-wrap">
+                        {!isPreviewMode && (
+                          <>
+                            <button
+                              type="button"
+                              aria-label={isPlaying ? 'Pause video' : 'Play video'}
+                              onClick={() => {
+                                const el = videoElRef.current;
+                                if (!el) return;
+                                if (el.paused) {
+                                  Promise.resolve(el.play?.()).catch(() => {});
+                                } else {
+                                  el.pause?.();
+                                }
+                              }}
+                              className="p-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white cursor-pointer"
+                            >
+                              {isPlaying ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
+                            </button>
+                            <button
+                              type="button"
+                              aria-label={isMuted ? 'Unmute video' : 'Mute video'}
+                              onClick={() => setIsMuted((m) => !m)}
+                              className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 cursor-pointer"
+                            >
+                              {isMuted ? <VolumeX className="w-3.5 h-3.5" /> : <Volume2 className="w-3.5 h-3.5" />}
+                            </button>
+                          </>
+                        )}
+                        <span className="text-slate-300 font-mono">
+                          {formatSecs(currentTime)} / {formatSecs(videoDuration)}
+                        </span>
+                        <span className="px-2 py-0.5 rounded-full bg-indigo-500/15 text-indigo-300 border border-indigo-500/30 font-mono text-[11px] font-bold">
+                          Watched: {Number(progressMap[activeVideoId]?.watch_percentage ?? progressMap[activeVideoId]?.watched_pct ?? 0)}%
+                        </span>
+                        {resumedFromSec > 0 && (
+                          <span className="px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-300 border border-amber-500/30 text-[10px] font-semibold">
+                            Resumed {formatSecs(resumedFromSec)}
+                          </span>
+                        )}
+                        {videoSyncStatus !== 'idle' && (
+                          <span
+                            className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border ${
+                              videoSyncStatus === 'synced'
+                                ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                                : 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+                            }`}
+                          >
+                            {videoSyncStatus === 'synced' ? 'Synced' : 'Offline Queued'}
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        {[1, 1.25, 1.5, 2].map((spd) => (
+                          <button
+                            key={spd}
+                            type="button"
+                            onClick={() => handleSelectSpeed(spd)}
+                            aria-pressed={playbackSpeed === spd}
+                            className={`px-2 py-0.5 rounded-md font-mono text-[11px] font-bold cursor-pointer ${
+                              playbackSpeed === spd
+                                ? 'bg-indigo-600 text-white'
+                                : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
+                            }`}
+                          >
+                            {spd}x
+                          </button>
+                        ))}
                         <button
-                          key={spd}
                           type="button"
-                          onClick={() => handleSelectSpeed(spd)}
-                          aria-pressed={playbackSpeed === spd}
-                          className={`px-2 py-0.5 rounded-md font-mono text-[11px] font-bold cursor-pointer ${
-                            playbackSpeed === spd
+                          onClick={() => setCcEnabled((c) => !c)}
+                          aria-pressed={ccEnabled}
+                          className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg font-bold cursor-pointer ml-1 ${
+                            ccEnabled
                               ? 'bg-indigo-600 text-white'
-                              : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
+                              : 'bg-slate-800 text-slate-300'
                           }`}
                         >
-                          {spd}x
+                          <Captions className="w-3.5 h-3.5" />
+                          <span>CC</span>
                         </button>
-                      ))}
-                      <button
-                        type="button"
-                        onClick={() => setCcEnabled((c) => !c)}
-                        aria-pressed={ccEnabled}
-                        className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg font-bold cursor-pointer ml-1 ${
-                          ccEnabled
-                            ? 'bg-indigo-600 text-white'
-                            : 'bg-slate-800 text-slate-300'
-                        }`}
-                      >
-                        <Captions className="w-3.5 h-3.5" />
-                        <span>CC</span>
-                      </button>
+                        {!isPreviewMode && (
+                          <button
+                            type="button"
+                            aria-label="Toggle video fullscreen"
+                            onClick={handleToggleStageFullscreen}
+                            className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 cursor-pointer"
+                          >
+                            <Maximize2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </div>
                     </div>
                   </div>
                 </div>
@@ -1403,6 +1879,11 @@ export default function PlaylistTheater({
                 )}
                 isQuizActive={viewMode === 'quiz'}
                 onJumpToTime={(secs) => {
+                  if (!isPreviewMode) {
+                    setSeekNotice('Playback seeking is locked for students');
+                    setTimeout(() => setSeekNotice(''), 2500);
+                    return;
+                  }
                   setCurrentTime(secs);
                   if (videoElRef.current) videoElRef.current.currentTime = secs;
                 }}
@@ -1860,7 +2341,11 @@ export default function PlaylistTheater({
                           <div className="p-2 space-y-2">
                             {(mod.lectures || []).map((item) => {
                               const itemId = item.id || item._id;
-                              const isExpanded = expandedItemId === itemId;
+                              const subLock = subModuleLocksById[itemId] || {
+                                isLocked: false,
+                                lockReason: '',
+                              };
+                              const isExpanded = !subLock.isLocked && expandedItemId === itemId;
                               const lp = progressMap[itemId] || {};
                               const chunks = itemChunks.filter((c) => c.playlist_item_id === itemId);
                               const pdfId =
@@ -1880,27 +2365,62 @@ export default function PlaylistTheater({
                               return (
                                 <div
                                   key={itemId}
-                                  className="rounded-xl bg-white dark:bg-slate-950/80 border border-slate-200 dark:border-slate-800 overflow-hidden"
+                                  data-testid={`submodule-card-${itemId}`}
+                                  className={`rounded-xl border overflow-hidden transition-colors ${
+                                    subLock.isLocked
+                                      ? 'bg-slate-100/80 dark:bg-slate-900/50 border-rose-500/30 opacity-75'
+                                      : 'bg-white dark:bg-slate-950/80 border-slate-200 dark:border-slate-800'
+                                  }`}
                                 >
                                   <button
                                     type="button"
                                     aria-expanded={isExpanded}
+                                    disabled={subLock.isLocked}
+                                    title={subLock.isLocked ? subLock.lockReason : item.title}
                                     onClick={() => {
+                                      if (subLock.isLocked) {
+                                        setSeekNotice(subLock.lockReason);
+                                        setTimeout(() => setSeekNotice(''), 2500);
+                                        return;
+                                      }
                                       setExpandedItemId(isExpanded ? '' : itemId);
                                       setActiveItemId(itemId);
                                     }}
-                                    className="w-full px-3 py-2.5 flex items-center justify-between gap-2 text-left hover:bg-slate-100 dark:hover:bg-slate-800/40 cursor-pointer"
+                                    className={`w-full px-3 py-2.5 flex items-center justify-between gap-2 text-left ${
+                                      subLock.isLocked
+                                        ? 'cursor-not-allowed'
+                                        : 'hover:bg-slate-100 dark:hover:bg-slate-800/40 cursor-pointer'
+                                    }`}
                                   >
-                                    <span className="text-xs font-bold text-slate-900 dark:text-slate-100 truncate">
-                                      {item.code ? `${item.code} ` : ''}
-                                      {item.title}
+                                    <span className="flex items-center gap-1.5 min-w-0">
+                                      {subLock.isLocked && (
+                                        <Lock className="w-3.5 h-3.5 text-rose-500 shrink-0" />
+                                      )}
+                                      <span className="text-xs font-bold text-slate-900 dark:text-slate-100 truncate">
+                                        {item.code ? `${item.code} ` : ''}
+                                        {item.title}
+                                      </span>
                                     </span>
-                                    {isExpanded ? (
+                                    {subLock.isLocked ? (
+                                      <span className="px-2 py-0.5 rounded-full bg-rose-500/10 text-[10px] font-bold text-rose-500 dark:text-rose-400 shrink-0">
+                                        Locked
+                                      </span>
+                                    ) : isExpanded ? (
                                       <ChevronDown className="w-4 h-4 text-indigo-500 dark:text-indigo-400 shrink-0" />
                                     ) : (
                                       <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
                                     )}
                                   </button>
+
+                                  {subLock.isLocked && subLock.lockReason && (
+                                    <div
+                                      data-testid={`submodule-locked-reason-${itemId}`}
+                                      className="px-3 pb-2.5 text-[11px] font-medium text-rose-500 dark:text-rose-400 flex items-center gap-1.5"
+                                    >
+                                      <Lock className="w-3 h-3 shrink-0" />
+                                      <span>{subLock.lockReason}</span>
+                                    </div>
+                                  )}
 
                                   {isExpanded && (
                                     <div className="px-3 pb-3 pt-1 space-y-1.5 border-t border-slate-200 dark:border-slate-800/80 text-xs">
@@ -1917,7 +2437,7 @@ export default function PlaylistTheater({
                                           <span>Lecture Video</span>
                                         </span>
                                         <span className="font-mono text-[11px] font-bold text-indigo-600 dark:text-indigo-400">
-                                          {videoDone ? '100%' : '0%'} • {itemNotesCount} Notes
+                                          {Math.round(Number(lp?.watch_percentage ?? lp?.watched_pct ?? (videoDone ? 100 : 0)))}% • {itemNotesCount} Notes
                                         </span>
                                       </button>
 
@@ -1935,6 +2455,43 @@ export default function PlaylistTheater({
                                           {readPdfPages} / {totalPdfPages} Pages Read
                                         </span>
                                       </button>
+
+                                      {(item.assets || [])
+                                        .filter((a) => a.type === 'ppt' || a.type === 'docx')
+                                        .map((docAsset) => (
+                                          <button
+                                            key={docAsset.id}
+                                            type="button"
+                                            onClick={() => {
+                                              const slidesList =
+                                                Array.isArray(docAsset.slides) && docAsset.slides.length > 0
+                                                  ? docAsset.slides
+                                                  : [{ slideNumber: 1, title: docAsset.title || docAsset.fileName, body: 'Read-only in-app document.' }];
+                                              setPdfSession({
+                                                pdfId: docAsset.id,
+                                                title: docAsset.title || docAsset.fileName || 'Document',
+                                                assetType: docAsset.type,
+                                                slides: slidesList,
+                                                downloadUrl: docAsset.dataUrl || docAsset.url || '',
+                                                pages: slidesList.map((s, idx) => ({
+                                                  pageNumber: s.slideNumber || idx + 1,
+                                                  text: s.body || '',
+                                                })),
+                                              });
+                                              setPdfCurrentPage(1);
+                                              setViewMode('pdf');
+                                            }}
+                                            className="w-full p-2 rounded-xl bg-slate-50 dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2 cursor-pointer"
+                                          >
+                                            <span className="flex items-center gap-2 text-slate-700 dark:text-slate-200 font-semibold">
+                                              <FileText className="w-3.5 h-3.5 text-indigo-500 dark:text-indigo-400" />
+                                              <span>View {docAsset.type.toUpperCase()} ({docAsset.title})</span>
+                                            </span>
+                                            <span className="font-mono text-[11px] font-bold text-indigo-600 dark:text-indigo-400">
+                                              Read-Only
+                                            </span>
+                                          </button>
+                                        ))}
 
                                       <button
                                         type="button"

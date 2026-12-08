@@ -32,3 +32,6 @@ uploads/
 *.sln
 *.sw?
 .aider*
+
+.agents/
+skills-lock.json

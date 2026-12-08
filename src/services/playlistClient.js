@@ -526,7 +526,71 @@ export function normalizeLectureRecord(rawItem, allItemChunks = [], materials = 
       : Array.isArray(rawItem.mcqBank)
       ? rawItem.mcqBank
       : [],
+    lock_mode: String(
+      rawItem.lock_mode && rawItem.lock_mode !== 'none'
+        ? rawItem.lock_mode
+        : rawItem.lockMode && rawItem.lockMode !== 'none'
+        ? rawItem.lockMode
+        : 'sequential'
+    ),
+    lockMode: String(
+      rawItem.lock_mode && rawItem.lock_mode !== 'none'
+        ? rawItem.lock_mode
+        : rawItem.lockMode && rawItem.lockMode !== 'none'
+        ? rawItem.lockMode
+        : 'sequential'
+    ),
+    prerequisite_ids: Array.isArray(rawItem.prerequisite_ids)
+      ? rawItem.prerequisite_ids
+      : Array.isArray(rawItem.prerequisiteIds)
+      ? rawItem.prerequisiteIds
+      : [],
+    prerequisiteIds: Array.isArray(rawItem.prerequisite_ids)
+      ? rawItem.prerequisite_ids
+      : Array.isArray(rawItem.prerequisiteIds)
+      ? rawItem.prerequisiteIds
+      : [],
+    required_progress_percentage: Number(
+      rawItem.required_progress_percentage ?? rawItem.requiredProgressPercentage ?? 0
+    ),
+    requiredProgressPercentage: Number(
+      rawItem.required_progress_percentage ?? rawItem.requiredProgressPercentage ?? 0
+    ),
+    progress_scope: String(rawItem.progress_scope || rawItem.progressScope || 'module'),
+    progressScope: String(rawItem.progress_scope || rawItem.progressScope || 'module'),
+    lock_answers:
+      rawItem.lock_answers !== undefined
+        ? rawItem.lock_answers
+        : rawItem.lockAnswers !== undefined
+        ? rawItem.lockAnswers
+        : null,
+    score_bands: Array.isArray(rawItem.score_bands)
+      ? rawItem.score_bands
+      : Array.isArray(rawItem.scoreBands)
+      ? rawItem.scoreBands
+      : null,
+    assets: Array.isArray(rawItem.assets) ? rawItem.assets : [],
+    content_type: String(
+      rawItem.content_type || rawItem.contentType || (rawItem.primary_document ? 'document' : 'video')
+    ),
+    primary_document: rawItem.primary_document || rawItem.primaryDocument || null,
   };
+}
+
+export function buildProtectedMediaUrl({
+  assetId,
+  lessonId = '',
+  courseId = '',
+  studentId = '',
+  role = 'student',
+}) {
+  const params = new URLSearchParams({
+    role: String(role || 'student'),
+    lesson_id: String(lessonId || ''),
+    course_id: String(courseId || ''),
+    student_id: String(studentId || ''),
+  });
+  return buildApiUrl(`/api/media/${encodeURIComponent(String(assetId || 'asset'))}?${params.toString()}`);
 }
 
 export function getLectureById(lectureId) {
@@ -673,6 +737,9 @@ export function normalizeCourseModules(courseId, storeOverride = null) {
     const mid = String(m.id || m._id || `mod_${canonicalCourseId}_${idx + 1}`);
     const numStr = String(m.number || idx + 1);
     if (!moduleMap.has(mid)) {
+      const reqPct = Number(
+        m.required_completion_percentage ?? m.requiredCompletionPercentage ?? 100
+      );
       moduleMap.set(mid, {
         id: mid,
         playlistId: canonicalCourseId,
@@ -680,6 +747,8 @@ export function normalizeCourseModules(courseId, storeOverride = null) {
         title: String(m.title || 'Introduction').trim(),
         orderIndex: Number(m.orderIndex ?? idx + 1),
         unlockRule: m.unlockRule || { type: 'none' },
+        required_completion_percentage: Number.isFinite(reqPct) ? Math.max(0, Math.min(100, reqPct)) : 100,
+        requiredCompletionPercentage: Number.isFinite(reqPct) ? Math.max(0, Math.min(100, reqPct)) : 100,
         lectures: [],
       });
       if (!numberToIdMap.has(numStr)) {
@@ -709,6 +778,8 @@ export function normalizeCourseModules(courseId, storeOverride = null) {
         title: 'Introduction',
         orderIndex: 1,
         unlockRule: { type: 'none' },
+        required_completion_percentage: 100,
+        requiredCompletionPercentage: 100,
         lectures: [],
       });
     }
@@ -900,6 +971,16 @@ export async function addPlaylistItem({
   transcriptSegments = [],
   videoMetadata,
   selectedChunks = [],
+  content_type = 'video',
+  primary_document = null,
+  assets = [],
+  attachedNotes = '',
+  lock_mode = 'sequential',
+  prerequisite_ids = [],
+  required_progress_percentage = 0,
+  progress_scope = 'module',
+  lock_answers = null,
+  score_bands = null,
   userRole = 'teacher',
 }) {
   if (userRole !== 'teacher') {
@@ -959,8 +1040,40 @@ export async function addPlaylistItem({
       duration: duration || '10:00',
     },
     cached_mcqs: [],
+    content_type: content_type || (primary_document ? 'document' : 'video'),
+    contentType: content_type || (primary_document ? 'document' : 'video'),
+    primary_document: primary_document || null,
+    primaryDocument: primary_document || null,
+    assets: Array.isArray(assets) ? assets : [],
+    attached_notes: attachedNotes || primary_document?.text || '',
+    attached_pdf_id: primary_document?.id || '',
+    attached_pdf_title: primary_document?.title || '',
+    lock_mode: lock_mode || 'sequential',
+    lockMode: lock_mode || 'sequential',
+    prerequisite_ids: Array.isArray(prerequisite_ids) ? prerequisite_ids : [],
+    prerequisiteIds: Array.isArray(prerequisite_ids) ? prerequisite_ids : [],
+    required_progress_percentage: Number(required_progress_percentage || 0),
+    requiredProgressPercentage: Number(required_progress_percentage || 0),
+    progress_scope: progress_scope || 'module',
+    progressScope: progress_scope || 'module',
+    ...(lock_answers !== null && lock_answers !== undefined
+      ? { lock_answers, lockAnswers: lock_answers }
+      : {}),
+    ...(Array.isArray(score_bands) ? { score_bands, scoreBands: score_bands } : {}),
     created_at: new Date().toISOString(),
   };
+
+  if (Array.isArray(selectedChunks) && selectedChunks.length > 0) {
+    const chunkRows = selectedChunks.map((c, idx) => ({
+      id: c.id || `chunk_${id}_${idx}`,
+      playlist_item_id: id,
+      document_id: c.document_id || primary_document?.id || `doc_${id}`,
+      page_number: Number(c.page_number || c.pageNumber || idx + 1),
+      text: String(c.text || ''),
+      heading: String(c.heading || `Page ${idx + 1}`),
+    }));
+    store.itemChunks = [...(store.itemChunks || []), ...chunkRows];
+  }
 
   const chunkLinks = selectedChunks.map((ch, idx) => ({
     _id: `${id}_chk_${idx}`,
@@ -1167,18 +1280,45 @@ export async function hydrateProgressFromCloud(studentId, { force = false } = {}
             if (!iid) continue;
             const key = `${cleanId}_${iid}`;
             const existing = nextProgress[key] || {};
+            const mergedBuckets = Array.from(
+              new Set([
+                ...(Array.isArray(existing.watched_buckets) ? existing.watched_buckets : []),
+                ...(Array.isArray(remoteRec.watched_buckets) ? remoteRec.watched_buckets : []),
+              ])
+            )
+              .map(Number)
+              .filter((n) => Number.isFinite(n) && n >= 0)
+              .sort((a, b) => a - b);
+            const bestPct = Math.max(
+              Number(existing.watch_percentage ?? existing.watched_pct ?? 0),
+              Number(remoteRec.watch_percentage ?? remoteRec.watched_pct ?? 0)
+            );
+            const completed = Boolean(
+              existing.is_completed ||
+                existing.video_completed ||
+                remoteRec.is_completed ||
+                remoteRec.video_completed
+            );
             nextProgress[key] = {
               ...existing,
               ...remoteRec,
               student_id: cleanId,
               playlist_item_id: iid,
-              video_completed: Boolean(existing.video_completed || remoteRec.video_completed),
+              watched_buckets: mergedBuckets,
+              watch_percentage: bestPct,
+              watched_pct: bestPct,
+              last_position_seconds: Math.max(
+                Number(existing.last_position_seconds || 0),
+                Number(remoteRec.last_position_seconds || 0)
+              ),
+              duration_seconds: Math.max(
+                Number(existing.duration_seconds || 0),
+                Number(remoteRec.duration_seconds || 0)
+              ),
+              video_completed: completed,
+              is_completed: completed,
               active_learning_completed: Boolean(
                 existing.active_learning_completed || remoteRec.active_learning_completed
-              ),
-              watched_pct: Math.max(
-                Number(existing.watched_pct || 0),
-                Number(remoteRec.watched_pct || 0)
               ),
               best_quiz_score: Math.max(
                 Number(existing.best_quiz_score || 0),
@@ -1237,6 +1377,123 @@ export async function hydrateProgressFromCloud(studentId, { force = false } = {}
 
   progressHydrateInFlight.set(cleanId, promise);
   return promise;
+}
+
+export async function recordLessonVideoPlayback({
+  itemId,
+  courseId = '',
+  studentId,
+  currentTime = 0,
+  duration = 0,
+  sync = false,
+  keepalive = false,
+}) {
+  if (!itemId || !studentId) return { progress: null, syncStatus: 'idle' };
+  const store = readPlaylistStore();
+  const key = `${studentId}_${itemId}`;
+  const existing = store.progress?.[key] || {
+    student_id: studentId,
+    course_id: courseId,
+    playlist_item_id: itemId,
+  };
+
+  const safeDur = Math.max(1, Math.round(Number(duration || existing.duration_seconds || 1)));
+  const safePos = Math.max(0, Math.min(safeDur, Math.floor(Number(currentTime || 0))));
+  const totalBuckets = Math.max(1, Math.ceil(safeDur / 5));
+
+  const prevBuckets = Array.isArray(existing.watched_buckets) ? existing.watched_buckets : [];
+  const bucketSet = new Set(
+    prevBuckets
+      .map((b) => Math.floor(Number(b)))
+      .filter((b) => Number.isFinite(b) && b >= 0 && b < totalBuckets)
+  );
+  if (safePos > 0) {
+    bucketSet.add(Math.min(totalBuckets - 1, Math.floor(safePos / 5)));
+  }
+  const mergedBuckets = Array.from(bucketSet).sort((a, b) => a - b);
+  const computedPct = Math.min(100, Math.round((mergedBuckets.length / totalBuckets) * 100));
+  const prevPct = Number(existing.watch_percentage ?? existing.watched_pct ?? 0);
+  const watchPct = Math.max(prevPct, computedPct);
+  const completed = Boolean(existing.is_completed || existing.video_completed || watchPct >= 90);
+  const now = new Date().toISOString();
+
+  const updated = {
+    ...existing,
+    student_id: studentId,
+    course_id: courseId || existing.course_id || '',
+    playlist_item_id: itemId,
+    last_position_seconds: safePos,
+    duration_seconds: safeDur,
+    watched_buckets: mergedBuckets,
+    watch_percentage: watchPct,
+    watched_pct: watchPct,
+    video_completed: completed,
+    is_completed: completed,
+    updated_at: now,
+    ...(completed && !existing.passive_learning_completed_at
+      ? { passive_learning_completed_at: now }
+      : {}),
+  };
+
+  store.progress = { ...(store.progress || {}), [key]: updated };
+  writePlaylistStore(store, { emitEvent: sync || completed || watchPct !== prevPct });
+  if (completed) {
+    recordActivityEvent(studentId, updated.passive_learning_completed_at || now);
+  }
+
+  if (!sync) {
+    return { progress: updated, syncStatus: 'local' };
+  }
+
+  const payload = {
+    student_id: studentId,
+    course_id: updated.course_id,
+    last_position_seconds: safePos,
+    duration_seconds: safeDur,
+    watched_buckets: mergedBuckets,
+  };
+  const endpoint = buildApiUrl(`/api/progress/${encodeURIComponent(itemId)}/video-complete`);
+  const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
+
+  if (isOffline) {
+    enqueueOfflineMutation({
+      type: 'video_progress',
+      dedupeKey: `video_progress:${studentId}:${itemId}`,
+      payload,
+      endpoint,
+    });
+    return { progress: updated, syncStatus: 'queued' };
+  }
+
+  try {
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      ...(keepalive ? { keepalive: true } : {}),
+    });
+    if (res.ok) {
+      const data = await res.json().catch(() => null);
+      if (data?.configured && data?.progress) {
+        const reconciled = { ...updated, ...data.progress };
+        const latestStore = readPlaylistStore();
+        latestStore.progress = { ...(latestStore.progress || {}), [key]: reconciled };
+        writePlaylistStore(latestStore, { emitEvent: false });
+        return { progress: reconciled, syncStatus: 'synced' };
+      }
+      return { progress: updated, syncStatus: 'synced' };
+    }
+  } catch {
+    // fall through to offline queue
+  }
+
+  enqueueOfflineMutation({
+    type: 'video_progress',
+    dedupeKey: `video_progress:${studentId}:${itemId}`,
+    payload,
+    endpoint,
+  });
+  return { progress: updated, syncStatus: 'queued' };
 }
 
 export async function markLessonVideoCompleted({ itemId, studentId, watchedPct = 100 }) {
@@ -1325,12 +1582,51 @@ export async function submitLessonQuiz({ itemId, studentId, answers, mcqs = [] }
   };
 }
 
+export function recordAssessmentBandOutcome({
+  itemId,
+  studentId,
+  scorePercent = 0,
+  scoreBand = null,
+  weakTopics = [],
+}) {
+  if (!itemId || !studentId) return null;
+  const store = readPlaylistStore();
+  const key = `${studentId}_${itemId}`;
+  const existing = store.progress?.[key] || {
+    student_id: studentId,
+    playlist_item_id: itemId,
+    video_completed: false,
+  };
+  const unlocksNext = scoreBand ? scoreBand.action !== 'lock' : Number(scorePercent) > 60;
+  const activeCompleted = Boolean(existing.active_learning_completed || unlocksNext);
+  const updated = {
+    ...existing,
+    latest_quiz_score: Math.round(Number(scorePercent || 0)),
+    best_quiz_score: Math.max(
+      Number(existing.best_quiz_score || 0),
+      Math.round(Number(scorePercent || 0))
+    ),
+    score_band: scoreBand || existing.score_band || null,
+    weak_topics: Array.isArray(weakTopics) ? weakTopics : [],
+    active_learning_completed: activeCompleted,
+    ...(activeCompleted && !existing.active_learning_completed_at
+      ? { active_learning_completed_at: new Date().toISOString() }
+      : {}),
+  };
+  store.progress = { ...(store.progress || {}), [key]: updated };
+  writePlaylistStore(store);
+  return updated;
+}
+
 export async function updatePlaylistDetails({
   playlistId,
   title,
   description = '',
   courseCode = null,
   coverImageUrl = null,
+  requiredCompletionPercentage = null,
+  lockAnswers = null,
+  scoreBands = null,
   items = null,
   linkedMaterialIds = null,
   userRole = 'teacher',
@@ -1340,10 +1636,30 @@ export async function updatePlaylistDetails({
   store.playlists = (store.playlists || []).map((p) => {
     const pid = p.id || p._id;
     if (pid !== playlistId) return p;
+    const nextReqPct =
+      requiredCompletionPercentage !== null && requiredCompletionPercentage !== undefined
+        ? Math.max(0, Math.min(100, Number(requiredCompletionPercentage)))
+        : Number(p.required_completion_percentage ?? p.requiredCompletionPercentage ?? 100);
+    const nextLockAnswers =
+      lockAnswers !== null && lockAnswers !== undefined
+        ? Boolean(lockAnswers)
+        : p.lock_answers !== undefined
+        ? Boolean(p.lock_answers)
+        : true;
+    const nextScoreBands = Array.isArray(scoreBands)
+      ? scoreBands
+      : Array.isArray(p.score_bands)
+      ? p.score_bands
+      : undefined;
     updatedCourse = {
       ...p,
-      title: String(title || p.title).trim() || p.title,
-      description: description ?? p.description,
+      title: String(title ?? p.title).trim() || p.title,
+      description: description !== undefined && description !== null ? description : p.description,
+      required_completion_percentage: Number.isFinite(nextReqPct) ? nextReqPct : 100,
+      requiredCompletionPercentage: Number.isFinite(nextReqPct) ? nextReqPct : 100,
+      lock_answers: nextLockAnswers,
+      lockAnswers: nextLockAnswers,
+      ...(nextScoreBands ? { score_bands: nextScoreBands, scoreBands: nextScoreBands } : {}),
       ...(courseCode !== null ? { courseCode: String(courseCode || '').trim() } : {}),
       ...(coverImageUrl !== null
         ? { coverImageUrl: String(coverImageUrl || '').trim() }
@@ -1494,6 +1810,21 @@ export async function updateLectureItem({
   cached_mcqs,
   mcqBank,
   quizTitle,
+  lock_mode,
+  lockMode,
+  prerequisite_ids,
+  prerequisiteIds,
+  required_progress_percentage,
+  requiredProgressPercentage,
+  progress_scope,
+  progressScope,
+  lock_answers,
+  lockAnswers,
+  score_bands,
+  scoreBands,
+  assets,
+  content_type,
+  primary_document,
   userRole = 'teacher',
 }) {
   if (userRole !== 'teacher') {
@@ -1506,6 +1837,11 @@ export async function updateLectureItem({
       : videoUrl !== undefined
       ? getEmbedVideoUrl(videoUrl).embedUrl
       : undefined;
+
+  const resolvedLockMode = lock_mode ?? lockMode;
+  const resolvedPrereqs = prerequisite_ids ?? prerequisiteIds;
+  const resolvedReqProg = required_progress_percentage ?? requiredProgressPercentage;
+  const resolvedScope = progress_scope ?? progressScope;
 
   let updatedItem = null;
   store.items = (store.items || []).map((it) => {
@@ -1541,6 +1877,38 @@ export async function updateLectureItem({
       ...(subtitlesVtt !== undefined ? { subtitlesVtt } : {}),
       ...(transcriptSegments !== undefined ? { transcriptSegments } : {}),
       ...(transcriptionStatus !== undefined ? { transcriptionStatus } : {}),
+      ...(resolvedLockMode !== undefined
+        ? { lock_mode: resolvedLockMode, lockMode: resolvedLockMode }
+        : {}),
+      ...(Array.isArray(resolvedPrereqs)
+        ? { prerequisite_ids: resolvedPrereqs, prerequisiteIds: resolvedPrereqs }
+        : {}),
+      ...(resolvedReqProg !== undefined
+        ? {
+            required_progress_percentage: Math.max(0, Math.min(100, Number(resolvedReqProg) || 0)),
+            requiredProgressPercentage: Math.max(0, Math.min(100, Number(resolvedReqProg) || 0)),
+          }
+        : {}),
+      ...(resolvedScope !== undefined
+        ? { progress_scope: resolvedScope, progressScope: resolvedScope }
+        : {}),
+      ...(lock_answers !== undefined || lockAnswers !== undefined
+        ? {
+            lock_answers: lock_answers !== undefined ? lock_answers : lockAnswers,
+            lockAnswers: lock_answers !== undefined ? lock_answers : lockAnswers,
+          }
+        : {}),
+      ...(score_bands !== undefined || scoreBands !== undefined
+        ? {
+            score_bands: score_bands !== undefined ? score_bands : scoreBands,
+            scoreBands: score_bands !== undefined ? score_bands : scoreBands,
+          }
+        : {}),
+      ...(Array.isArray(assets) ? { assets } : {}),
+      ...(content_type !== undefined ? { content_type, contentType: content_type } : {}),
+      ...(primary_document !== undefined
+        ? { primary_document, primaryDocument: primary_document }
+        : {}),
     };
     return updatedItem;
   });
@@ -1942,27 +2310,39 @@ export async function detachPdfFromLecture({ itemId, pdfId, userRole = 'teacher'
 
 export async function updateModuleUnlockRule({
   moduleId,
-  unlockRule = { type: 'none' },
+  unlockRule = null,
+  requiredCompletionPercentage = null,
   userRole = 'teacher',
 }) {
   if (userRole !== 'teacher' && userRole !== 'admin' && userRole !== 'co_admin') {
     return { error: 'Forbidden: Teacher or Admin role required.' };
   }
   const store = readPlaylistStore();
-  const normalizedRule = {
-    type: ['none', 'mastery', 'date'].includes(unlockRule?.type) ? unlockRule.type : 'none',
-    ...(unlockRule?.type === 'mastery'
-      ? { minScorePercent: Math.max(1, Number(unlockRule.minScorePercent ?? 60)) }
-      : {}),
-    ...(unlockRule?.type === 'date' && unlockRule?.unlockAt
-      ? { unlockAt: String(unlockRule.unlockAt) }
-      : {}),
-  };
+  const normalizedRule = unlockRule
+    ? {
+        type: ['none', 'mastery', 'date'].includes(unlockRule?.type) ? unlockRule.type : 'none',
+        ...(unlockRule?.type === 'mastery'
+          ? { minScorePercent: Math.max(1, Number(unlockRule.minScorePercent ?? 60)) }
+          : {}),
+        ...(unlockRule?.type === 'date' && unlockRule?.unlockAt
+          ? { unlockAt: String(unlockRule.unlockAt) }
+          : {}),
+      }
+    : null;
 
   let updatedMod = null;
   store.modules = (store.modules || []).map((m) => {
     if ((m.id || m._id) !== moduleId) return m;
-    updatedMod = { ...m, unlockRule: normalizedRule };
+    const nextReqPct =
+      requiredCompletionPercentage !== null && requiredCompletionPercentage !== undefined
+        ? Math.max(0, Math.min(100, Number(requiredCompletionPercentage)))
+        : Number(m.required_completion_percentage ?? m.requiredCompletionPercentage ?? 100);
+    updatedMod = {
+      ...m,
+      ...(normalizedRule ? { unlockRule: normalizedRule } : {}),
+      required_completion_percentage: Number.isFinite(nextReqPct) ? nextReqPct : 100,
+      requiredCompletionPercentage: Number.isFinite(nextReqPct) ? nextReqPct : 100,
+    };
     return updatedMod;
   });
   writePlaylistStore(store);
@@ -2029,4 +2409,117 @@ export function evaluateModuleUnlock({
   }
 
   return { unlocked: true, reason: '' };
+}
+
+const ACTIVITY_LOGS_KEY = 'cognira_activity_logs_v1';
+
+export function recordLearnerActivity({
+  studentId,
+  courseId = '',
+  moduleId = '',
+  lessonId = '',
+  eventType = 'video_watch',
+  durationSeconds = 0,
+  metadata = {},
+}) {
+  if (!studentId || !eventType) return null;
+  if (typeof document !== 'undefined' && document.hidden && eventType === 'video_watch') {
+    return null;
+  }
+  const clampedDuration = Math.max(0, Math.min(300, Math.round(Number(durationSeconds) || 0)));
+  const entry = {
+    id: `act-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    student_id: studentId,
+    course_id: courseId || '',
+    module_id: moduleId || '',
+    lesson_id: lessonId || '',
+    event_type: eventType,
+    duration_seconds: clampedDuration,
+    metadata: metadata && typeof metadata === 'object' ? metadata : {},
+    created_at: new Date().toISOString(),
+  };
+
+  try {
+    const raw = localStorage.getItem(ACTIVITY_LOGS_KEY);
+    const list = raw ? JSON.parse(raw) : [];
+    const next = [entry, ...(Array.isArray(list) ? list : [])].slice(0, 500);
+    localStorage.setItem(ACTIVITY_LOGS_KEY, JSON.stringify(next));
+  } catch {
+    // ignore storage errors
+  }
+
+  if (lessonId && clampedDuration > 0) {
+    const store = readPlaylistStore();
+    const key = `${studentId}_${lessonId}`;
+    const existing = store.progress?.[key] || {
+      student_id: studentId,
+      course_id: courseId || '',
+      playlist_item_id: lessonId,
+    };
+    const updated = {
+      ...existing,
+      time_spent_seconds: Number(existing.time_spent_seconds || 0) + clampedDuration,
+      updated_at: entry.created_at,
+    };
+    store.progress = { ...(store.progress || {}), [key]: updated };
+    writePlaylistStore(store, { emitEvent: false });
+  }
+
+  return entry;
+}
+
+export function listLearnerActivityLogs({
+  studentId = '',
+  courseId = '',
+  moduleId = '',
+  eventType = '',
+} = {}) {
+  try {
+    const raw = localStorage.getItem(ACTIVITY_LOGS_KEY);
+    const list = raw ? JSON.parse(raw) : [];
+    if (!Array.isArray(list)) return [];
+    const aliasSet = studentId ? new Set(getStudentAliasIds(studentId)) : null;
+    return list.filter((log) => {
+      if (aliasSet && !aliasSet.has(log.student_id)) return false;
+      if (courseId && String(log.course_id) !== String(courseId)) return false;
+      if (moduleId && String(log.module_id) !== String(moduleId)) return false;
+      if (eventType && String(log.event_type) !== String(eventType)) return false;
+      return true;
+    });
+  } catch {
+    return [];
+  }
+}
+
+export function computeTimeSpentRollups({ studentId = '', courseId = '', modules = [] } = {}) {
+  const logs = listLearnerActivityLogs({ studentId, courseId });
+  const byLesson = {};
+  const byModule = {};
+  let courseTotalSeconds = 0;
+
+  for (const log of logs) {
+    const dur = Math.max(0, Number(log.duration_seconds || 0));
+    courseTotalSeconds += dur;
+    if (log.lesson_id) {
+      byLesson[log.lesson_id] = (byLesson[log.lesson_id] || 0) + dur;
+    }
+    if (log.module_id) {
+      byModule[log.module_id] = (byModule[log.module_id] || 0) + dur;
+    }
+  }
+
+  for (const mod of Array.isArray(modules) ? modules : []) {
+    const mid = mod?.id || mod?._id;
+    if (!mid) continue;
+    let modSum = byModule[mid] || 0;
+    for (const lec of mod.lectures || []) {
+      const lid = lec?.id || lec?._id;
+      if (lid && byLesson[lid] && !byModule[mid]) {
+        modSum += byLesson[lid];
+      }
+    }
+    byModule[mid] = modSum;
+  }
+
+  return { byLesson, byModule, courseTotalSeconds };
 }

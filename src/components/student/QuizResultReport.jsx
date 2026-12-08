@@ -10,6 +10,7 @@ import {
   Sparkles,
   TrendingUp,
   XCircle,
+  Lock,
 } from 'lucide-react';
 import { sanitizeStudyText } from '../../utils/sanitizeStudyText';
 import { MAX_QUIZ_ATTEMPTS } from '../../services/quizSampler';
@@ -33,21 +34,31 @@ export default function QuizResultReport({
   peerPercentile = null,
   unlockedCert = null,
   isPreviewMode = false,
+  lockAnswers = false,
+  isTeacherOrAdmin = false,
   onRetake,
   onContinue,
 }) {
   // 100% unconditional top-level hooks
   const [filterMode, setFilterMode] = useState('all'); // 'all' | 'incorrect'
   const [expandedIds, setExpandedIds] = useState({});
+  const isAnswersSanitized = Boolean(lockAnswers && !isTeacherOrAdmin);
 
   const normalizedRows = useMemo(() => {
     const list = Array.isArray(questions) ? questions : [];
     return list.map((q, idx) => {
       const qId = q.id || q._id || `q-${idx}`;
       const picked = answers?.[qId];
-      const correctIdx = Number(q.correctIndex ?? q.correct_index ?? 0);
-      const isSkipped = picked === undefined || picked === null;
-      const isCorrect = !isSkipped && Number(picked) === correctIdx;
+      const perQ = Array.isArray(result?.perQuestionResults)
+        ? result.perQuestionResults.find((r) => r.questionId === qId)
+        : null;
+      const correctIdx = isAnswersSanitized
+        ? null
+        : Number(q.correctIndex ?? q.correct_index ?? 0);
+      const isSkipped = perQ ? Boolean(perQ.isSkipped) : picked === undefined || picked === null;
+      const isCorrect = perQ
+        ? Boolean(perQ.isCorrect)
+        : !isSkipped && correctIdx !== null && Number(picked) === correctIdx;
       const opts = Array.isArray(q.options) ? q.options : [];
       return {
         id: qId,
@@ -58,11 +69,13 @@ export default function QuizResultReport({
         correctIndex: correctIdx,
         isSkipped,
         isCorrect,
-        conceptTag: sanitizeStudyText(q.conceptTag || q.concept_tag || q.topic || ''),
-        explanation: sanitizeStudyText(q.explanation || ''),
+        conceptTag: sanitizeStudyText(
+          perQ?.conceptTag || q.conceptTag || q.concept_tag || q.topic || ''
+        ),
+        explanation: isAnswersSanitized ? '' : sanitizeStudyText(q.explanation || ''),
       };
     });
-  }, [questions, answers]);
+  }, [questions, answers, result, isAnswersSanitized]);
 
   const metrics = useMemo(() => {
     const total = result?.total_questions ?? normalizedRows.length;
@@ -317,7 +330,76 @@ export default function QuizResultReport({
           )}
         </div>
 
+        {/* Score-Band Outcome & Weak Topics Revision Summary */}
+        {result?.score_band && (
+          <div
+            data-testid="score-band-outcome-card"
+            className={`p-4 rounded-2xl border space-y-2 text-xs ${
+              result.score_band.action === 'lock'
+                ? 'bg-rose-500/10 border-rose-500/30'
+                : result.score_band.action === 'unlock_with_revision'
+                ? 'bg-amber-500/10 border-amber-500/30'
+                : 'bg-emerald-500/10 border-emerald-500/30'
+            }`}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="font-extrabold text-sm text-slate-900 dark:text-slate-100">
+                {result.score_band.title}
+              </span>
+              <span
+                className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold ${
+                  result.score_band.action === 'lock'
+                    ? 'bg-rose-500/20 text-rose-700 dark:text-rose-300'
+                    : result.score_band.action === 'unlock_with_revision'
+                    ? 'bg-amber-500/20 text-amber-800 dark:text-amber-300'
+                    : 'bg-emerald-500/20 text-emerald-700 dark:text-emerald-300'
+                }`}
+              >
+                {result.score_band.action === 'lock'
+                  ? 'Advancement Locked Until Retake'
+                  : result.score_band.action === 'unlock_with_revision'
+                  ? 'Unlocked + Revision Prompt'
+                  : 'Unlocked + Mastery'}
+              </span>
+            </div>
+            {result.score_band.guidance && (
+              <p className="text-slate-700 dark:text-slate-300">{result.score_band.guidance}</p>
+            )}
+            {Array.isArray(result.weak_topics) && result.weak_topics.length > 0 && (
+              <div className="pt-1 flex flex-wrap items-center gap-1.5">
+                <span className="font-bold text-slate-700 dark:text-slate-200">
+                  Weak Topics Needing Revision:
+                </span>
+                {result.weak_topics.map((wt) => (
+                  <span
+                    key={wt.topic}
+                    className="px-2 py-0.5 rounded-full bg-white/80 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 font-semibold text-slate-800 dark:text-slate-200"
+                  >
+                    {wt.topic} ({wt.missedCount} missed)
+                  </span>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
         {/* 5. Interactive Question Review & Solutions */}
+        {isAnswersSanitized ? (
+          <div
+            data-testid="locked-answers-notice"
+            className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 flex items-start gap-3 text-xs"
+          >
+            <Lock className="w-4 h-4 text-amber-500 shrink-0 mt-0.5" />
+            <div className="space-y-1">
+              <p className="font-bold text-slate-900 dark:text-slate-100">
+                Answer Keys &amp; Explanations Locked
+              </p>
+              <p className="text-slate-600 dark:text-slate-400">
+                Your instructor has enabled Locked Answers Mode for this assessment. Use the score-band guidance and weak topics above to revise before retaking.
+              </p>
+            </div>
+          </div>
+        ) : (
         <div className="space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h2 className="text-sm font-extrabold text-slate-900 dark:text-slate-100">
@@ -450,6 +532,7 @@ export default function QuizResultReport({
             )}
           </div>
         </div>
+        )}
 
         {/* 6. Two Clean Primary Footer Actions */}
         <div className="pt-3 border-t border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row items-center gap-3">
