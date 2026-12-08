@@ -153,15 +153,64 @@ export function sanitizeQuizResultForRole({
   };
 }
 
+function getLessonContentPresence(lesson, options = {}) {
+  const lid = lesson?.id || lesson?._id || '';
+  const itemChunks = Array.isArray(options.itemChunks) ? options.itemChunks : [];
+  const lecChunks = itemChunks.filter((c) => c.playlist_item_id === lid);
+  const primaryDoc = lesson?.primary_document || lesson?.primaryDocument || null;
+
+  const videoUrl = String(lesson?.video_url || lesson?.embedUrl || '').trim();
+  const hasVideoAsset =
+    Array.isArray(lesson?.assets) &&
+    lesson.assets.some(
+      (a) => a?.type === 'video' && String(a?.url || a?.dataUrl || '').trim().length > 0
+    );
+  const hasVideo = lesson?.content_type !== 'document' && (Boolean(videoUrl) || hasVideoAsset);
+
+  const hasPrimaryDoc = Boolean(
+    primaryDoc &&
+      (primaryDoc.dataUrl ||
+        primaryDoc.url ||
+        (Array.isArray(primaryDoc.pages) && primaryDoc.pages.length > 0) ||
+        (Array.isArray(primaryDoc.slides) && primaryDoc.slides.length > 0) ||
+        String(primaryDoc.text || '').trim().length > 0)
+  );
+  const hasAttachedPdf = Boolean(
+    String(lesson?.attached_pdf_id || '').trim() ||
+      (Array.isArray(lesson?.attachedPdfs) && lesson.attachedPdfs.length > 0)
+  );
+  const hasDocAssets =
+    Array.isArray(lesson?.assets) &&
+    lesson.assets.some(
+      (a) =>
+        ['pdf', 'ppt', 'docx'].includes(a?.type) &&
+        (a?.dataUrl || a?.url || (Array.isArray(a?.slides) && a.slides.length > 0))
+    );
+  const hasDocument =
+    hasPrimaryDoc || hasAttachedPdf || lecChunks.length > 0 || hasDocAssets;
+
+  const mcqs =
+    Array.isArray(lesson?.mcqBank) && lesson.mcqBank.length > 0
+      ? lesson.mcqBank
+      : Array.isArray(lesson?.cached_mcqs) && lesson.cached_mcqs.length > 0
+      ? lesson.cached_mcqs
+      : [];
+  const hasQuiz = mcqs.length > 0 || Boolean(String(lesson?.quizTitle || '').trim());
+
+  return { hasVideo, hasDocument, hasQuiz };
+}
+
 function getLessonPdfStats(lesson, lp = {}, options = {}) {
   const lid = lesson?.id || lesson?._id || '';
   const itemChunks = Array.isArray(options.itemChunks) ? options.itemChunks : [];
   const materials = Array.isArray(options.materials) ? options.materials : [];
   const pdfProgressById = options.pdfProgressById || {};
   const studentId = options.studentId || '';
+  const primaryDoc = lesson?.primary_document || lesson?.primaryDocument || null;
 
   const lecChunks = itemChunks.filter((c) => c.playlist_item_id === lid);
   const pdfId =
+    primaryDoc?.id ||
     lesson?.attached_pdf_id ||
     lesson?.attachedPdfs?.[0]?.id ||
     lecChunks[0]?.document_id ||
@@ -171,13 +220,22 @@ function getLessonPdfStats(lesson, lp = {}, options = {}) {
 
   const totalHint = Math.max(
     1,
-    lecChunks.length || materials[0]?.pageCount || 4,
-    3
+    Number(
+      primaryDoc?.pageCount ||
+        primaryDoc?.pages?.length ||
+        primaryDoc?.slides?.length ||
+        lecChunks.length ||
+        materials[0]?.pageCount ||
+        1
+    )
   );
   const prog = pdfProgressById[pdfId] || getCachedPdfPageProgress(pdfId, totalHint, studentId);
   const totalPages = Math.max(1, Number(prog?.totalPages || totalHint));
-  const readCount = Array.isArray(prog?.readPages) ? prog.readPages.length : 0;
-  const pdfDone = Boolean(lp.pdf_completed) || (totalPages > 0 && readCount >= totalPages);
+  const readPages = Array.isArray(prog?.readPages) ? prog.readPages.map(Number) : [];
+  const readCount = readPages.length;
+  const pdfDone =
+    Boolean(lp.pdf_completed) ||
+    (totalPages > 0 && (readPages.includes(totalPages) || readCount >= totalPages));
   const pdfScore = pdfDone ? 100 : Math.min(99, Math.round((readCount / totalPages) * 100));
   return { pdfDone, pdfScore };
 }
@@ -186,28 +244,49 @@ export function isSubModuleComplete(lesson, progressMap = {}, options = {}) {
   if (!lesson) return false;
   const lid = lesson.id || lesson._id;
   const lp = (lid && progressMap[lid]) || {};
+  const { hasVideo, hasDocument, hasQuiz } = getLessonContentPresence(lesson, options);
   const videoDone = Boolean(
     lp.video_completed || Number(lp.watch_percentage ?? lp.watched_pct ?? 0) >= 90
   );
   const bandAction = lp.score_band?.action;
   const quizDone = Boolean(lp.active_learning_completed) && bandAction !== 'lock';
-  const { pdfDone } = getLessonPdfStats(lesson, lp, options);
-  return Boolean(videoDone && pdfDone && quizDone);
+  const { pdfDone } = hasDocument ? getLessonPdfStats(lesson, lp, options) : { pdfDone: true };
+
+  if (!hasVideo && !hasDocument && !hasQuiz) {
+    return Boolean(lp.video_completed || lp.active_learning_completed || lp.pdf_completed);
+  }
+  return Boolean(
+    (!hasVideo || videoDone) &&
+      (!hasDocument || pdfDone) &&
+      (!hasQuiz || quizDone)
+  );
 }
 
 export function computeSubModuleCompletionPct(lesson, progressMap = {}, options = {}) {
   if (!lesson) return 0;
   const lid = lesson.id || lesson._id;
   const lp = (lid && progressMap[lid]) || {};
-  const videoDone = Boolean(
-    lp.video_completed || Number(lp.watch_percentage ?? lp.watched_pct ?? 0) >= 90
-  );
-  const videoScore = videoDone
-    ? 100
-    : Math.min(99, Math.round(Number(lp.watch_percentage ?? lp.watched_pct ?? 0)));
-  const quizScore = lp.active_learning_completed ? 100 : 0;
-  const { pdfScore } = getLessonPdfStats(lesson, lp, options);
-  return Math.round((videoScore + pdfScore + quizScore) / 3);
+  const { hasVideo, hasDocument, hasQuiz } = getLessonContentPresence(lesson, options);
+
+  const scores = [];
+  if (hasVideo) {
+    const videoDone = Boolean(
+      lp.video_completed || Number(lp.watch_percentage ?? lp.watched_pct ?? 0) >= 90
+    );
+    scores.push(
+      videoDone ? 100 : Math.min(99, Math.round(Number(lp.watch_percentage ?? lp.watched_pct ?? 0)))
+    );
+  }
+  if (hasDocument) {
+    const { pdfScore } = getLessonPdfStats(lesson, lp, options);
+    scores.push(pdfScore);
+  }
+  if (hasQuiz) {
+    const bandAction = lp.score_band?.action;
+    scores.push(lp.active_learning_completed && bandAction !== 'lock' ? 100 : 0);
+  }
+  if (scores.length === 0) return 0;
+  return Math.round(scores.reduce((sum, s) => sum + s, 0) / scores.length);
 }
 
 export function computeModuleProgress(module, lectures = [], progressMap = {}, options = {}) {
@@ -330,7 +409,11 @@ export function evaluateSubModuleLock({
         }
         continue;
       }
-      const lecMatch = allLectures.find((l) => String(l.id || l._id) === String(pid));
+      const lecMatch = allLectures.find(
+        (l) =>
+          String(l.id || l._id) === String(pid) ||
+          (l.code && String(l.code).trim() === String(pid).trim())
+      );
       if (lecMatch && !isSubModuleComplete(lecMatch, progressMap, ctx)) {
         const label = lecMatch.code
           ? `${lecMatch.code} ${lecMatch.title}`
@@ -361,4 +444,36 @@ export function evaluateSubModuleLock({
   }
 
   return { isLocked: false, lockReason: '' };
+}
+
+export function evaluateCourseCertificateEligibility({
+  course = null,
+  modules = [],
+  progressMap = {},
+  options = {},
+}) {
+  const courseStats = computeCourseProgress(course, modules, progressMap, options);
+  const allModulesPassed = (Array.isArray(modules) ? modules : []).every((mod) =>
+    computeModuleProgress(mod, mod?.lectures || [], progressMap, {
+      ...options,
+      course,
+    }).isCompleted
+  );
+  const hasLockedScoreBand = (Array.isArray(modules) ? modules : []).some((mod) =>
+    (mod?.lectures || []).some((lec) => {
+      const lid = lec?.id || lec?._id;
+      const lp = (lid && progressMap[lid]) || {};
+      return lp.score_band?.action === 'lock';
+    })
+  );
+  const eligible = Boolean(
+    courseStats.isCompleted && allModulesPassed && !hasLockedScoreBand
+  );
+  return {
+    eligible,
+    courseProgressPct: courseStats.progressPct,
+    requiredPct: courseStats.requiredCompletionPercentage,
+    allModulesPassed,
+    hasLockedScoreBand,
+  };
 }

@@ -19,6 +19,7 @@ import {
   DEFAULT_STUDENT_ID,
 } from '../../services/dbClient';
 import { sanitizeStudyText } from '../../utils/sanitizeStudyText';
+import { getCourseBrandingConfig } from '../../services/playlistClient';
 
 function parseStartPage(pageRef = '') {
   const m = String(pageRef).match(/(\d+)/);
@@ -62,6 +63,7 @@ export default function PDFReferenceReader({
   onBack,
 }) {
   const isPrivileged = userRole === 'teacher' || userRole === 'admin';
+  const courseBranding = getCourseBrandingConfig(courseId);
   const [vaultTotalPages, setVaultTotalPages] = useState(0);
   const [vaultPages, setVaultPages] = useState([]);
   const [vaultBlobUrl, setVaultBlobUrl] = useState('');
@@ -108,6 +110,32 @@ export default function PDFReferenceReader({
     let active = true;
     let createdUrl = '';
     setPdfLoadError('');
+
+    // Convert base64 data: URLs directly into Blob URLs so <iframe> renders reliably with #page fragments
+    if (propPdfUrl && String(propPdfUrl).startsWith('data:')) {
+      try {
+        const parts = String(propPdfUrl).split(',');
+        const mimeMatch = parts[0].match(/data:([^;]+);/i);
+        const mime = mimeMatch ? mimeMatch[1] : 'application/pdf';
+        const bin = atob(parts[1] || '');
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
+        if (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+          createdUrl = URL.createObjectURL(new Blob([bytes], { type: mime }));
+          setVaultBlobUrl(createdUrl);
+        }
+      } catch {
+        setPdfLoadError('Unable to decode embedded document.');
+      }
+      setIsDownloadingPdf(false);
+      return () => {
+        active = false;
+        if (createdUrl && typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+          URL.revokeObjectURL(createdUrl);
+        }
+      };
+    }
+
     if (propPdfUrl) {
       setIsDownloadingPdf(true);
     }
@@ -293,6 +321,30 @@ export default function PDFReferenceReader({
       {!isPrivileged && (
         <style>{`@media print { [data-testid="pdf-reference-reader"] { display: none !important; } }`}</style>
       )}
+      {!isPrivileged && courseBranding.apply_to_content && (
+        <div
+          aria-hidden="true"
+          style={{ opacity: courseBranding.opacity }}
+          className={`pointer-events-none select-none fixed z-[55] flex items-center gap-2 ${
+            courseBranding.watermarkPosition === 'top-left'
+              ? 'top-16 left-6'
+              : courseBranding.watermarkPosition === 'top-right'
+              ? 'top-16 right-6'
+              : courseBranding.watermarkPosition === 'bottom-right'
+              ? 'bottom-6 right-6'
+              : 'inset-0 justify-center'
+          }`}
+        >
+          {courseBranding.logoDataUrl && (
+            <img src={courseBranding.logoDataUrl} alt="" className="h-12 object-contain" />
+          )}
+          {courseBranding.watermarkText && (
+            <span className="font-mono font-extrabold text-base text-slate-900 dark:text-white">
+              {courseBranding.watermarkText}
+            </span>
+          )}
+        </div>
+      )}
       {/* Slim Full-Screen Header */}
       <header className="h-14 px-4 sm:px-6 border-b border-slate-200 dark:border-slate-800/80 bg-white dark:bg-[#090d16] flex items-center justify-between gap-3 shrink-0">
         <div className="flex items-center gap-3 min-w-0">
@@ -425,24 +477,31 @@ export default function PDFReferenceReader({
                 onClick={() => setReloadAttempt((n) => n + 1)}
                 className="px-3 py-1 rounded-lg bg-rose-600 text-white font-bold cursor-pointer"
               >
-                Retry Download
+                {isPrivileged ? 'Retry Download' : 'Retry Loading'}
               </button>
+            </div>
+          )}
+
+          {isDownloadingPdf && !pdfUrl && (
+            <div className="p-6 rounded-2xl bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-center text-xs font-semibold text-slate-500">
+              Loading document...
             </div>
           )}
 
           {assetType === 'ppt' || assetType === 'docx' ? (
             <div
               data-testid={assetType === 'docx' ? 'docx-readonly-viewer' : 'ppt-slide-viewer'}
-              className="flex-1 min-h-[480px] rounded-3xl border border-slate-200 dark:border-slate-800 bg-slate-950 text-slate-100 p-8 flex flex-col justify-center space-y-4"
+              style={{ fontSize: `${Math.round((zoomPct / 100) * 15)}px` }}
+              className="flex-1 min-h-[480px] rounded-3xl border border-amber-500/25 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 p-6 sm:p-8 flex flex-col justify-center space-y-4 overflow-y-auto"
             >
-              <span className="text-xs font-bold uppercase tracking-wider text-amber-400">
+              <span className="text-xs font-bold uppercase tracking-wider text-amber-600 dark:text-amber-400">
                 {assetType === 'docx' ? 'Section' : 'Slide'} {activePage} of {safeTotal}
               </span>
-              <h2 className="text-2xl font-extrabold text-indigo-300">
+              <h2 className="text-xl sm:text-2xl font-extrabold text-slate-900 dark:text-amber-200">
                 {slides[activePage - 1]?.title || `${cleanTitle} — ${assetType === 'docx' ? 'Section' : 'Slide'} ${activePage}`}
               </h2>
-              <p className="text-sm sm:text-base text-slate-300 leading-relaxed whitespace-pre-wrap">
-                {slides[activePage - 1]?.body || 'Controlled in-app read-only document viewer.'}
+              <p className="text-slate-700 dark:text-slate-300 leading-relaxed whitespace-pre-wrap">
+                {slides[activePage - 1]?.body || `No content available for ${assetType === 'docx' ? 'Section' : 'Slide'} ${activePage}.`}
               </p>
             </div>
           ) : pdfUrl ? (

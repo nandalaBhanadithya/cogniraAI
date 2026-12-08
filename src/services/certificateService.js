@@ -1,12 +1,13 @@
 // src/services/certificateService.js
 // Dual-Gate Completion Engine, Certificate Issuance, Templates & Share Tracking
 
-import { listTeacherPlaylists, getStudentLessonProgress } from './playlistClient';
+import { listTeacherPlaylists, getStudentLessonProgress, normalizeCourseModules } from './playlistClient';
 import { getCachedMaterials, getCachedQuizAttempts, DEFAULT_STUDENT_ID } from './dbClient';
 import { getCachedPdfPageProgress } from './theaterSync';
 import { listPracticalAssignments, listAssignmentSubmissions } from './practicalAssignmentService';
 import { getCourseExamProgress } from './courseExamSampler';
 import { sendEmail } from './emailService';
+import { evaluateCourseCertificateEligibility } from './gatingEngine';
 import {
   listAllCertificates as govListAllCertificates,
   findCertificateByIdOrCode as govFindCertificateByIdOrCode,
@@ -17,6 +18,7 @@ import {
 const CERTIFICATES_KEY = 'cogniraai_certificates';
 const TEMPLATES_KEY = 'cogniraai_cert_templates';
 const SHARES_KEY = 'cogniraai_certificate_shares';
+const ISSUANCES_KEY = 'cognira_certificate_issuances_v1';
 const DEFAULT_TEMPLATE_ID = '__default__';
 
 function readJson(key, fallback) {
@@ -365,12 +367,41 @@ export function evaluateCertificateEligibility(userId = DEFAULT_STUDENT_ID, cour
   };
 }
 
+export function getOrCreateStableCertificateIssuance({
+  studentId,
+  courseId,
+  studentName = 'Student',
+  courseName = 'Course',
+}) {
+  const sid = studentId || DEFAULT_STUDENT_ID;
+  const cid = courseId || 'general';
+  const map = readJson(ISSUANCES_KEY, {});
+  const key = `${sid}::${cid}`;
+  if (map[key]?.certificate_id) {
+    return map[key];
+  }
+  const yr = new Date().getFullYear();
+  const suffix = String(Math.floor(100000 + Math.random() * 900000));
+  const issuance = {
+    id: `iss-${Date.now()}`,
+    certificate_id: `CERT-${yr}-${suffix}`,
+    student_id: sid,
+    course_id: cid,
+    student_name: String(studentName || 'Student'),
+    course_name: String(courseName || 'Course'),
+    issued_at: new Date().toISOString(),
+  };
+  writeJson(ISSUANCES_KEY, { ...map, [key]: issuance });
+  return issuance;
+}
+
 function normalizeCertificateRecord(c) {
   if (!c) return null;
-  const certNum = c.certificate_number || c.verification_code || c.verificationId || c.id;
+  const certNum = c.certificate_id || c.certificate_number || c.verification_code || c.verificationId || c.id;
   return {
     ...c,
     id: c.id,
+    certificate_id: certNum,
     user_id: c.user_id || c.studentId,
     studentId: c.studentId || c.user_id,
     course_id: c.course_id || c.courseId,
@@ -434,7 +465,18 @@ export async function issueCertificateIfEligible({
   }
 
   const eligibility = evaluateCertificateEligibility(sid, courseId);
-  if (!forceManual && (!eligibility.eligible || !eligibility.isCourseExamPassed)) {
+  const store = listTeacherPlaylists();
+  const playlist = (store.playlists || []).find((p) => (p.id || p._id) === courseId) || null;
+  const gatingCheck = evaluateCourseCertificateEligibility({
+    course: playlist,
+    modules: normalizeCourseModules(courseId, store),
+    progressMap: getStudentLessonProgress(sid),
+    options: { materials: getCachedMaterials(), studentId: sid },
+  });
+  const eligible =
+    (eligibility.eligible || gatingCheck.eligible) &&
+    !gatingCheck.hasLockedScoreBand;
+  if (!forceManual && (!eligible || !eligibility.isCourseExamPassed)) {
     return { ok: false, reason: 'ineligible', eligibility, certificate: null };
   }
 
@@ -447,8 +489,14 @@ export async function issueCertificateIfEligible({
   }
 
   const resolvedCourseName = courseName || eligibility.courseTitle || 'Course';
-  const certNumber = generateCertificateNumber(resolvedCourseName);
-  const now = new Date().toISOString();
+  const issuance = getOrCreateStableCertificateIssuance({
+    studentId: sid,
+    courseId,
+    studentName,
+    courseName: resolvedCourseName,
+  });
+  const certNumber = issuance.certificate_id;
+  const now = issuance.issued_at || new Date().toISOString();
   const status =
     !forceManual && tpl.approvalMode === 'cohort' ? 'pending_teacher_signature' : 'issued';
 
@@ -458,6 +506,7 @@ export async function issueCertificateIfEligible({
     studentId: sid,
     course_id: courseId,
     courseId,
+    certificate_id: certNumber,
     certificate_number: certNumber,
     verification_code: certNumber,
     verificationId: certNumber,

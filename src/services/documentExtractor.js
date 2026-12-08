@@ -327,6 +327,95 @@ export async function extractDocxLossless(file) {
   };
 }
 
+export async function extractPptxSlidesLossless(file) {
+  const arrayBuffer = await file.arrayBuffer();
+  const bytes = new Uint8Array(arrayBuffer);
+  const slideEntries = [];
+
+  const eocdOffset = findZipEocdOffset(bytes);
+  if (eocdOffset >= 0) {
+    const view = new DataView(arrayBuffer);
+    const cdSize = view.getUint32(eocdOffset + 12, true);
+    const cdOffset = view.getUint32(eocdOffset + 16, true);
+    const decoder = new TextDecoder();
+    let ptr = cdOffset;
+
+    while (ptr < cdOffset + cdSize && ptr + 46 <= bytes.length) {
+      if (view.getUint32(ptr, true) !== 0x02014b50) break;
+      const method = view.getUint16(ptr + 10, true);
+      const compSize = view.getUint32(ptr + 20, true);
+      const nameLen = view.getUint16(ptr + 28, true);
+      const extraLen = view.getUint16(ptr + 30, true);
+      const commentLen = view.getUint16(ptr + 32, true);
+      const localOffset = view.getUint32(ptr + 42, true);
+      const entryName = decoder.decode(bytes.slice(ptr + 46, ptr + 46 + nameLen));
+
+      const m = entryName.match(/^ppt\/slides\/slide(\d+)\.xml$/i);
+      if (m) {
+        const lhNameLen = view.getUint16(localOffset + 26, true);
+        const lhExtraLen = view.getUint16(localOffset + 28, true);
+        const dataStart = localOffset + 30 + lhNameLen + lhExtraLen;
+        const payload = bytes.slice(dataStart, dataStart + compSize);
+        let xmlText = '';
+        if (method === 0) {
+          xmlText = decoder.decode(payload);
+        } else if (method === 8) {
+          const inflated = await inflateRawBytes(payload);
+          xmlText = decoder.decode(inflated);
+        }
+        const texts = (xmlText.match(/<a:t[^>]*>([\s\S]*?)<\/a:t>/g) || [])
+          .map((t) => t.replace(/<a:t[^>]*>/, '').replace(/<\/a:t>/, '').trim())
+          .filter(Boolean);
+        slideEntries.push({
+          slideNumber: Number(m[1]),
+          title: texts[0] || `Slide ${m[1]}`,
+          body: texts.slice(1).join('\n') || texts[0] || '',
+        });
+      }
+      ptr += 46 + nameLen + extraLen + commentLen;
+    }
+  }
+
+  slideEntries.sort((a, b) => a.slideNumber - b.slideNumber);
+  const slides =
+    slideEntries.length > 0
+      ? slideEntries.map((s, idx) => ({
+          slideNumber: idx + 1,
+          title: s.title,
+          body: s.body || 'Slide content',
+        }))
+      : [
+          {
+            slideNumber: 1,
+            title: file?.name || 'Presentation',
+            body: 'Binary .ppt deck loaded for controlled in-app slide preview.',
+          },
+        ];
+
+  const pages = slides.map((s) => ({
+    pageNumber: s.slideNumber,
+    text: `${s.title}\n${s.body}`.trim(),
+    headings: [s.title],
+  }));
+  const fullText = pages.map((p) => `[Slide ${p.pageNumber}]\n${p.text}`).join('\n\n');
+  const chunks = fullText.trim() ? buildSemanticChunks(pages) : [];
+
+  return {
+    fileType: 'ppt',
+    arrayBuffer,
+    text: fullText,
+    slides,
+    pages,
+    chunks,
+    pageCount: slides.length,
+    totalRawChars: fullText.length,
+    extractedChars: fullText.length,
+    truncated: false,
+    extractionStatus: slideEntries.length > 0 ? 'extracted' : 'metadata_only',
+    extractionError: '',
+  };
+}
+
 export async function extractTextDocumentLossless(file, fileType = 'txt') {
   const raw = await file.text();
   const clean = normalizeUnicodeAndLigatures(raw).replace(/\n+$/, '');
@@ -420,6 +509,9 @@ export async function extractDocumentLossless(file, options = {}) {
   const name = String(file?.name || '').toLowerCase();
   if (name.endsWith('.docx')) {
     return extractDocxLossless(file);
+  }
+  if (name.endsWith('.ppt') || name.endsWith('.pptx')) {
+    return extractPptxSlidesLossless(file);
   }
   if (name.endsWith('.md')) {
     return extractTextDocumentLossless(file, 'md');

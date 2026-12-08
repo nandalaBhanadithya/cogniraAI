@@ -120,13 +120,26 @@ export default function ModuleMatrix({
                     >
                       <td className="py-3.5 pr-4">
                         <div className="flex items-center space-x-2.5">
-                          <span className="font-mono text-[11px] font-bold px-2 py-0.5 rounded bg-indigo-50 dark:bg-indigo-500/15 text-indigo-700 dark:text-indigo-400 border border-indigo-200 dark:border-indigo-500/30">
+                          <span
+                            className={`font-mono text-[11px] font-bold px-2 py-0.5 rounded border ${
+                              mod?.isReadingOnly || isRef
+                                ? 'bg-amber-50 dark:bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-200 dark:border-amber-500/30'
+                                : 'bg-indigo-50 dark:bg-indigo-500/15 text-indigo-700 dark:text-indigo-400 border-indigo-200 dark:border-indigo-500/30'
+                            }`}
+                          >
                             {mod?.code || (isRef ? `PDF ${idx + 1}` : `M${idx + 1}`)}
                           </span>
                           <div>
-                            <p className="font-bold text-slate-900 dark:text-slate-100">
-                              {mod?.title || 'Untitled Module'}
-                            </p>
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <p className="font-bold text-slate-900 dark:text-slate-100">
+                                {mod?.title || 'Untitled Module'}
+                              </p>
+                              {mod?.isReadingOnly && (
+                                <span className="px-1.5 py-0.5 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30 text-[10px] font-bold">
+                                  Reading Only
+                                </span>
+                              )}
+                            </div>
                             <p className="text-[11px] text-slate-500 dark:text-slate-400">
                               {mod?.subtitle || 'Course Curriculum'}
                             </p>

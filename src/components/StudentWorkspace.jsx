@@ -67,7 +67,7 @@ import BadgeShowcase from './student/BadgeShowcase';
 import { downloadCertificatePdf } from '../utils/certificatePdfGenerator';
 import CourseCompletionModal from './CourseCompletionModal';
 import { listCourseAssignments } from '../services/assignmentService';
-import { listTeacherPlaylists } from '../services/playlistClient';
+import { listTeacherPlaylists, getCourseBrandingConfig } from '../services/playlistClient';
 import {
   calculateStreakStats,
   computeCohortMetrics,
@@ -558,6 +558,49 @@ export default function StudentWorkspace({
           materials: courseScopedMaterials,
           studentId: sid,
         });
+        const primaryDoc = it?.primary_document || it?.primaryDocument || null;
+        const videoUrl = String(it?.video_url || it?.embedUrl || '').trim();
+        const hasVideo =
+          it?.content_type !== 'document' &&
+          (Boolean(videoUrl) ||
+            (Array.isArray(it?.assets) &&
+              it.assets.some((a) => a?.type === 'video' && String(a?.url || a?.dataUrl || '').trim())));
+        const hasDocument = Boolean(
+          (primaryDoc &&
+            (primaryDoc.dataUrl ||
+              primaryDoc.url ||
+              (Array.isArray(primaryDoc.pages) && primaryDoc.pages.length > 0) ||
+              (Array.isArray(primaryDoc.slides) && primaryDoc.slides.length > 0) ||
+              String(primaryDoc.text || '').trim())) ||
+            String(it?.attached_pdf_id || '').trim() ||
+            (Array.isArray(it?.attachedPdfs) && it.attachedPdfs.length > 0) ||
+            (Array.isArray(it?.assets) &&
+              it.assets.some(
+                (a) =>
+                  ['pdf', 'ppt', 'docx'].includes(a?.type) &&
+                  (a?.dataUrl || a?.url || (Array.isArray(a?.slides) && a.slides.length > 0))
+              ))
+        );
+        const hasQuiz =
+          (Array.isArray(it?.mcqBank) && it.mcqBank.length > 0) ||
+          (Array.isArray(it?.cached_mcqs) && it.cached_mcqs.length > 0) ||
+          Boolean(String(it?.quizTitle || '').trim());
+        if (!hasVideo && !hasDocument && !hasQuiz) return;
+
+        const isReadingOnly = !hasVideo && hasDocument;
+        const docId = primaryDoc?.id || it?.attached_pdf_id || `doc-${itemId}`;
+        const docTotal = Math.max(
+          1,
+          Number(primaryDoc?.pageCount || primaryDoc?.pages?.length || primaryDoc?.slides?.length || 1)
+        );
+        const docProg = isReadingOnly ? getCachedPdfPageProgress(docId, docTotal, sid) : null;
+        const docTotalPages = Math.max(1, Number(docProg?.totalPages || docTotal));
+        const docPct = docProg
+          ? docProg.readPages.includes(docTotalPages) || docProg.readPages.length >= docTotalPages
+            ? 100
+            : Math.min(99, Math.round((docProg.readPages.length / docTotalPages) * 100))
+          : 0;
+
         const modNotes = savedNotes.filter(
           (n) => (n?.materialId || n?.sourceTitle) && (n?.materialId === itemId || n?.sourceTitle === it?.title)
         ).length;
@@ -566,12 +609,15 @@ export default function StudentWorkspace({
           code: it?.code || `M${idx + 1}`,
           title: it?.title || 'Untitled Module',
           subtitle: selectedPlaylist?.title || 'Assigned Playlist Module',
-          passivePct: lp?.video_completed
+          passivePct: isReadingOnly
+            ? docPct
+            : lp?.video_completed
             ? 100
             : Math.min(100, Math.round(Number(lp?.watch_percentage ?? lp?.watched_pct ?? lp?.passive_pct ?? 0))),
           activePct: lp?.best_quiz_score ?? null,
           notesCount: modNotes,
           type: 'playlist',
+          isReadingOnly,
           isLocked: lockRes.isLocked,
           lockReason: lockRes.lockReason,
           raw: it,
@@ -1629,12 +1675,43 @@ export default function StudentWorkspace({
       </div>
 
       {/* Full-Screen Certificate Preview Modal */}
-      {previewCertificate && (
+      {previewCertificate && (() => {
+        const certBranding = getCourseBrandingConfig(
+          previewCertificate.course_id || previewCertificate.courseId || ''
+        );
+        const certIdDisplay =
+          previewCertificate.certificate_id ||
+          previewCertificate.certificate_number ||
+          previewCertificate.verificationId;
+        return (
         <div
           data-testid="certificate-preview-modal"
           className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-sm flex items-center justify-center p-4"
         >
-          <div className="bg-white dark:bg-slate-900 border-4 border-indigo-500/40 rounded-3xl max-w-2xl w-full p-8 space-y-6 text-center shadow-2xl">
+          <div className="relative overflow-hidden bg-white dark:bg-slate-900 border-4 border-indigo-500/40 rounded-3xl max-w-2xl w-full p-8 space-y-6 text-center shadow-2xl">
+            {certBranding.apply_to_certificate && (certBranding.logoDataUrl || certBranding.watermarkText) && (
+              <div
+                aria-hidden="true"
+                style={{ opacity: certBranding.opacity }}
+                className="pointer-events-none select-none absolute inset-0 flex items-center justify-center gap-2"
+              >
+                {certBranding.logoDataUrl && (
+                  <img src={certBranding.logoDataUrl} alt="" className="h-16 object-contain" />
+                )}
+                {certBranding.watermarkText && (
+                  <span className="font-mono font-extrabold text-2xl text-slate-700 dark:text-slate-200">
+                    {certBranding.watermarkText}
+                  </span>
+                )}
+              </div>
+            )}
+            {certBranding.apply_to_certificate && certBranding.logoDataUrl && (
+              <img
+                src={certBranding.logoDataUrl}
+                alt="Brand Logo"
+                className="h-10 mx-auto object-contain"
+              />
+            )}
             <p className="text-xs font-bold uppercase tracking-widest text-indigo-600 dark:text-indigo-400">
               {previewCertificate.issuerName || 'cogniraAI Academic Board'}
             </p>
@@ -1649,8 +1726,8 @@ export default function StudentWorkspace({
             </p>
             <div className="flex items-center justify-center gap-8 pt-4 border-t border-slate-200 dark:border-slate-800 text-xs">
               <div>
-                <p className="font-mono text-slate-500 dark:text-slate-400">Verification ID</p>
-                <p className="font-bold text-slate-900 dark:text-slate-100">{previewCertificate.verificationId}</p>
+                <p className="font-mono text-slate-500 dark:text-slate-400">Certificate ID</p>
+                <p className="font-bold text-slate-900 dark:text-slate-100">{certIdDisplay}</p>
               </div>
               {previewCertificate.teacherSignature && (
                 <div>
@@ -1685,7 +1762,8 @@ export default function StudentWorkspace({
             </div>
           </div>
         </div>
-      )}
+        );
+      })()}
 
       {/* Universal Full-Screen Quiz Arena + Quiz Result Report */}
       {isExamOpen && activeQuiz && (

@@ -21,7 +21,13 @@ import ActionOverflowMenu from './ActionOverflowMenu';
 import { resolveVideoLink } from '../utils/videoLinkResolver';
 import { getCourseExamConfig } from '../services/courseExamSampler';
 import { DEFAULT_SCORE_BANDS, normalizeScoreBands } from '../services/gatingEngine';
-import { updatePlaylistDetails } from '../services/playlistClient';
+import {
+  updatePlaylistDetails,
+  getCourseBrandingConfig,
+  saveCourseBrandingConfig,
+  resizeBrandLogoImage,
+  normalizeBrandingConfig,
+} from '../services/playlistClient';
 
 function resolveLessonIndexCode(lecture, modIndex, lecIndex) {
   const modNum = String(lecture?.moduleNumber || lecture?.modNumber || modIndex + 1).trim();
@@ -80,6 +86,20 @@ export default function CourseStructureTree({
     normalizeScoreBands(course?.score_bands || course?.scoreBands || DEFAULT_SCORE_BANDS)
   );
   const [savingAssessment, setSavingAssessment] = useState(false);
+  const [showBrandingControls, setShowBrandingControls] = useState(false);
+  const [brandingCfg, setBrandingCfg] = useState(() =>
+    getCourseBrandingConfig(course?.id || course?._id || '')
+  );
+  const [savingBranding, setSavingBranding] = useState(false);
+
+  const handleSaveBranding = async () => {
+    const cid = course?.id || course?._id || '';
+    setSavingBranding(true);
+    const saved = await saveCourseBrandingConfig(cid, brandingCfg, 'teacher');
+    setBrandingCfg(saved);
+    setSavingBranding(false);
+    setShowBrandingControls(false);
+  };
 
   const handleSaveCourseAssessment = async () => {
     const cid = course?.id || course?._id;
@@ -120,6 +140,14 @@ export default function CourseStructureTree({
                   <Lock className="w-3 h-3 text-indigo-500" />
                   <span>Assessment Controls</span>
                 </button>
+                <button
+                  type="button"
+                  onClick={() => setShowBrandingControls((s) => !s)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-[11px] font-bold border border-slate-200 dark:border-slate-700 cursor-pointer"
+                >
+                  <Award className="w-3 h-3 text-amber-500" />
+                  <span>Branding</span>
+                </button>
                 <label className="inline-flex items-center gap-1 text-[11px] font-semibold text-slate-600 dark:text-slate-300">
                   <span>Pass %</span>
                   <input
@@ -144,6 +172,154 @@ export default function CourseStructureTree({
             </span>
           </div>
         </div>
+
+        {isTeacher && showBrandingControls && (
+          <div
+            data-testid="course-branding-controls"
+            className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-3 text-xs"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="font-bold text-slate-800 dark:text-slate-200">
+                Brand Logo &amp; Watermark Policy
+              </p>
+              <button
+                type="button"
+                disabled={savingBranding}
+                onClick={handleSaveBranding}
+                className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white font-bold cursor-pointer"
+              >
+                {savingBranding ? 'Saving...' : 'Save Branding'}
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1">
+                  Brand Logo (max 200px height)
+                </label>
+                <input
+                  type="file"
+                  accept="image/*"
+                  aria-label="Upload brand logo"
+                  onChange={async (e) => {
+                    const f = e.target.files?.[0];
+                    if (!f) return;
+                    const dataUrl = await resizeBrandLogoImage(f, 200).catch(() => '');
+                    if (dataUrl) {
+                      setBrandingCfg((prev) => ({ ...prev, logoDataUrl: dataUrl }));
+                    }
+                  }}
+                  className="w-full text-[11px]"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1">
+                  Watermark Text
+                </label>
+                <input
+                  type="text"
+                  value={brandingCfg.watermarkText}
+                  onChange={(e) =>
+                    setBrandingCfg((prev) => ({ ...prev, watermarkText: e.target.value }))
+                  }
+                  placeholder="cogniraAI"
+                  className="w-full px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1">
+                  Watermark Position
+                </label>
+                <select
+                  aria-label="Watermark position"
+                  value={brandingCfg.watermarkPosition}
+                  onChange={(e) =>
+                    setBrandingCfg((prev) => ({
+                      ...prev,
+                      watermarkPosition: e.target.value,
+                      logoPosition: e.target.value,
+                    }))
+                  }
+                  className="w-full px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs"
+                >
+                  <option value="center">Center</option>
+                  <option value="top-left">Top Left</option>
+                  <option value="top-right">Top Right</option>
+                  <option value="bottom-right">Bottom Right</option>
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1">
+                  Watermark Opacity ({brandingCfg.opacity})
+                </label>
+                <input
+                  type="range"
+                  min={0.12}
+                  max={0.25}
+                  step={0.01}
+                  value={brandingCfg.opacity}
+                  onChange={(e) =>
+                    setBrandingCfg((prev) =>
+                      normalizeBrandingConfig({ ...prev, opacity: Number(e.target.value) })
+                    )
+                  }
+                  className="w-full accent-indigo-600"
+                />
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-4">
+              <label className="inline-flex items-center gap-1.5 font-semibold cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={brandingCfg.apply_to_certificate}
+                  onChange={(e) =>
+                    setBrandingCfg((prev) => ({ ...prev, apply_to_certificate: e.target.checked }))
+                  }
+                />
+                <span>Apply to Certificates</span>
+              </label>
+              <label className="inline-flex items-center gap-1.5 font-semibold cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={brandingCfg.apply_to_content}
+                  onChange={(e) =>
+                    setBrandingCfg((prev) => ({ ...prev, apply_to_content: e.target.checked }))
+                  }
+                />
+                <span>Apply to Student Video &amp; Document Viewers</span>
+              </label>
+            </div>
+
+            {/* Live Mini-Preview */}
+            <div className="relative h-20 rounded-lg bg-slate-900 text-white overflow-hidden flex items-center justify-center border border-slate-800">
+              <span className="text-[11px] text-slate-400">Live Watermark Mini-Preview</span>
+              <div
+                aria-hidden="true"
+                style={{ opacity: brandingCfg.opacity }}
+                className={`pointer-events-none select-none absolute flex items-center gap-1.5 ${
+                  brandingCfg.watermarkPosition === 'top-left'
+                    ? 'top-2 left-2'
+                    : brandingCfg.watermarkPosition === 'top-right'
+                    ? 'top-2 right-2'
+                    : brandingCfg.watermarkPosition === 'bottom-right'
+                    ? 'bottom-2 right-2'
+                    : 'inset-0 justify-center'
+                }`}
+              >
+                {brandingCfg.logoDataUrl && (
+                  <img src={brandingCfg.logoDataUrl} alt="" className="h-6 object-contain" />
+                )}
+                {brandingCfg.watermarkText && (
+                  <span className="font-mono font-bold text-xs">{brandingCfg.watermarkText}</span>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
 
         {isTeacher && showAssessmentControls && (
           <div

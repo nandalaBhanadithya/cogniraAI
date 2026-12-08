@@ -2523,3 +2523,125 @@ export function computeTimeSpentRollups({ studentId = '', courseId = '', modules
 
   return { byLesson, byModule, courseTotalSeconds };
 }
+
+const BRANDING_FALLBACK_KEY = 'cognira_branding_config_v1';
+
+export const DEFAULT_BRANDING_CONFIG = {
+  logoDataUrl: '',
+  logoPosition: 'top-left',
+  watermarkText: 'cogniraAI',
+  watermarkPosition: 'center',
+  opacity: 0.16,
+  apply_to_certificate: true,
+  apply_to_content: true,
+};
+
+export function normalizeBrandingConfig(raw = null) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const rawOpacity = Number(src.opacity);
+  const clampedOpacity = Number.isFinite(rawOpacity)
+    ? Math.max(0.12, Math.min(0.25, Number(rawOpacity.toFixed(2))))
+    : DEFAULT_BRANDING_CONFIG.opacity;
+  return {
+    logoDataUrl: String(src.logoDataUrl || ''),
+    logoPosition: ['top-left', 'top-right', 'center', 'bottom-right'].includes(src.logoPosition)
+      ? src.logoPosition
+      : 'top-left',
+    watermarkText: String(src.watermarkText ?? DEFAULT_BRANDING_CONFIG.watermarkText).trim(),
+    watermarkPosition: ['center', 'bottom-right', 'top-right', 'top-left'].includes(
+      src.watermarkPosition
+    )
+      ? src.watermarkPosition
+      : 'center',
+    opacity: clampedOpacity,
+    apply_to_certificate:
+      src.apply_to_certificate !== undefined ? Boolean(src.apply_to_certificate) : true,
+    apply_to_content:
+      src.apply_to_content !== undefined ? Boolean(src.apply_to_content) : true,
+  };
+}
+
+export function getCourseBrandingConfig(courseId = '') {
+  const store = readPlaylistStore();
+  const course = (store.playlists || []).find((p) => (p.id || p._id) === courseId);
+  if (course?.branding_config) {
+    return normalizeBrandingConfig(course.branding_config);
+  }
+  try {
+    const raw = localStorage.getItem(BRANDING_FALLBACK_KEY);
+    if (raw) {
+      const map = JSON.parse(raw);
+      return normalizeBrandingConfig(map?.[courseId] || map?.__default__);
+    }
+  } catch {
+    // ignore
+  }
+  return normalizeBrandingConfig(DEFAULT_BRANDING_CONFIG);
+}
+
+export async function saveCourseBrandingConfig(courseId = '', config = {}, userRole = 'teacher') {
+  const normalized = normalizeBrandingConfig(config);
+  try {
+    const raw = localStorage.getItem(BRANDING_FALLBACK_KEY);
+    const map = raw ? JSON.parse(raw) : {};
+    map[courseId || '__default__'] = normalized;
+    if (!courseId) map.__default__ = normalized;
+    localStorage.setItem(BRANDING_FALLBACK_KEY, JSON.stringify(map));
+  } catch {
+    // ignore
+  }
+
+  if (courseId) {
+    const store = readPlaylistStore();
+    store.playlists = (store.playlists || []).map((p) =>
+      (p.id || p._id) === courseId
+        ? { ...p, branding_config: normalized, brandingConfig: normalized }
+        : p
+    );
+    writePlaylistStore(store);
+    await postPlaylistApi(
+      `/api/playlists/${encodeURIComponent(courseId)}/update`,
+      { branding_config: normalized },
+      userRole
+    ).catch(() => null);
+  }
+  return normalized;
+}
+
+export function resizeBrandLogoImage(file, maxHeight = 200) {
+  return new Promise((resolve, reject) => {
+    if (!file) {
+      reject(new Error('No logo file selected.'));
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      const img = new Image();
+      img.onload = () => {
+        const scale = img.height > maxHeight ? maxHeight / img.height : 1;
+        const targetW = Math.max(1, Math.round(img.width * scale));
+        const targetH = Math.max(1, Math.round(img.height * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = targetW;
+        canvas.height = targetH;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          resolve(String(reader.result || ''));
+          return;
+        }
+        ctx.clearRect(0, 0, targetW, targetH);
+        ctx.drawImage(img, 0, 0, targetW, targetH);
+        try {
+          const webp = canvas.toDataURL('image/webp', 0.88);
+          resolve(webp.startsWith('data:image/webp') ? webp : canvas.toDataURL('image/png'));
+        } catch {
+          resolve(canvas.toDataURL('image/png'));
+        }
+      };
+      img.onerror = () => reject(new Error('Invalid image file.'));
+      img.src = String(reader.result || '');
+    };
+    reader.onerror = () => reject(new Error('Could not read logo file.'));
+    reader.readAsDataURL(file);
+  });
+}

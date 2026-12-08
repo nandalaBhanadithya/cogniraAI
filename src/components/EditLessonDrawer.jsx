@@ -492,7 +492,7 @@ export default function EditLessonDrawer({
                       : 'ppt';
                     const docId = `doc-${Date.now()}`;
                     let extracted = null;
-                    if (docType === 'pdf' || docType === 'docx') {
+                    if (docType === 'pdf' || docType === 'docx' || docType === 'ppt') {
                       try {
                         extracted = await extractDocumentLossless(f);
                         if (docType === 'pdf' && extracted?.arrayBuffer) {
@@ -517,7 +517,9 @@ export default function EditLessonDrawer({
                       chunks: Array.isArray(extracted?.chunks) ? extracted.chunks : [],
                       pageCount: extracted?.pageCount || pages.length || 1,
                       slides:
-                        pages.length > 0
+                        Array.isArray(extracted?.slides) && extracted.slides.length > 0
+                          ? extracted.slides
+                          : pages.length > 0
                           ? pages.map((p) => ({
                               slideNumber: p.pageNumber,
                               title: p.headings?.[0] || `${f.name} — Page ${p.pageNumber}`,
@@ -545,10 +547,25 @@ export default function EditLessonDrawer({
                   className="w-full text-xs text-slate-600 dark:text-slate-300"
                 />
                 {primaryDoc && (
-                  <p className="text-[11px] font-semibold text-emerald-600 dark:text-emerald-400">
-                    Selected {primaryDoc.type?.toUpperCase()}: {primaryDoc.fileName || primaryDoc.title}
-                    {primaryDoc.pageCount > 0 ? ` • ${primaryDoc.pageCount} pages extracted` : ''}
-                  </p>
+                  <div className="flex items-center justify-between gap-2">
+                    <p className="text-[11px] font-semibold text-emerald-600 dark:text-emerald-400 truncate">
+                      Selected {primaryDoc.type?.toUpperCase()}: {primaryDoc.fileName || primaryDoc.title}
+                      {primaryDoc.pageCount > 0 ? ` • ${primaryDoc.pageCount} pages/slides` : ''}
+                    </p>
+                    <button
+                      type="button"
+                      data-testid="preview-primary-document-btn"
+                      onClick={() => {
+                        setPreviewAssetIdx(0);
+                        setPreviewPage(1);
+                        setShowPreviewModal(true);
+                      }}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-[11px] font-bold shrink-0 cursor-pointer"
+                    >
+                      <Eye className="w-3 h-3" />
+                      <span>Preview</span>
+                    </button>
+                  </div>
                 )}
               </div>
             ) : videoSourceMode === 'upload' ? (
@@ -1106,7 +1123,9 @@ export default function EditLessonDrawer({
             <div className="p-4 flex flex-wrap items-center gap-2 border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950">
               {bundledAssets.length === 0 ? (
                 <span className="text-xs text-slate-500">
-                  Previewing primary video ({rawLink || fileObjectUrl || 'No bundled files added yet'})
+                  {videoSourceMode === 'document' && primaryDoc
+                    ? `Previewing primary ${primaryDoc.type?.toUpperCase()}: ${primaryDoc.fileName || primaryDoc.title}`
+                    : `Previewing primary video (${rawLink || fileObjectUrl || 'No bundled files added yet'})`}
                 </span>
               ) : (
                 bundledAssets.map((a, idx) => (
@@ -1131,7 +1150,7 @@ export default function EditLessonDrawer({
 
             <div className="flex-1 overflow-y-auto p-5">
               {(() => {
-                const activeAsset = bundledAssets[previewAssetIdx];
+                const activeAsset = bundledAssets[previewAssetIdx] || (videoSourceMode === 'document' ? primaryDoc : null);
                 if (!activeAsset) {
                   const vSrc = fileObjectUrl || rawLink || lecture?.video_url || '';
                   return vSrc ? (

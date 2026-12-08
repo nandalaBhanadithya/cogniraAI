@@ -8,6 +8,7 @@ import {
   logCertificateShare,
 } from '../services/certificateService';
 import { downloadCertificatePdf } from '../utils/certificatePdfGenerator';
+import { getCourseBrandingConfig } from '../services/playlistClient';
 
 export function A4CertificatePreview({ certificate, template = null, compact = false }) {
   if (!certificate) return null;
@@ -18,7 +19,8 @@ export function A4CertificatePreview({ certificate, template = null, compact = f
   const isPurple = (tpl?.accentTheme || certificate.accentTheme) === 'purple';
 
   const certNum =
-    certificate.certificate_number || certificate.verificationId || 'CGN-2026-00001';
+    certificate.certificate_id || certificate.certificate_number || certificate.verificationId || 'CERT-2026-000001';
+  const branding = getCourseBrandingConfig(certificate.course_id || certificate.courseId || '');
   const studentName = certificate.student_name || certificate.studentName || 'Student';
   const courseName = certificate.course_name || certificate.courseTitle || 'Course';
   const instructorName =
@@ -39,10 +41,34 @@ export function A4CertificatePreview({ certificate, template = null, compact = f
   return (
     <div
       data-testid="a4-certificate-surface"
-      className={`w-full aspect-[1122/794] bg-white text-slate-900 rounded-xl shadow-lg border-4 ${borderOuter} ${
+      className={`relative w-full aspect-[1122/794] bg-white text-slate-900 rounded-xl shadow-lg border-4 ${borderOuter} ${
         compact ? 'p-3' : 'p-6 sm:p-8'
-      } flex flex-col justify-between select-none print:shadow-none`}
+      } flex flex-col justify-between select-none print:shadow-none overflow-hidden`}
     >
+      {branding.apply_to_certificate && (branding.logoDataUrl || branding.watermarkText) && (
+        <div
+          aria-hidden="true"
+          style={{ opacity: branding.opacity }}
+          className={`pointer-events-none select-none absolute flex items-center gap-2 ${
+            branding.watermarkPosition === 'top-left'
+              ? 'top-6 left-6'
+              : branding.watermarkPosition === 'top-right'
+              ? 'top-6 right-6'
+              : branding.watermarkPosition === 'bottom-right'
+              ? 'bottom-6 right-6'
+              : 'inset-0 justify-center'
+          }`}
+        >
+          {branding.logoDataUrl && (
+            <img src={branding.logoDataUrl} alt="" className={compact ? 'h-6 object-contain' : 'h-16 object-contain'} />
+          )}
+          {branding.watermarkText && (
+            <span className={`${compact ? 'text-xs' : 'text-2xl'} font-mono font-extrabold text-slate-800`}>
+              {branding.watermarkText}
+            </span>
+          )}
+        </div>
+      )}
       <div
         className={`w-full h-full border ${borderInner} ${
           compact ? 'p-3' : 'p-5 sm:p-7'
@@ -50,6 +76,13 @@ export function A4CertificatePreview({ certificate, template = null, compact = f
       >
         {/* Top Header */}
         <div className="text-center space-y-1">
+          {branding.apply_to_certificate && branding.logoDataUrl && (
+            <img
+              src={branding.logoDataUrl}
+              alt="Brand Logo"
+              className={`${compact ? 'h-5' : 'h-10'} mx-auto object-contain mb-1`}
+            />
+          )}
           <p
             className={`${
               compact ? 'text-[8px]' : 'text-[11px] sm:text-xs'

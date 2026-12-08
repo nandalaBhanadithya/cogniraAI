@@ -4,13 +4,16 @@ import {
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
+  Download,
   Eye,
   FileSpreadsheet,
   Loader2,
   Plus,
   Sparkles,
+  UploadCloud,
   X,
 } from 'lucide-react';
+import * as XLSX from 'xlsx';
 import MCQItemCard from './MCQItemCard';
 import {
   addPlaylistItem,
@@ -55,6 +58,41 @@ function normalizeMcqRecord(q, idx = 0) {
   };
 }
 
+function splitCsvLine(line = '', sep = ',') {
+  if (sep === '|') {
+    return String(line).split('|').map((c) => c.trim());
+  }
+  const cols = [];
+  let cur = '';
+  let inQuotes = false;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (ch === '"') {
+      if (inQuotes && line[i + 1] === '"') {
+        cur += '"';
+        i += 1;
+      } else {
+        inQuotes = !inQuotes;
+      }
+    } else if (ch === ',' && !inQuotes) {
+      cols.push(cur.trim());
+      cur = '';
+    } else {
+      cur += ch;
+    }
+  }
+  cols.push(cur.trim());
+  return cols;
+}
+
+function escapeCsvCell(val = '') {
+  const s = String(val ?? '').trim();
+  if (s.includes(',') || s.includes('"') || s.includes('\n')) {
+    return `"${s.replace(/"/g, '""')}"`;
+  }
+  return s;
+}
+
 function parseBulkLines(rawText = '') {
   const lines = String(rawText || '')
     .split(/\r?\n/)
@@ -64,10 +102,10 @@ function parseBulkLines(rawText = '') {
   const errors = [];
 
   lines.forEach((line, idx) => {
-    // Skip header row if detected
-    if (idx === 0 && /^question\s*[,|]/i.test(line)) return;
     const sep = line.includes('|') ? '|' : ',';
-    const cols = line.split(sep).map((c) => c.trim());
+    const cols = splitCsvLine(line, sep);
+    // Skip header row if detected
+    if (idx === 0 && /^question\b/i.test(cols[0] || '')) return;
     if (cols.length < 6) {
       errors.push(`Line ${idx + 1}: expected at least 6 columns (Question, A, B, C, D, Correct A-D).`);
       return;
@@ -185,6 +223,62 @@ export default function MCQStudioModal({
 
   // Bulk Paste / CSV state
   const [bulkText, setBulkText] = useState('');
+  const [bulkFileNotice, setBulkFileNotice] = useState('');
+
+  const handleSpreadsheetUpload = async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setFormError('');
+    setBulkFileNotice('');
+    try {
+      const lower = String(file.name || '').toLowerCase();
+      if (lower.endsWith('.csv')) {
+        const text = await file.text();
+        setBulkText(text.trim());
+        setBulkFileNotice(`Loaded CSV: ${file.name}`);
+      } else {
+        const buf = await file.arrayBuffer();
+        const wb = XLSX.read(buf, { type: 'array' });
+        const firstSheet = wb.SheetNames[0];
+        if (!firstSheet) {
+          setFormError('No worksheet found in the uploaded Excel file.');
+          return;
+        }
+        const rows = XLSX.utils.sheet_to_json(wb.Sheets[firstSheet], {
+          header: 1,
+          defval: '',
+        });
+        const formatted = rows
+          .filter((r) => Array.isArray(r) && r.some((cell) => String(cell ?? '').trim() !== ''))
+          .filter((r, idx) => !(idx === 0 && /^question\b/i.test(String(r[0] || '').trim())))
+          .map((r) => r.slice(0, 8).map(escapeCsvCell).join(', '))
+          .join('\n');
+        setBulkText(formatted);
+        setBulkFileNotice(`Loaded Excel: ${file.name}`);
+      }
+    } catch {
+      setFormError('Could not parse the uploaded CSV/Excel file.');
+    } finally {
+      e.target.value = '';
+    }
+  };
+
+  const handleDownloadSampleCsv = () => {
+    const sample = [
+      'Question,Option A,Option B,Option C,Option D,Correct Letter (A-D),Concept Tag',
+      '"What is 2+2, in base 10?",3,4,5,6,B,Arithmetic',
+      'Which HTTP status code indicates Created?,200,201,400,404,B,REST APIs',
+    ].join('\n');
+    const blob = new Blob([sample], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'sample_mcq_import.csv';
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  };
 
   // AI Generate state
   const [aiSourceText, setAiSourceText] = useState('');
@@ -761,10 +855,38 @@ export default function MCQStudioModal({
           {/* TAB 2: Bulk Paste / CSV */}
           {activeTab === 'bulk' && (
             <div className="space-y-4 text-xs">
-              <div className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-2">
+              <div className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-2.5">
                 <div className="flex items-center gap-2 font-bold text-slate-800 dark:text-slate-200">
                   <FileSpreadsheet className="w-4 h-4 text-indigo-500" />
                   <span>Paste CSV or Pipe-Separated Questions</span>
+                </div>
+                <div className="flex flex-wrap items-center justify-between gap-2 p-2.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                  <label className="inline-flex items-center gap-2 font-semibold text-slate-700 dark:text-slate-200 cursor-pointer">
+                    <UploadCloud className="w-4 h-4 text-indigo-500 shrink-0" />
+                    <span>Upload CSV / Excel (.csv, .xlsx, .xls)</span>
+                    <input
+                      type="file"
+                      accept=".csv,.xlsx,.xls"
+                      aria-label="Upload CSV or Excel MCQ file"
+                      onChange={handleSpreadsheetUpload}
+                      className="sr-only"
+                    />
+                  </label>
+                  <div className="flex items-center gap-2">
+                    {bulkFileNotice && (
+                      <span className="text-[11px] font-semibold text-emerald-600 dark:text-emerald-400">
+                        {bulkFileNotice}
+                      </span>
+                    )}
+                    <button
+                      type="button"
+                      onClick={handleDownloadSampleCsv}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-[11px] font-bold cursor-pointer"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      <span>Download Sample CSV</span>
+                    </button>
+                  </div>
                 </div>
                 <p className="text-[11px] text-slate-500 dark:text-slate-400">
                   Format: <code>Question, Option A, Option B, Option C, Option D, Correct Letter (A-D), Concept Tag</code>

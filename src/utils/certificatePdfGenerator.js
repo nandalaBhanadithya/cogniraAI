@@ -2,6 +2,7 @@
 // Zero-dependency High-DPI (2x A4 Landscape) Certificate Renderer & Native PDF 1.4 Binary Generator
 
 import { logCertificateShare, getCertificateTemplateConfig } from '../services/certificateService';
+import { getCourseBrandingConfig } from '../services/playlistClient';
 
 const A4_LANDSCAPE_PT_W = 841.89;
 const A4_LANDSCAPE_PT_H = 595.28;
@@ -185,6 +186,17 @@ export async function generateCertificatePdfBlob(certificate, templateOverride =
       ctx.strokeStyle = accentSecondary;
       ctx.lineWidth = 3;
       ctx.strokeRect(72, 72, W - 144, H - 144);
+
+      const branding = getCourseBrandingConfig(certificate?.course_id || certificate?.courseId || '');
+      if (branding.apply_to_certificate && branding.watermarkText) {
+        ctx.save();
+        ctx.globalAlpha = branding.opacity;
+        ctx.fillStyle = '#0f172a';
+        ctx.font = 'bold 64px monospace';
+        ctx.textAlign = 'center';
+        ctx.fillText(branding.watermarkText, W / 2, H / 2);
+        ctx.restore();
+      }
 
       // Header
       ctx.textAlign = 'center';

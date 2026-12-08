@@ -43,6 +43,7 @@ import {
   recordLessonVideoPlayback,
   recordLearnerActivity,
   getEmbedVideoUrl,
+  getCourseBrandingConfig,
   sampleSixUniqueLectureMcqs,
   normalizeCourseModules,
   evaluateModuleUnlock,
@@ -240,6 +241,10 @@ export default function PlaylistTheater({
   const durationSecs = 600;
 
   const resolvedStudentName = getCurrentSession()?.name || 'Student';
+  const sessionRole = String(getCurrentSession()?.role || 'student').toLowerCase();
+  const isStudentRestricted =
+    !isPreviewMode && sessionRole !== 'teacher' && sessionRole !== 'admin';
+  const courseBranding = getCourseBrandingConfig(activeCourseId);
 
   const [pdfSession, setPdfSession] = useState(null);
   const [pdfCurrentPage, setPdfCurrentPage] = useState(1);
@@ -252,10 +257,15 @@ export default function PlaylistTheater({
   const [resumedFromSec, setResumedFromSec] = useState(0);
   const [videoDuration, setVideoDuration] = useState(durationSecs);
   const [isMuted, setIsMuted] = useState(false);
+  const [inactivePauseNotice, setInactivePauseNotice] = useState('');
+  const [tabSwitchCount, setTabSwitchCount] = useState(0);
+  const [securityWarningNotice, setSecurityWarningNotice] = useState('');
   const lastPeriodicSyncRef = useRef(0);
   const lastAllowedTimeRef = useRef(0);
   const isProgrammaticSeekRef = useRef(false);
   const hasResumedItemRef = useRef({});
+  const tabInterruptionActiveRef = useRef(false);
+  const lastTabSwitchAtRef = useRef(0);
   const playbackSnapshotRef = useRef({
     itemId: '',
     courseId: '',
@@ -499,11 +509,46 @@ export default function PlaylistTheater({
   }, [activeVideoId, activeCourseId, durationSecs]);
 
   useEffect(() => {
-    if (isPreviewMode || !effectiveStudentId) return undefined;
+    if (!isStudentRestricted || !effectiveStudentId) return undefined;
+    const handleTabInterruption = (reason) => {
+      const el = videoElRef.current;
+      const wasPlaying = Boolean(el ? !el.paused : isPlaying);
+      if (el && !el.paused) {
+        el.pause?.();
+      }
+      if (wasPlaying) {
+        setIsPlaying(false);
+        setInactivePauseNotice('Paused — tab/window inactive');
+      }
+      flushVideoSnapshot({ keepalive: true });
+
+      const nowMs = Date.now();
+      if (!tabInterruptionActiveRef.current && nowMs - lastTabSwitchAtRef.current > 1000) {
+        tabInterruptionActiveRef.current = true;
+        lastTabSwitchAtRef.current = nowMs;
+        setTabSwitchCount((c) => c + 1);
+        recordLearnerActivity({
+          studentId: effectiveStudentId,
+          courseId: activeCourseId,
+          lessonId: activeVideoId,
+          eventType: 'tab_switch',
+          durationSeconds: 0,
+          metadata: { reason },
+        });
+      }
+    };
     const onVisibilityChange = () => {
       if (document.hidden) {
-        flushVideoSnapshot({ keepalive: true });
+        handleTabInterruption('visibilitychange');
+      } else {
+        tabInterruptionActiveRef.current = false;
       }
+    };
+    const onWindowBlur = () => {
+      handleTabInterruption('window_blur');
+    };
+    const onWindowFocus = () => {
+      tabInterruptionActiveRef.current = false;
     };
     const onPageHide = () => {
       flushVideoSnapshot({ keepalive: true });
@@ -514,18 +559,32 @@ export default function PlaylistTheater({
       setProgressMap(getStudentLessonProgress(effectiveStudentId));
       setVideoSyncStatus('synced');
     };
+    const onKeyUp = (e) => {
+      if (e.key === 'PrintScreen') {
+        setSecurityWarningNotice(
+          'Screenshot key detected. OS-level screenshots, external recording devices, and some browser capture methods cannot be completely prevented.'
+        );
+        setTimeout(() => setSecurityWarningNotice(''), 5000);
+      }
+    };
     document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('blur', onWindowBlur);
+    window.addEventListener('focus', onWindowFocus);
     window.addEventListener('pagehide', onPageHide);
     window.addEventListener('beforeunload', onPageHide);
     window.addEventListener('online', onOnline);
+    window.addEventListener('keyup', onKeyUp);
     return () => {
       flushVideoSnapshot({ keepalive: true });
       document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('blur', onWindowBlur);
+      window.removeEventListener('focus', onWindowFocus);
       window.removeEventListener('pagehide', onPageHide);
       window.removeEventListener('beforeunload', onPageHide);
       window.removeEventListener('online', onOnline);
+      window.removeEventListener('keyup', onKeyUp);
     };
-  }, [isPreviewMode, effectiveStudentId, flushVideoSnapshot]);
+  }, [isStudentRestricted, effectiveStudentId, activeCourseId, activeVideoId, isPlaying, flushVideoSnapshot]);
 
   useEffect(() => {
     const el = videoElRef.current;
@@ -604,7 +663,7 @@ export default function PlaylistTheater({
           return;
         }
       }
-      if (!isPreviewMode && (e.ctrlKey || e.metaKey) && String(e.key || '').toLowerCase() === 's') {
+      if (isStudentRestricted && (e.ctrlKey || e.metaKey) && String(e.key || '').toLowerCase() === 's') {
         e.preventDefault();
         return;
       }
@@ -726,11 +785,97 @@ export default function PlaylistTheater({
     return () => window.removeEventListener('cognira-pdf-progress-updated', onPdfProgress);
   }, [effectiveStudentId]);
 
+  const getLessonAvailability = (item, chunks = []) => {
+    const primaryDoc = item?.primary_document || item?.primaryDocument || null;
+    const videoUrl = String(item?.video_url || item?.embedUrl || '').trim();
+    const hasVideoAsset =
+      Array.isArray(item?.assets) &&
+      item.assets.some(
+        (a) => a?.type === 'video' && String(a?.url || a?.dataUrl || '').trim().length > 0
+      );
+    const hasVideo = item?.content_type !== 'document' && (Boolean(videoUrl) || hasVideoAsset);
+
+    const hasPrimaryDoc = Boolean(
+      primaryDoc &&
+        (primaryDoc.dataUrl ||
+          primaryDoc.url ||
+          (Array.isArray(primaryDoc.pages) && primaryDoc.pages.length > 0) ||
+          (Array.isArray(primaryDoc.slides) && primaryDoc.slides.length > 0) ||
+          String(primaryDoc.text || '').trim().length > 0)
+    );
+    const hasAttachedPdf = Boolean(
+      String(item?.attached_pdf_id || '').trim() ||
+        (Array.isArray(item?.attachedPdfs) && item.attachedPdfs.length > 0)
+    );
+    const hasDocAssets =
+      Array.isArray(item?.assets) &&
+      item.assets.some(
+        (a) =>
+          ['pdf', 'ppt', 'docx'].includes(a?.type) &&
+          (a?.dataUrl || a?.url || (Array.isArray(a?.slides) && a.slides.length > 0))
+      );
+    const hasDocument =
+      hasPrimaryDoc || hasAttachedPdf || (Array.isArray(chunks) && chunks.length > 0) || hasDocAssets;
+
+    const mcqs =
+      Array.isArray(item?.mcqBank) && item.mcqBank.length > 0
+        ? item.mcqBank
+        : Array.isArray(item?.cached_mcqs) && item.cached_mcqs.length > 0
+        ? item.cached_mcqs
+        : [];
+    const hasQuiz = mcqs.length > 0 || Boolean(String(item?.quizTitle || '').trim());
+
+    return {
+      hasVideo,
+      hasDocument,
+      hasQuiz,
+      isReadingOnly: !hasVideo && hasDocument,
+    };
+  };
+
   const openPdfReaderForItem = async (item) => {
     if (!item) return;
     const itemId = item.id || item._id;
     if (subModuleLocksById[itemId]?.isLocked) return;
     setActiveItemId(itemId);
+
+    const primaryDoc = item.primary_document || item.primaryDocument;
+    if (primaryDoc) {
+      const docType = primaryDoc.type || 'pdf';
+      const slidesList =
+        Array.isArray(primaryDoc.slides) && primaryDoc.slides.length > 0
+          ? primaryDoc.slides
+          : Array.isArray(primaryDoc.pages) && primaryDoc.pages.length > 0
+          ? primaryDoc.pages.map((p, idx) => ({
+              slideNumber: p.pageNumber || idx + 1,
+              title: p.headings?.[0] || `${primaryDoc.title || item.title} — Page ${p.pageNumber || idx + 1}`,
+              body: p.text || '',
+            }))
+          : [{ slideNumber: 1, title: primaryDoc.title || item.title, body: primaryDoc.text || 'Read-only in-app document.' }];
+      const pagesList =
+        Array.isArray(primaryDoc.pages) && primaryDoc.pages.length > 0
+          ? primaryDoc.pages.map((p, idx) => ({
+              pageNumber: p.pageNumber || idx + 1,
+              text: p.text || '',
+            }))
+          : slidesList.map((s, idx) => ({
+              pageNumber: s.slideNumber || idx + 1,
+              text: s.body || '',
+            }));
+      setPdfSession({
+        pdfId: primaryDoc.id || `doc-${itemId}`,
+        title: primaryDoc.title || item.title || 'Reference Document',
+        assetType: docType,
+        pdfUrl: docType === 'pdf' ? primaryDoc.dataUrl || primaryDoc.url || '' : '',
+        slides: slidesList,
+        downloadUrl: primaryDoc.dataUrl || primaryDoc.url || '',
+        pages: pagesList,
+      });
+      setPdfCurrentPage(1);
+      setViewMode('pdf');
+      return;
+    }
+
     const chunks = itemChunks.filter((c) => c.playlist_item_id === itemId);
     const preferredPdfId =
       chunks[0]?.document_id ||
@@ -1340,47 +1485,26 @@ export default function PlaylistTheater({
           >
             <div className="rounded-3xl overflow-hidden bg-slate-950 border border-slate-800 shadow-xl relative">
               {activeItem?.content_type === 'document' && activeItem?.primary_document ? (
-                <div className="aspect-video bg-slate-950 flex flex-col items-center justify-center p-6 text-center space-y-4">
-                  <div className="p-3.5 rounded-2xl bg-indigo-500/15 text-indigo-400">
-                    <FileText className="w-8 h-8" />
-                  </div>
-                  <div className="space-y-1 max-w-md">
-                    <p className="text-[11px] font-bold uppercase tracking-wider text-amber-400">
-                      Primary Lesson Document ({String(activeItem.primary_document.type || 'PDF').toUpperCase()})
-                    </p>
-                    <h3 className="text-base font-extrabold text-slate-100">
-                      {activeItem.primary_document.title || activeItem.title}
-                    </h3>
-                    <p className="text-xs text-slate-400">
-                      Open in the read-only in-app viewer to track completion progress.
-                    </p>
+                <div className="p-6 bg-amber-50/80 dark:bg-slate-900/90 border border-amber-500/25 rounded-2xl flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
+                  <div className="flex items-start gap-3">
+                    <div className="p-2.5 rounded-xl bg-amber-500/15 text-amber-600 dark:text-amber-400 shrink-0">
+                      <BookOpen className="w-5 h-5" />
+                    </div>
+                    <div className="space-y-1">
+                      <span className="inline-block px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30 text-[10px] font-bold uppercase tracking-wider">
+                        Reading Only • {String(activeItem.primary_document.type || 'PDF').toUpperCase()}
+                      </span>
+                      <h3 className="text-sm font-extrabold text-slate-900 dark:text-slate-100">
+                        {activeItem.primary_document.title || activeItem.title}
+                      </h3>
+                    </div>
                   </div>
                   <button
                     type="button"
-                    onClick={() => {
-                      const doc = activeItem.primary_document;
-                      const slidesList =
-                        Array.isArray(doc.slides) && doc.slides.length > 0
-                          ? doc.slides
-                          : [{ slideNumber: 1, title: doc.title || activeItem.title, body: 'Read-only in-app document.' }];
-                      setPdfSession({
-                        pdfId: doc.id || `doc-${activeVideoId}`,
-                        title: doc.title || activeItem.title,
-                        assetType: doc.type || 'pdf',
-                        pdfUrl: doc.type === 'pdf' ? doc.dataUrl || '' : '',
-                        slides: slidesList,
-                        downloadUrl: doc.dataUrl || '',
-                        pages: slidesList.map((s, idx) => ({
-                          pageNumber: s.slideNumber || idx + 1,
-                          text: s.body || '',
-                        })),
-                      });
-                      setPdfCurrentPage(1);
-                      setViewMode('pdf');
-                    }}
-                    className="px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold cursor-pointer"
+                    onClick={() => openPdfReaderForItem(activeItem)}
+                    className="px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-500 text-white text-xs font-bold cursor-pointer shrink-0"
                   >
-                    Open Read-Only Document Viewer
+                    Open Document Reader
                   </button>
                 </div>
               ) : embed.type === 'iframe' ? (
@@ -1472,7 +1596,10 @@ export default function PlaylistTheater({
                         el.playbackRate = allowedSpeed;
                       }
                     }}
-                    onPlay={() => setIsPlaying(true)}
+                    onPlay={() => {
+                      setIsPlaying(true);
+                      setInactivePauseNotice('');
+                    }}
                     onPause={(e) => {
                       setIsPlaying(false);
                       const el = e.currentTarget;
@@ -1522,6 +1649,12 @@ export default function PlaylistTheater({
                         duration: dur,
                       };
                       setCurrentTime(pos);
+                      if (
+                        isStudentRestricted &&
+                        (document.hidden || el.paused || !isPlaying)
+                      ) {
+                        return;
+                      }
                       if (!isPreviewMode && activeVideoId) {
                         const nowMs = Date.now();
                         const shouldSync = nowMs - lastPeriodicSyncRef.current >= 15000;
@@ -1592,6 +1725,60 @@ export default function PlaylistTheater({
                       />
                     )}
                   </video>
+                  {isStudentRestricted && (
+                    <div
+                      aria-hidden="true"
+                      className="pointer-events-none select-none absolute top-3 right-3 px-2.5 py-1 rounded-md bg-black/45 text-white/45 font-mono text-[11px] tracking-wide"
+                    >
+                      {resolvedStudentName} • {effectiveStudentId}
+                    </div>
+                  )}
+                  {isStudentRestricted && courseBranding.apply_to_content && (
+                    <div
+                      aria-hidden="true"
+                      style={{ opacity: courseBranding.opacity }}
+                      className={`pointer-events-none select-none absolute flex items-center gap-2 ${
+                        courseBranding.watermarkPosition === 'top-left'
+                          ? 'top-3 left-3'
+                          : courseBranding.watermarkPosition === 'top-right'
+                          ? 'top-11 right-3'
+                          : courseBranding.watermarkPosition === 'bottom-right'
+                          ? 'bottom-16 right-3'
+                          : 'inset-0 justify-center'
+                      }`}
+                    >
+                      {courseBranding.logoDataUrl && (
+                        <img
+                          src={courseBranding.logoDataUrl}
+                          alt=""
+                          className="h-10 object-contain"
+                        />
+                      )}
+                      {courseBranding.watermarkText && (
+                        <span className="font-mono font-extrabold text-sm text-white">
+                          {courseBranding.watermarkText}
+                        </span>
+                      )}
+                    </div>
+                  )}
+                  {inactivePauseNotice && (
+                    <div
+                      data-testid="tab-inactive-pause-banner"
+                      className="px-4 py-2 bg-amber-500/15 border-t border-amber-500/30 text-amber-200 text-xs font-bold flex items-center justify-between gap-2"
+                    >
+                      <span>{inactivePauseNotice} — Click Play to resume manually.</span>
+                      {tabSwitchCount > 0 && (
+                        <span className="font-mono text-[11px] text-amber-300">
+                          Tab Switches: {tabSwitchCount}
+                        </span>
+                      )}
+                    </div>
+                  )}
+                  {securityWarningNotice && (
+                    <div className="px-4 py-2 bg-rose-500/15 border-t border-rose-500/30 text-rose-200 text-[11px] font-semibold">
+                      {securityWarningNotice}
+                    </div>
+                  )}
                   <div className="px-4 py-3 bg-slate-950/95 border-t border-slate-800 space-y-2.5 text-xs">
                     <div
                       aria-label="Locked playback progress"
@@ -1698,6 +1885,11 @@ export default function PlaylistTheater({
                         )}
                       </div>
                     </div>
+                    {isStudentRestricted && (
+                      <p className="text-[10px] text-slate-400">
+                        Protected player: OS-level screenshots, external recording devices, and some browser capture methods cannot be completely prevented.
+                      </p>
+                    )}
                   </div>
                 </div>
               ) : (
@@ -2348,19 +2540,43 @@ export default function PlaylistTheater({
                               const isExpanded = !subLock.isLocked && expandedItemId === itemId;
                               const lp = progressMap[itemId] || {};
                               const chunks = itemChunks.filter((c) => c.playlist_item_id === itemId);
+                              const primaryDoc = item.primary_document || item.primaryDocument || null;
                               const pdfId =
+                                primaryDoc?.id ||
+                                item.attached_pdf_id ||
                                 chunks[0]?.document_id ||
                                 materials[0]?._id ||
                                 materials[0]?.id ||
                                 `pdf-${itemId}`;
                               const pdfProg = pdfProgressById[pdfId];
-                              const totalPdfPages =
-                                pdfProg?.totalPages ||
-                                Math.max(chunks.length, materials[0]?.pageCount || 4, 3);
-                              const readPdfPages = pdfProg?.readPages?.length || 0;
+                              const totalPdfPages = Math.max(
+                                1,
+                                Number(
+                                  pdfProg?.totalPages ||
+                                    primaryDoc?.pageCount ||
+                                    primaryDoc?.pages?.length ||
+                                    primaryDoc?.slides?.length ||
+                                    chunks.length ||
+                                    materials[0]?.pageCount ||
+                                    1
+                                )
+                              );
+                              const readPagesArr = Array.isArray(pdfProg?.readPages)
+                                ? pdfProg.readPages.map(Number)
+                                : [];
+                              const readPdfPages = readPagesArr.length;
+                              const pdfDone =
+                                Boolean(lp.pdf_completed) ||
+                                (totalPdfPages > 0 &&
+                                  (readPagesArr.includes(totalPdfPages) || readPdfPages >= totalPdfPages));
+                              const pdfPct = pdfDone
+                                ? 100
+                                : Math.min(99, Math.round((readPdfPages / totalPdfPages) * 100));
                               const activeQuizDone = Boolean(lp.active_learning_completed);
                               const videoDone = Boolean(lp.video_completed);
                               const itemNotesCount = itemId === activeVideoId ? videoNotes.length : 0;
+                              const { hasVideo, hasDocument, hasQuiz, isReadingOnly } =
+                                getLessonAvailability(item, chunks);
 
                               return (
                                 <div
@@ -2369,6 +2585,8 @@ export default function PlaylistTheater({
                                   className={`rounded-xl border overflow-hidden transition-colors ${
                                     subLock.isLocked
                                       ? 'bg-slate-100/80 dark:bg-slate-900/50 border-rose-500/30 opacity-75'
+                                      : isReadingOnly
+                                      ? 'bg-amber-50/40 dark:bg-slate-950/80 border-amber-500/30'
                                       : 'bg-white dark:bg-slate-950/80 border-slate-200 dark:border-slate-800'
                                   }`}
                                 >
@@ -2385,6 +2603,9 @@ export default function PlaylistTheater({
                                       }
                                       setExpandedItemId(isExpanded ? '' : itemId);
                                       setActiveItemId(itemId);
+                                      if (isReadingOnly) {
+                                        openPdfReaderForItem(item);
+                                      }
                                     }}
                                     className={`w-full px-3 py-2.5 flex items-center justify-between gap-2 text-left ${
                                       subLock.isLocked
@@ -2393,23 +2614,34 @@ export default function PlaylistTheater({
                                     }`}
                                   >
                                     <span className="flex items-center gap-1.5 min-w-0">
-                                      {subLock.isLocked && (
+                                      {subLock.isLocked ? (
                                         <Lock className="w-3.5 h-3.5 text-rose-500 shrink-0" />
+                                      ) : isReadingOnly ? (
+                                        <BookOpen className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+                                      ) : (
+                                        <Video className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
                                       )}
                                       <span className="text-xs font-bold text-slate-900 dark:text-slate-100 truncate">
                                         {item.code ? `${item.code} ` : ''}
                                         {item.title}
                                       </span>
                                     </span>
-                                    {subLock.isLocked ? (
-                                      <span className="px-2 py-0.5 rounded-full bg-rose-500/10 text-[10px] font-bold text-rose-500 dark:text-rose-400 shrink-0">
-                                        Locked
-                                      </span>
-                                    ) : isExpanded ? (
-                                      <ChevronDown className="w-4 h-4 text-indigo-500 dark:text-indigo-400 shrink-0" />
-                                    ) : (
-                                      <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
-                                    )}
+                                    <span className="flex items-center gap-1.5 shrink-0">
+                                      {isReadingOnly && !subLock.isLocked && (
+                                        <span className="px-2 py-0.5 rounded-full bg-amber-500/15 text-[10px] font-bold text-amber-700 dark:text-amber-300 border border-amber-500/30">
+                                          Reading Only
+                                        </span>
+                                      )}
+                                      {subLock.isLocked ? (
+                                        <span className="px-2 py-0.5 rounded-full bg-rose-500/10 text-[10px] font-bold text-rose-500 dark:text-rose-400">
+                                          Locked
+                                        </span>
+                                      ) : isExpanded ? (
+                                        <ChevronDown className="w-4 h-4 text-indigo-500 dark:text-indigo-400" />
+                                      ) : (
+                                        <ChevronRight className="w-4 h-4 text-slate-400" />
+                                      )}
+                                    </span>
                                   </button>
 
                                   {subLock.isLocked && subLock.lockReason && (
@@ -2423,41 +2655,49 @@ export default function PlaylistTheater({
                                   )}
 
                                   {isExpanded && (
-                                    <div className="px-3 pb-3 pt-1 space-y-1.5 border-t border-slate-200 dark:border-slate-800/80 text-xs">
-                                      <button
-                                        type="button"
-                                        onClick={() => {
-                                          setActiveItemId(itemId);
-                                          setViewMode('lecture');
-                                        }}
-                                        className="w-full p-2 rounded-xl bg-slate-50 dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2 cursor-pointer"
-                                      >
-                                        <span className="flex items-center gap-2 text-slate-700 dark:text-slate-200 font-semibold">
-                                          <Video className="w-3.5 h-3.5 text-indigo-500 dark:text-indigo-400" />
-                                          <span>Lecture Video</span>
-                                        </span>
-                                        <span className="font-mono text-[11px] font-bold text-indigo-600 dark:text-indigo-400">
-                                          {Math.round(Number(lp?.watch_percentage ?? lp?.watched_pct ?? (videoDone ? 100 : 0)))}% • {itemNotesCount} Notes
-                                        </span>
-                                      </button>
+                                    <div className="px-3 pb-3 pt-1.5 space-y-1.5 border-t border-slate-200 dark:border-slate-800/80 text-xs">
+                                      {hasVideo && (
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            setActiveItemId(itemId);
+                                            setViewMode('lecture');
+                                          }}
+                                          className="w-full p-2 rounded-xl bg-indigo-50/70 dark:bg-slate-900 hover:bg-indigo-100/70 dark:hover:bg-slate-800 border border-indigo-200/70 dark:border-indigo-500/30 flex items-center justify-between gap-2 cursor-pointer"
+                                        >
+                                          <span className="flex items-center gap-2 text-slate-800 dark:text-slate-200 font-semibold">
+                                            <Video className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />
+                                            <span>Lecture Video</span>
+                                          </span>
+                                          <span className="font-mono text-[11px] font-bold text-indigo-600 dark:text-indigo-400">
+                                            {Math.round(Number(lp?.watch_percentage ?? lp?.watched_pct ?? (videoDone ? 100 : 0)))}% • {itemNotesCount} Notes
+                                          </span>
+                                        </button>
+                                      )}
 
-                                      <button
-                                        type="button"
-                                        aria-label="Read PDF / Ref PDF"
-                                        onClick={() => openPdfReaderForItem(item)}
-                                        className="w-full p-2 rounded-xl bg-slate-50 dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2 cursor-pointer"
-                                      >
-                                        <span className="flex items-center gap-2 text-slate-700 dark:text-slate-200 font-semibold">
-                                          <BookOpen className="w-3.5 h-3.5 text-amber-500 dark:text-amber-400" />
-                                          <span>Read PDF</span>
-                                        </span>
-                                        <span className="font-mono text-[11px] font-bold text-amber-600 dark:text-amber-300">
-                                          {readPdfPages} / {totalPdfPages} Pages Read
-                                        </span>
-                                      </button>
+                                      {hasDocument && (
+                                        <button
+                                          type="button"
+                                          aria-label="Read PDF / Ref PDF"
+                                          onClick={() => openPdfReaderForItem(item)}
+                                          className="w-full p-2 rounded-xl bg-amber-50/70 dark:bg-slate-900 hover:bg-amber-100/70 dark:hover:bg-slate-800 border border-amber-200/70 dark:border-amber-500/30 flex items-center justify-between gap-2 cursor-pointer"
+                                        >
+                                          <span className="flex items-center gap-2 text-slate-800 dark:text-slate-200 font-semibold">
+                                            <BookOpen className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
+                                            <span>
+                                              {item.primary_document
+                                                ? `Read ${String(item.primary_document.type || 'PDF').toUpperCase()}`
+                                                : 'Read PDF'}
+                                            </span>
+                                          </span>
+                                          <span className="font-mono text-[11px] font-bold text-amber-700 dark:text-amber-300">
+                                            {pdfPct}% • {readPdfPages}/{totalPdfPages} Pages
+                                          </span>
+                                        </button>
+                                      )}
 
                                       {(item.assets || [])
-                                        .filter((a) => a.type === 'ppt' || a.type === 'docx')
+                                        .filter((a) => ['pdf', 'ppt', 'docx'].includes(a.type) && (a.dataUrl || a.url || (a.slides && a.slides.length > 0)))
                                         .map((docAsset) => (
                                           <button
                                             key={docAsset.id}
@@ -2471,6 +2711,7 @@ export default function PlaylistTheater({
                                                 pdfId: docAsset.id,
                                                 title: docAsset.title || docAsset.fileName || 'Document',
                                                 assetType: docAsset.type,
+                                                pdfUrl: docAsset.type === 'pdf' ? docAsset.dataUrl || docAsset.url || '' : '',
                                                 slides: slidesList,
                                                 downloadUrl: docAsset.dataUrl || docAsset.url || '',
                                                 pages: slidesList.map((s, idx) => ({
@@ -2481,36 +2722,38 @@ export default function PlaylistTheater({
                                               setPdfCurrentPage(1);
                                               setViewMode('pdf');
                                             }}
-                                            className="w-full p-2 rounded-xl bg-slate-50 dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2 cursor-pointer"
+                                            className="w-full p-2 rounded-xl bg-amber-50/70 dark:bg-slate-900 hover:bg-amber-100/70 dark:hover:bg-slate-800 border border-amber-200/70 dark:border-amber-500/30 flex items-center justify-between gap-2 cursor-pointer"
                                           >
-                                            <span className="flex items-center gap-2 text-slate-700 dark:text-slate-200 font-semibold">
-                                              <FileText className="w-3.5 h-3.5 text-indigo-500 dark:text-indigo-400" />
+                                            <span className="flex items-center gap-2 text-slate-800 dark:text-slate-200 font-semibold">
+                                              <FileText className="w-3.5 h-3.5 text-teal-600 dark:text-teal-400" />
                                               <span>View {docAsset.type.toUpperCase()} ({docAsset.title})</span>
                                             </span>
-                                            <span className="font-mono text-[11px] font-bold text-indigo-600 dark:text-indigo-400">
+                                            <span className="font-mono text-[11px] font-bold text-teal-700 dark:text-teal-300">
                                               Read-Only
                                             </span>
                                           </button>
                                         ))}
 
-                                      <button
-                                        type="button"
-                                        aria-label="Take a Quiz / Related Test"
-                                        onClick={() => handleOpenQuiz(item)}
-                                        className="w-full p-2 rounded-xl bg-slate-50 dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2 cursor-pointer"
-                                      >
-                                        <span className="flex items-center gap-2 text-slate-700 dark:text-slate-200 font-semibold">
-                                          <ClipboardCheck className="w-3.5 h-3.5 text-emerald-500 dark:text-emerald-400" />
-                                          <span>Take a Quiz</span>
-                                        </span>
-                                        <span
-                                          className={`text-[11px] font-bold ${
-                                            activeQuizDone ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400'
-                                          }`}
+                                      {hasQuiz && (
+                                        <button
+                                          type="button"
+                                          aria-label="Take a Quiz / Related Test"
+                                          onClick={() => handleOpenQuiz(item)}
+                                          className="w-full p-2 rounded-xl bg-slate-50 dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2 cursor-pointer"
                                         >
-                                          {activeQuizDone ? 'Mastered (>60%)' : 'Pending'}
-                                        </span>
-                                      </button>
+                                          <span className="flex items-center gap-2 text-slate-700 dark:text-slate-200 font-semibold">
+                                            <ClipboardCheck className="w-3.5 h-3.5 text-emerald-500 dark:text-emerald-400" />
+                                            <span>Take a Quiz</span>
+                                          </span>
+                                          <span
+                                            className={`text-[11px] font-bold ${
+                                              activeQuizDone ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400'
+                                            }`}
+                                          >
+                                            {activeQuizDone ? 'Mastered (>60%)' : 'Pending'}
+                                          </span>
+                                        </button>
+                                      )}
                                     </div>
                                   )}
                                 </div>

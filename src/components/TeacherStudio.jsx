@@ -1952,6 +1952,7 @@ export default function TeacherStudio({
                 >
                   <option value="">All Event Types</option>
                   <option value="video_watch">Video Watch</option>
+                  <option value="tab_switch">Tab Switch</option>
                   <option value="quiz_submit">Quiz Submit</option>
                   <option value="assignment_submit">Assignment Submit</option>
                   <option value="pdf_read">PDF Read</option>

@@ -22,6 +22,7 @@ CREATE TABLE IF NOT EXISTS courses (
   required_completion_percentage INTEGER NOT NULL DEFAULT 100 CHECK (required_completion_percentage BETWEEN 0 AND 100),
   lock_answers BOOLEAN NOT NULL DEFAULT TRUE,
   score_bands JSONB NOT NULL DEFAULT '[]'::jsonb,
+  branding_config JSONB NOT NULL DEFAULT '{}'::jsonb,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -200,6 +201,17 @@ CREATE TABLE IF NOT EXISTS activity_logs (
 CREATE INDEX IF NOT EXISTS idx_activity_logs_student_course ON activity_logs (student_id, course_id);
 CREATE INDEX IF NOT EXISTS idx_activity_logs_course_created ON activity_logs (course_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_assignment_subs_student_course ON assignment_submissions (student_id, course_id);
+
+CREATE TABLE IF NOT EXISTS certificate_issuances (
+  id TEXT PRIMARY KEY,
+  certificate_id TEXT UNIQUE NOT NULL,
+  student_id TEXT NOT NULL,
+  course_id TEXT NOT NULL,
+  student_name TEXT NOT NULL DEFAULT 'Student',
+  course_name TEXT NOT NULL DEFAULT 'Course',
+  issued_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (student_id, course_id)
+);
 
 -- Required composite & lookup indexes
 CREATE INDEX IF NOT EXISTS idx_enrollments_student_course ON enrollments (student_id, course_id);
