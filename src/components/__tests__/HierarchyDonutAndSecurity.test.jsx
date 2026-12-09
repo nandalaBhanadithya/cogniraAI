@@ -7,6 +7,7 @@ import '@testing-library/jest-dom';
 import {
   saveCourseMaterial,
   deleteDocumentCascade,
+  getDeletedDocumentIds,
   getCachedMaterials,
 } from '../../services/dbClient';
 import {
@@ -15,7 +16,9 @@ import {
   addPlaylistItem,
   assignPlaylistToStudents,
   normalizeCourseModules,
+  listTeacherPlaylists,
 } from '../../services/playlistClient';
+import { isSubModuleComplete } from '../../services/gatingEngine';
 import TeacherStudio from '../TeacherStudio';
 import PlaylistTheater from '../PlaylistTheater';
 import LecturePreviewModal from '../LecturePreviewModal';
@@ -25,6 +28,24 @@ import StudentPlaylistView from '../StudentPlaylistView';
 describe('Course-Scoped PDF Deletion, 2-Level Hierarchy, CompletionDonut & GDrive Popout Shield', () => {
   beforeEach(() => {
     localStorage.clear();
+  });
+
+  it('unlinks a document by its legacy ID without removing video, MCQs, or the lesson', async () => {
+    const { playlist } = await createPlaylist({ title: 'Attachment cleanup' });
+    const { item } = await addPlaylistItem({
+      playlistId: playlist.id,
+      title: 'Retained lesson',
+      videoUrl: 'https://example.test/lesson.mp4',
+      primary_document: { id: 'primary-id', docId: 'legacy-doc-id', type: 'pdf', text: 'Example' },
+      cached_mcqs: [{ question: 'Retain this question?' }],
+    });
+
+    await deleteDocumentCascade({ documentId: 'legacy-doc-id' });
+    const retained = listTeacherPlaylists().items.find((lesson) => lesson.id === item.id);
+    expect(retained.primary_document).toBeNull();
+    expect(retained.video_url).toBe(item.video_url);
+    expect(retained.cached_mcqs).toEqual(item.cached_mcqs);
+    expect(isSubModuleComplete({ id: 'empty-lesson', document_removed: true })).toBe(true);
   });
 
   it('deletes an uploaded PDF from TeacherStudio and removes it from shared storage and UI', async () => {
@@ -39,6 +60,7 @@ describe('Course-Scoped PDF Deletion, 2-Level Hierarchy, CompletionDonut & GDriv
     expect(getCachedMaterials().some((m) => m.id === 'mat-del-1')).toBe(true);
 
     render(<TeacherStudio userRole="teacher" />);
+    fireEvent.click(screen.getByRole('button', { name: 'Materials' }));
     fireEvent.click(screen.getByRole('button', { name: /Uploaded PDFs/i }));
     expect(screen.getByText('To Be Deleted PDF')).toBeInTheDocument();
 
@@ -48,18 +70,22 @@ describe('Course-Scoped PDF Deletion, 2-Level Hierarchy, CompletionDonut & GDriv
 
     // Confirm permanent deletion modal
     fireEvent.click(screen.getByRole('checkbox'));
-    const confirmInput = screen.getByPlaceholderText('To Be Deleted PDF');
-    fireEvent.change(confirmInput, { target: { value: 'To Be Deleted PDF' } });
-    fireEvent.click(screen.getByRole('button', { name: /Confirm Permanent Delete/i }));
+    const confirmInput = screen.getByRole('textbox', { name: /Type .* to confirm/i });
+    const confirm = screen.getByRole('button', { name: /Confirm Permanent Delete/i });
+    fireEvent.change(confirmInput, { target: { value: 'wrong.pdf' } });
+    expect(confirm).toBeDisabled();
+    fireEvent.change(confirmInput, { target: { value: '  TO BE DELETED PDF  ' } });
+    expect(confirm).toBeEnabled();
+    fireEvent.click(confirm);
 
     await waitFor(() => {
       expect(screen.queryByTestId('uploaded-pdf-card-mat-del-1')).not.toBeInTheDocument();
     });
     expect(getCachedMaterials().some((m) => m.id === 'mat-del-1')).toBe(false);
 
-    // Direct cascade sanity check for non-existent doc
-    const missingRes = await deleteDocumentCascade({ documentId: 'mat-del-1', userRole: 'teacher' });
-    expect(missingRes.status).toBe(404);
+    expect(getDeletedDocumentIds().has('mat-del-1')).toBe(true);
+    const retry = await deleteDocumentCascade({ documentId: 'mat-del-1', userRole: 'teacher' });
+    expect(retry.status).toBe('deleted');
   });
 
   it('supports 2-level Main Module Folder -> Sub-Lecture hierarchy in playlistClient, TeacherStudio, and PlaylistTheater', async () => {

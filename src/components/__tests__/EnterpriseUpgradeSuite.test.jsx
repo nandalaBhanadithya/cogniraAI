@@ -256,9 +256,16 @@ describe('3. Dynamic Quiz Scaling, 4-Attempt Cap, QuizAnalytics & Positive-Only 
 
     // 4-attempt cap
     const qKey = 'course-x::lec-1';
-    for (let i = 0; i < MAX_QUIZ_ATTEMPTS; i++) {
-      expect(canAttemptQuiz('stu-cap', qKey)).toBe(true);
-      incrementQuizAttempt('stu-cap', qKey);
+    const clock = vi.spyOn(Date, 'now');
+    const now = Date.now();
+    try {
+      for (let i = 0; i < MAX_QUIZ_ATTEMPTS; i++) {
+        clock.mockReturnValue(now - (MAX_QUIZ_ATTEMPTS - 1 - i) * 3_600_000);
+        expect(canAttemptQuiz('stu-cap', qKey)).toBe(true);
+        incrementQuizAttempt('stu-cap', qKey);
+      }
+    } finally {
+      clock.mockRestore();
     }
     expect(getQuizAttemptsUsed('stu-cap', qKey)).toBe(4);
     expect(canAttemptQuiz('stu-cap', qKey)).toBe(false);

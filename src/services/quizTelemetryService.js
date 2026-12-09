@@ -24,6 +24,7 @@ export async function recordQuizAttempt({
   questions = [],
   answers = {},
   telemetry = {},
+  review = {},
   isPreviewMode = false,
 }) {
   const cleanTopic = sanitizeStudyText(topicTitle) || 'Topic Assessment';
@@ -91,6 +92,7 @@ export async function recordQuizAttempt({
     scorePct,
     aiDiagnosis,
     weakTopics,
+    review: { ...review, title: cleanTopic },
   });
 
   // 2. Update Course Theater lesson progress

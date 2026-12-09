@@ -1,7 +1,7 @@
 // src/components/AssignmentBuilderModal.jsx
 import React, { useState } from 'react';
 import { X, Plus, Trash2, ClipboardCheck } from 'lucide-react';
-import { createPracticalAssignment } from '../services/practicalAssignmentService';
+import { createPracticalAssignment, updatePracticalAssignment } from '../services/practicalAssignmentService';
 
 const DEFAULT_RUBRIC = [
   { id: 'c-1', criterion: 'Correctness & Functionality', description: 'Meets all functional requirements and edge cases', maxPoints: 40 },
@@ -16,16 +16,25 @@ export default function AssignmentBuilderModal({
   moduleId,
   moduleTitle = 'Module',
   onCreated,
+  assignment,
 }) {
-  const [title, setTitle] = useState('');
-  const [prompt, setPrompt] = useState('');
-  const [submissionMode, setSubmissionMode] = useState('github_url');
-  const [dueDate, setDueDate] = useState('');
-  const [passingScore, setPassingScore] = useState(60);
-  const [attachmentName, setAttachmentName] = useState('');
-  const [attachmentDataOrUrl, setAttachmentDataOrUrl] = useState('');
-  const [rubric, setRubric] = useState(DEFAULT_RUBRIC);
+  const [title, setTitle] = useState(assignment?.title || '');
+  const [prompt, setPrompt] = useState(assignment?.prompt || '');
+  const [submissionMode, setSubmissionMode] = useState(assignment?.submissionMode || 'github_url');
+  const [dueAt, setDueAt] = useState(() => {
+    const date = new Date(assignment?.due_at || assignment?.dueDate || '');
+    return Number.isFinite(date.getTime())
+      ? new Date(date.getTime() - date.getTimezoneOffset() * 60_000).toISOString().slice(0, 16)
+      : '';
+  });
+  const [dueInHours, setDueInHours] = useState(null);
+  const [deadlineEdited, setDeadlineEdited] = useState(false);
+  const [passingScore, setPassingScore] = useState(assignment?.passingScore ?? 60);
+  const [attachmentName, setAttachmentName] = useState(assignment?.attachmentName || '');
+  const [attachmentDataOrUrl, setAttachmentDataOrUrl] = useState(assignment?.attachmentDataOrUrl || '');
+  const [rubric, setRubric] = useState(assignment?.rubric?.length ? assignment.rubric : DEFAULT_RUBRIC);
   const [error, setError] = useState('');
+  const [saving, setSaving] = useState(false);
 
   if (!isOpen) return null;
 
@@ -47,26 +56,35 @@ export default function AssignmentBuilderModal({
     setRubric((prev) => prev.filter((_, i) => i !== idx));
   };
 
-  const handleSubmit = (e) => {
+  const handleSubmit = async (e) => {
     e.preventDefault();
+    if (saving) return;
     setError('');
-    const res = createPracticalAssignment({
+    const values = {
       courseId,
       moduleId,
       title,
       prompt,
       submissionMode,
-      dueDate,
+      due_at: dueAt,
+      dueInHours,
       passingScore,
       attachmentName,
       attachmentDataOrUrl,
       rubric,
-    });
+    };
+    const res = assignment
+      ? updatePracticalAssignment({ ...values, assignmentId: assignment.id,
+          ...(deadlineEdited ? { dueDate: '', due_at: dueInHours ? new Date(Date.now() + dueInHours * 3_600_000).toISOString() : dueAt } :
+            { due_at: undefined, dueInHours: undefined }) })
+      : createPracticalAssignment(values);
     if (!res.ok) {
       setError(res.error || 'Could not create assignment.');
       return;
     }
-    onCreated?.(res.assignment);
+    setSaving(true);
+    const remote = await res.sync;
+    onCreated?.(res.assignment, Boolean(remote?.ok));
     onClose?.();
   };
 
@@ -77,14 +95,14 @@ export default function AssignmentBuilderModal({
     >
       <form
         onSubmit={handleSubmit}
-        className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl max-w-2xl w-full max-h-[90vh] flex flex-col shadow-2xl overflow-hidden text-slate-900 dark:text-slate-100"
+        className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl max-w-2xl w-full max-h-[calc(100dvh-2rem)] flex flex-col shadow-2xl overflow-hidden text-slate-900 dark:text-slate-100"
       >
         <div className="px-6 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
           <div className="flex items-center gap-2">
             <ClipboardCheck className="w-5 h-5 text-indigo-600 dark:text-indigo-400" />
             <div>
-              <h2 className="text-base font-extrabold">Add Practical Assignment</h2>
-              <p className="text-xs text-slate-500 dark:text-slate-400">Module: {moduleTitle}</p>
+              <h2 className="text-base font-extrabold">{assignment ? 'Edit Practical Assignment' : 'Add Practical Assignment'}</h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400">{moduleId ? `Module ? ${moduleTitle}` : `Course ? ${moduleTitle}`}</p>
             </div>
           </div>
           <button type="button" onClick={onClose} aria-label="Close assignment builder" className="p-1.5 text-slate-400 hover:text-slate-900 dark:hover:text-white cursor-pointer">
@@ -137,13 +155,29 @@ export default function AssignmentBuilderModal({
               </select>
             </div>
             <div>
-              <label className="block font-bold mb-1">Due Date (Optional)</label>
+              <label htmlFor="assignment-due-at" className="block font-bold mb-1">Due Date and Time (Optional)</label>
               <input
-                type="date"
-                value={dueDate}
-                onChange={(e) => setDueDate(e.target.value)}
+                id="assignment-due-at"
+                type="datetime-local"
+                value={dueAt}
+                onChange={(e) => { setDueAt(e.target.value); setDueInHours(null); setDeadlineEdited(true); }}
                 className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800"
               />
+              <div className="mt-2 flex flex-wrap gap-2">
+                {[24, 72].map((hours) => (
+                  <button key={hours} type="button" aria-pressed={dueInHours === hours}
+                    className="rounded-lg border border-indigo-300 px-2.5 py-1 font-bold text-indigo-700 aria-pressed:bg-indigo-100 dark:border-indigo-700 dark:text-indigo-300 dark:aria-pressed:bg-indigo-950"
+                    onClick={() => {
+                      const preview = new Date(Date.now() + hours * 3_600_000);
+                      setDueAt(new Date(preview.getTime() - preview.getTimezoneOffset() * 60_000).toISOString().slice(0, 16));
+                      setDueInHours(hours);
+                      setDeadlineEdited(true);
+                    }}>
+                    +{hours}h
+                  </button>
+                ))}
+              </div>
+              {dueInHours && <p className="mt-1 text-slate-500">Due {dueInHours} hours after saving.</p>}
             </div>
           </div>
 
@@ -258,8 +292,8 @@ export default function AssignmentBuilderModal({
           <button type="button" onClick={onClose} className="px-4 py-2 rounded-xl text-xs font-semibold text-slate-500 cursor-pointer">
             Cancel
           </button>
-          <button type="submit" className="px-5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold cursor-pointer">
-            Save Assignment
+          <button type="submit" disabled={saving} className="px-5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold cursor-pointer">
+            {saving ? 'Saving?' : 'Save Assignment'}
           </button>
         </div>
       </form>

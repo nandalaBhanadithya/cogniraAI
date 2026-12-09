@@ -252,32 +252,20 @@ test('7. Teacher-only RBAC rejects student upload and delete requests with 403 F
   assert.equal(deleteRes.status, 403);
 });
 
-test('8. Gemini AI gateway returns 503 when GEMINI_KEY_EXPIRES_AT is missing or expired', async () => {
+test('8. Gemini gateway requires an API key without requiring an expiration setting', async () => {
   const prevKey = process.env.GEMINI_API_KEY;
   const prevExp = process.env.GEMINI_KEY_EXPIRES_AT;
-
   try {
-    process.env.GEMINI_API_KEY = 'test-key-placeholder';
+    delete process.env.GEMINI_API_KEY;
     process.env.GEMINI_KEY_EXPIRES_AT = '2020-01-01T00:00:00Z';
-
-    const req = new Request('http://localhost/.netlify/functions/ai-gateway', {
+    const request = new Request('http://localhost/.netlify/functions/ai-gateway', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'x-nf-client-connection-ip': '127.0.0.99' },
       body: JSON.stringify({ action: 'admin_search', query: 'RAG workshop' }),
     });
-    const res = await aiGatewayHandler(req, {});
-    assert.equal(res.status, 503);
-    const body = await res.json();
-    assert.match(body.error, /6 hours.*expired/i);
-
-    delete process.env.GEMINI_KEY_EXPIRES_AT;
-    const reqMissing = new Request('http://localhost/.netlify/functions/ai-gateway', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-nf-client-connection-ip': '127.0.0.100' },
-      body: JSON.stringify({ action: 'admin_search', query: 'RAG workshop' }),
-    });
-    const resMissing = await aiGatewayHandler(reqMissing, {});
-    assert.equal(resMissing.status, 503);
+    const response = await aiGatewayHandler(request, {});
+    assert.equal(response.status, 503);
+    assert.match((await response.json()).error, /GEMINI_API_KEY is not configured/);
   } finally {
     if (prevKey !== undefined) process.env.GEMINI_API_KEY = prevKey;
     else delete process.env.GEMINI_API_KEY;

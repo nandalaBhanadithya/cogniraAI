@@ -1,5 +1,8 @@
+import { CertificateSignoffReview } from './AssessmentActivityReview';
+import { hydrateLearningReview } from '../services/learningReviewService';
+import { isCertificatePendingSignoff, isCertificateSigned } from '../services/gatingEngine';
 // src/components/AdminCertificateSettings.jsx
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Award,
   Sliders,
@@ -16,6 +19,8 @@ import {
 import {
   getCertificateTemplateConfig,
   saveCertificateTemplateConfig,
+  hydrateCertificateTemplates,
+  syncCertificateTemplate,
   listCertificates,
   issueCertificateIfEligible,
   revokeCertificate,
@@ -31,7 +36,7 @@ const FIELD_DEFS = [
   { key: 'courseName', label: 'Course Name', locked: true },
   { key: 'completionDate', label: 'Completion Date', locked: false },
   { key: 'certificateId', label: 'Certificate ID', locked: false },
-  { key: 'qrCode', label: 'QR Code for verification', locked: false },
+  { key: 'qrCode', label: 'Verification link', locked: false },
   { key: 'instructorName', label: 'Instructor Name', locked: false },
   { key: 'gradeScore', label: 'Grade / Score', locked: false },
   { key: 'courseDuration', label: 'Course Duration', locked: false },
@@ -39,11 +44,29 @@ const FIELD_DEFS = [
 
 export default function AdminCertificateSettings({ users = [], onNotify }) {
   const [template, setTemplate] = useState(() => getCertificateTemplateConfig('__default__'));
+  const [templateCourseId, setTemplateCourseId] = useState('__default__');
+  const [draft, setDraft] = useState(null);
+  const [templateError, setTemplateError] = useState('');
+  const [savingTemplate, setSavingTemplate] = useState(false);
+  useEffect(() => {
+    let active = true;
+    hydrateCertificateTemplates(templateCourseId).then(() => {
+      if (active) setTemplate(getCertificateTemplateConfig(templateCourseId));
+    });
+    return () => { active = false; };
+  }, [templateCourseId]);
+  const [uploading, setUploading] = useState(false);
   const [editingTemplate, setEditingTemplate] = useState(false);
   const [certs, setCerts] = useState(() => listCertificates());
   const [searchQuery, setSearchQuery] = useState('');
   const [courseFilter, setCourseFilter] = useState('all');
   const [previewCert, setPreviewCert] = useState(null);
+  const [reviewCert, setReviewCert] = useState(null);
+  useEffect(() => {
+    let active = true;
+    hydrateLearningReview().then(() => { if (active) setCerts(listCertificates()); });
+    return () => { active = false; };
+  }, []);
 
   // Manual Issue modal state
   const [manualOpen, setManualOpen] = useState(false);
@@ -56,9 +79,25 @@ export default function AdminCertificateSettings({ users = [], onNotify }) {
   const refreshCerts = () => setCerts(listCertificates());
 
   const updateTemplate = (patch) => {
-    const updated = saveCertificateTemplateConfig('__default__', patch);
-    setTemplate(updated);
-    onNotify?.('Certificate template settings saved.');
+    if (savingTemplate) return false;
+    try {
+      const updated = saveCertificateTemplateConfig(templateCourseId, patch);
+      setTemplate(updated);
+      setTemplateError('');
+      setSavingTemplate(true);
+      void syncCertificateTemplate(updated).then((result) => {
+        if (result?.ok) {
+          setTemplate(getCertificateTemplateConfig(templateCourseId));
+          onNotify?.('Certificate template saved to the database.');
+        } else {
+          setTemplateError(result?.error || 'Template saved in this browser. Database sync is unavailable.');
+        }
+      }).finally(() => setSavingTemplate(false));
+      return true;
+    } catch {
+      setTemplateError('Could not save the template. Browser storage may be full.');
+      return false;
+    }
   };
 
   const toggleField = (key) => {
@@ -80,16 +119,34 @@ export default function AdminCertificateSettings({ users = [], onNotify }) {
     });
   };
 
-  const handleStampFile = (e) => {
-    const file = e.target.files?.[0];
+  const uploadAsset = async (event, key) => {
+    const file = event.target.files?.[0];
+    event.target.value = '';
     if (!file) return;
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === 'string') {
-        updateTemplate({ stampUrl: reader.result });
-      }
-    };
-    reader.readAsDataURL(file);
+    if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type) || file.size > 5 * 1024 * 1024) {
+      setTemplateError('Choose a PNG, JPEG or WebP image up to 5 MB.');
+      return;
+    }
+    setUploading(true);
+    const url = URL.createObjectURL(file);
+    try {
+      const image = new Image();
+      image.src = url;
+      await image.decode();
+      const scale = Math.min(1, 500 / Math.max(image.naturalWidth, image.naturalHeight));
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.max(1, Math.round(image.naturalWidth * scale));
+      canvas.height = Math.max(1, Math.round(image.naturalHeight * scale));
+      canvas.getContext('2d').drawImage(image, 0, 0, canvas.width, canvas.height);
+      const dataUrl = canvas.toDataURL('image/webp', 0.88);
+      setDraft((current) => ({ ...current, [key]: dataUrl }));
+      setTemplateError('');
+    } catch {
+      setTemplateError('This image could not be opened. Choose another file.');
+    } finally {
+      URL.revokeObjectURL(url);
+      setUploading(false);
+    }
   };
 
   const handleManualIssueSubmit = async (e) => {
@@ -112,7 +169,7 @@ export default function AdminCertificateSettings({ users = [], onNotify }) {
     if (res.ok) {
       refreshCerts();
       setManualOpen(false);
-      onNotify?.(`Issued certificate ${res.certificate?.certificate_number} to ${stu.name}.`);
+      onNotify?.(`Requested certificate sign-off for ${stu.name}.`);
     }
   };
 
@@ -126,7 +183,6 @@ export default function AdminCertificateSettings({ users = [], onNotify }) {
     grade: '94%',
     course_duration: '12 hrs',
     accentTheme: template.accentTheme,
-    stampDataUrl: template.stampUrl,
   };
 
   const filteredCerts = certs.filter((c) => {
@@ -178,14 +234,38 @@ export default function AdminCertificateSettings({ users = [], onNotify }) {
             </h3>
             <button
               type="button"
-              onClick={() => setEditingTemplate((v) => !v)}
+              disabled={uploading}
+              onClick={() => {
+                setDraft(editingTemplate ? null : template);
+                setTemplateError('');
+                setEditingTemplate(!editingTemplate);
+              }}
               className="px-3 py-1 rounded-lg bg-indigo-500/10 hover:bg-indigo-500/20 text-indigo-600 dark:text-indigo-300 text-xs font-bold cursor-pointer"
             >
-              {editingTemplate ? 'Done Editing' : 'Edit Template'}
+              {editingTemplate ? 'Cancel Editing' : 'Edit Template'}
             </button>
           </div>
 
-          <A4CertificatePreview certificate={sampleCert} template={template} compact={true} />
+          <label className="block text-xs font-bold">
+            Certificate template
+            <select
+              value={templateCourseId}
+              disabled={editingTemplate || savingTemplate}
+              className="mt-1 w-full rounded-lg border border-slate-300 bg-transparent p-2 dark:border-slate-700"
+              onChange={(event) => {
+                setTemplateCourseId(event.target.value);
+                setTemplate(getCertificateTemplateConfig(event.target.value));
+                setTemplateError('');
+              }}
+            >
+              <option value="__default__">Default for all courses</option>
+              {courses.map((course) => (
+                <option key={course.id || course._id} value={course.id || course._id}>{course.title}</option>
+              ))}
+            </select>
+          </label>
+          <A4CertificatePreview certificate={sampleCert} template={draft || template} compact />
+          {templateError && <p role="alert" className="text-xs text-rose-600">{templateError}</p>}
 
           {editingTemplate && (
             <div className="p-3.5 rounded-2xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-3 text-xs">
@@ -196,9 +276,9 @@ export default function AdminCertificateSettings({ users = [], onNotify }) {
                     <button
                       key={theme}
                       type="button"
-                      onClick={() => updateTemplate({ accentTheme: theme })}
+                      onClick={() => setDraft({ ...draft, accentTheme: theme })}
                       className={`px-3 py-1 rounded-lg font-bold capitalize cursor-pointer ${
-                        template.accentTheme === theme
+                        draft.accentTheme === theme
                           ? 'bg-indigo-600 text-white'
                           : 'bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
                       }`}
@@ -213,8 +293,8 @@ export default function AdminCertificateSettings({ users = [], onNotify }) {
                 <span className="font-bold text-slate-700 dark:text-slate-300">Approval Mode</span>
                 <select
                   aria-label="Approval Mode"
-                  value={template.approvalMode}
-                  onChange={(e) => updateTemplate({ approvalMode: e.target.value })}
+                  value={draft.approvalMode}
+                  onChange={(e) => setDraft({ ...draft, approvalMode: e.target.value })}
                   className="px-2.5 py-1 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs font-semibold"
                 >
                   <option value="universal">Universal (Auto-Issue)</option>
@@ -222,11 +302,70 @@ export default function AdminCertificateSettings({ users = [], onNotify }) {
                 </select>
               </div>
 
-              <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs font-semibold cursor-pointer">
-                <UploadCloud className="w-3.5 h-3.5 text-indigo-500" />
-                <span>Upload Institutional Stamp</span>
-                <input type="file" accept="image/*" className="hidden" onChange={handleStampFile} />
+              {[
+                ['issuer', 'Issuer name'],
+                ['title', 'Certificate title'],
+                ['introduction', 'Text before learner name'],
+                ['completion', 'Text before course name'],
+                ['signatureLabel', 'Default signer role'],
+                ['signerName', 'Signer name override'],
+                ['signerRole', 'Signer role or organization'],
+              ].map(([key, label]) => (
+                <label key={key} className="block font-semibold">
+                  {label}
+                  <input
+                    value={draft.copy[key]}
+                    maxLength={key === 'title' ? 80 : 120}
+                    onChange={(event) => setDraft({ ...draft, copy: { ...draft.copy, [key]: event.target.value } })}
+                    className="mt-1 w-full rounded-lg border border-slate-300 bg-transparent p-2 dark:border-slate-700"
+                  />
+                </label>
+              ))}
+              <label className="block font-semibold">
+                Skills (comma-separated, up to six)
+                <input
+                  value={draft.skillsText ?? (draft.skills || []).join(', ')}
+                  maxLength={200}
+                  onChange={(event) => {
+                    const skillsText = event.target.value;
+                    const skills = skillsText.split(',').map((skill) => skill.trim().slice(0, 32)).filter(Boolean).slice(0, 6);
+                    setDraft({ ...draft, skillsText, skills });
+                  }}
+                  className="mt-1 w-full rounded-lg border border-slate-300 bg-transparent p-2 dark:border-slate-700"
+                />
               </label>
+              {[
+                ['logoUrl', 'Primary logo'],
+                ['secondaryLogoUrl', 'Secondary logo'],
+                ['signatureUrl', 'Signature image'],
+                ['stampUrl', 'Institutional stamp'],
+              ].map(([key, label]) => (
+                <div key={key} className="flex items-center gap-2">
+                  <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-300 px-3 py-2 font-semibold dark:border-slate-700">
+                    <UploadCloud className="w-3.5 h-3.5 text-indigo-500" />
+                    Upload {label}
+                    <input type="file" disabled={uploading} accept="image/png,image/jpeg,image/webp" className="sr-only"
+                      onChange={(event) => uploadAsset(event, key)} />
+                  </label>
+                  {draft[key] && (
+                    <button type="button" disabled={uploading} aria-label={`Remove ${label}`}
+                      className="rounded-lg px-2 py-1 text-rose-600" onClick={() => setDraft({ ...draft, [key]: '' })}>
+                      Remove
+                    </button>
+                  )}
+                </div>
+              ))}
+              <button type="button" disabled={uploading || savingTemplate || !draft.copy.title.trim()}
+                className="rounded-lg bg-indigo-600 px-3 py-2 font-bold text-white disabled:opacity-50"
+                onClick={() => {
+                  const { copy, logoUrl, secondaryLogoUrl, signatureUrl, stampUrl, accentTheme, approvalMode, skills } = draft;
+                  if (updateTemplate({ copy, logoUrl, secondaryLogoUrl, signatureUrl, stampUrl, accentTheme, approvalMode, skills })) {
+                    setDraft(null);
+                    setEditingTemplate(false);
+                  }
+                }}>
+                Save Template
+              </button>
             </div>
           )}
         </section>
@@ -389,14 +528,16 @@ export default function AdminCertificateSettings({ users = [], onNotify }) {
                           type="button"
                           onClick={() => setPreviewCert(cert)}
                           title="View"
+                          disabled={!isCertificateSigned(cert)}
                           className="p-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 cursor-pointer"
                         >
                           <Eye className="w-3.5 h-3.5 text-indigo-500" />
                         </button>
                         <button
                           type="button"
-                          onClick={() => downloadCertificatePdf(cert, template)}
+                          onClick={() => downloadCertificatePdf(cert)}
                           title="Download PDF"
+                          disabled={!isCertificateSigned(cert)}
                           className="p-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 cursor-pointer"
                         >
                           <Download className="w-3.5 h-3.5 text-emerald-500" />
@@ -404,24 +545,29 @@ export default function AdminCertificateSettings({ users = [], onNotify }) {
                         <button
                           type="button"
                           onClick={async () => {
-                            await reissueCertificate(cert.id);
+                            const result = await reissueCertificate(cert.id);
                             refreshCerts();
-                            onNotify?.(`Re-issued certificate for ${cert.student_name}.`);
+                            onNotify?.(result?.ok ? `Requested another sign-off for ${cert.student_name}.` : result?.error);
                           }}
                           title="Re-issue"
                           className="p-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 cursor-pointer"
                         >
                           <RefreshCw className="w-3.5 h-3.5 text-amber-500" />
                         </button>
+                        {isCertificatePendingSignoff(cert) && <button type="button"
+                          onClick={() => setReviewCert(cert)}
+                          className="rounded-lg bg-indigo-100 px-2 py-1 text-xs font-bold text-indigo-800">
+                          Review sign-off
+                        </button>}
                         {cert.status !== 'revoked' && (
                           <CrushDeleteButton
                             previewTitle={cert.certificate_number}
                             title="Revoke"
                             aria-label={`Revoke ${cert.certificate_number}`}
-                            onDelete={() => {
-                              revokeCertificate(cert.id);
+                            onDelete={async () => {
+                              const result = await revokeCertificate(cert.id);
                               refreshCerts();
-                              onNotify?.(`Revoked certificate ${cert.certificate_number}.`);
+                              onNotify?.(result?.error || `Revoked certificate ${cert.certificate_number}.`);
                             }}
                             className="p-1.5 rounded-lg bg-rose-500/10 hover:bg-rose-500/20 text-rose-500 cursor-pointer"
                           >
@@ -501,6 +647,12 @@ export default function AdminCertificateSettings({ users = [], onNotify }) {
           </form>
         </div>
       )}
+
+      {reviewCert && <section className="space-y-2 rounded-xl bg-slate-50 p-4 dark:bg-slate-900">
+        <button type="button" className="text-xs font-bold" onClick={() => setReviewCert(null)}>Close review</button>
+        <CertificateSignoffReview key={reviewCert.id} certificate={reviewCert} students={students} courses={courses}
+          onSigned={() => { setReviewCert(null); refreshCerts(); onNotify?.('Certificate signed and released.'); }} />
+      </section>}
 
       <CourseCompletionModal
         isOpen={Boolean(previewCert)}

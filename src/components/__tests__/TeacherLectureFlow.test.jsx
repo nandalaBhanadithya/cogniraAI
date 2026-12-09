@@ -1,7 +1,7 @@
 // src/components/__tests__/TeacherLectureFlow.test.jsx
 import React from 'react';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, fireEvent, waitFor, cleanup } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor, cleanup, within } from '@testing-library/react';
 import '@testing-library/jest-dom/vitest';
 
 import TeacherStudio from '../TeacherStudio';
@@ -23,10 +23,57 @@ afterEach(() => {
 });
 
 describe('Teacher Lecture Controls, Cached MCQ Pool & Student Preview', () => {
+  it('opens Doubt Inbox and switches course while managing another course', async () => {
+    vi.spyOn(assignmentService, 'listActiveStudents').mockResolvedValue([]);
+    vi.spyOn(assignmentService, 'listCourseAssignments').mockResolvedValue([]);
+    const { playlist: first } = await playlistClient.createPlaylist({ title: 'First doubt course' });
+    const { playlist: second } = await playlistClient.createPlaylist({ title: 'Second doubt course' });
+    render(<TeacherStudio userRole="teacher" />);
+
+    fireEvent.click((await screen.findAllByRole('button', { name: /Manage Course/i }))[0]);
+    fireEvent.click(screen.getByRole('button', { name: 'Doubt Inbox' }));
+    const coursePicker = screen.getByLabelText('Select course for Doubt Inbox');
+    const otherCourseId = coursePicker.value === first.id ? second.id : first.id;
+    fireEvent.change(coursePicker, { target: { value: otherCourseId } });
+    expect(coursePicker).toHaveValue(otherCourseId);
+  });
+
+  it('hides stock banks and publishes a real standalone quiz in a new module', async () => {
+    vi.spyOn(assignmentService, 'listActiveStudents').mockResolvedValue([]);
+    vi.spyOn(assignmentService, 'listCourseAssignments').mockResolvedValue([]);
+    const { playlist } = await playlistClient.createPlaylist({ title: 'Real quiz course' });
+    render(<TeacherStudio userRole="teacher" />);
+    fireEvent.click(screen.getByRole('button', { name: 'Materials' }));
+    fireEvent.click(screen.getByRole('button', { name: /Published Quiz Banks/ }));
+    expect(screen.getByText('No published quiz banks.')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Create quiz' }));
+    const dialog = within(screen.getByRole('dialog', { name: 'Create Standalone Quiz' }));
+    fireEvent.change(dialog.getByLabelText(/^Course$/), { target: { value: playlist.id } });
+    fireEvent.change(dialog.getByLabelText('New module title'), { target: { value: 'Practice unit' } });
+    fireEvent.change(dialog.getByLabelText('Sub-lecture title'), { target: { value: 'Practice quiz' } });
+    fireEvent.click(dialog.getByRole('button', { name: 'Continue' }));
+    fireEvent.click(dialog.getByRole('button', { name: '+ Add question' }));
+    fireEvent.change(dialog.getByLabelText('Question 1'), { target: { value: 'Which is a list?' } });
+    for (const [index, option] of ['Array', 'Clock', 'Door', 'Tree'].entries()) {
+      fireEvent.change(dialog.getByRole('textbox', { name: 'Option ' + (index + 1) }), { target: { value: option } });
+    }
+    fireEvent.click(dialog.getByRole('button', { name: 'Continue' }));
+    fireEvent.click(dialog.getByRole('button', { name: 'Publish' }));
+    await screen.findByRole('heading', { name: 'Practice quiz' });
+    const stored = playlistClient.listTeacherPlaylists();
+    const module = stored.modules.find((entry) => entry.title === 'Practice unit' && entry.playlistId === playlist.id);
+    expect(stored.items.find((entry) => entry.title === 'Practice quiz')).toMatchObject({
+      moduleId: module.id, kind: 'quiz', cached_mcqs: [expect.objectContaining({ question: 'Which is a list?' })],
+    });
+  });
+
   it('renders Preview and Edit & Notes controls alongside clickable MCQ count badge on lecture rows', async () => {
     vi.spyOn(assignmentService, 'listActiveStudents').mockResolvedValue([]);
     vi.spyOn(assignmentService, 'listCourseAssignments').mockResolvedValue([]);
 
+    const { playlist } = await playlistClient.createPlaylist({ title: 'Preview controls' });
+    await playlistClient.addPlaylistItem({ playlistId: playlist.id, title: 'Real preview lesson',
+      videoUrl: 'https://example.com/preview.mp4', cached_mcqs: [{ question: 'Preview?', options: ['Yes', 'No'], correct_index: 0 }] });
     render(<TeacherStudio userRole="teacher" />);
 
     const manageBtns = await screen.findAllByRole('button', { name: /Manage Course/i });
@@ -148,7 +195,10 @@ describe('Teacher Lecture Controls, Cached MCQ Pool & Student Preview', () => {
     ).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: /Attached PDF \/ Notes/i }));
-    expect(screen.getByText(/Divide search interval in half\./i)).toBeInTheDocument();
+    const viewer = screen.getByTestId('pdf-reference-reader');
+    expect(within(viewer).getByText(/Divide search interval in half\./i)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Video & Notepad' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Transcript' })).toBeNull();
 
     fireEvent.click(screen.getByRole('button', { name: /6-MCQ Test Preview/i }));
     fireEvent.click(screen.getByRole('button', { name: /Finish & View Report/i }));
@@ -197,7 +247,8 @@ describe('Teacher Lecture Controls, Cached MCQ Pool & Student Preview', () => {
         initialTab="pdf"
       />
     );
-    expect(screen.getByText('AlgorithmsNotesForProfessionals')).toBeInTheDocument();
+    expect(within(screen.getByTestId('pdf-reference-reader')).getByRole('heading', { level: 1, name: 'AlgorithmsNotesForProfessionals' })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Inspect Full Extracted Pages' }));
     expect(screen.getByText(/Pages 7–11/i)).toBeInTheDocument();
     expect(screen.getByText(/Pages 12–14/i)).toBeInTheDocument();
   });
@@ -213,8 +264,9 @@ describe('Teacher Lecture Controls, Cached MCQ Pool & Student Preview', () => {
       pageCount: 5,
     });
     const mat = matRes.data;
-    const store = playlistClient.listTeacherPlaylists();
-    const lecId = store.items[0].id || store.items[0]._id;
+    const { playlist } = await playlistClient.createPlaylist({ title: 'Real PDF course' });
+    const { item } = await playlistClient.addPlaylistItem({ playlistId: playlist.id, title: 'Real PDF lesson' });
+    const lecId = item.id;
     await playlistClient.attachExistingPdfToLecture({ itemId: lecId, material: mat, userRole: 'teacher' });
 
     // Open Preview Modal by live lectureId
@@ -226,7 +278,7 @@ describe('Teacher Lecture Controls, Cached MCQ Pool & Student Preview', () => {
         initialTab="pdf"
       />
     );
-    expect(screen.getByText('AlgorithmsNotesForProfessionals')).toBeInTheDocument();
+    expect(within(screen.getByTestId('pdf-reference-reader')).getByRole('heading', { level: 1, name: 'AlgorithmsNotesForProfessionals' })).toBeInTheDocument();
 
     // Rename PDF inside Preview Mode
     const renameBtns = screen.getAllByRole('button', { name: /Rename PDF/i });
@@ -237,12 +289,13 @@ describe('Teacher Lecture Controls, Cached MCQ Pool & Student Preview', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Save Name' }));
 
     await waitFor(() => {
-      expect(screen.getByText('Algorithms & Data Structures')).toBeInTheDocument();
+      expect(within(screen.getByTestId('pdf-reference-reader')).getByRole('heading', { level: 1, name: 'Algorithms & Data Structures' })).toBeInTheDocument();
     });
 
     // Verify TeacherStudio Uploaded PDFs tab reflects the renamed PDF
     cleanup();
     render(<TeacherStudio userRole="teacher" />);
+    fireEvent.click(screen.getByRole('button', { name: 'Materials' }));
     fireEvent.click(await screen.findByRole('button', { name: /Uploaded PDFs/i }));
     await waitFor(() => {
       expect(screen.getByText('Algorithms & Data Structures')).toBeInTheDocument();

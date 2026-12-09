@@ -1,18 +1,23 @@
+import { documentIds, stripDocumentReferences } from '../utils/documentReferences.js';
+import { LEARNING_REVIEW_CHANGED, queueLearningActivitySync } from './learningReviewService.js';
+import { getStoredToken } from './authService.js';
 // src/services/playlistClient.js
-import { recordActivityEvent } from './streakEngine';
-import { stripQuizMetadata } from './quizEngine';
-import { executeAiAction } from './aiClient';
-import { enqueueOfflineMutation } from './offlineSyncQueue';
-import { resolveVideoLink } from '../utils/videoLinkResolver';
-import { apiFetch, buildApiUrl, getStudentAliasIds } from './apiClient';
+import { recordActivityEvent } from './streakEngine.js';
+import { stripQuizMetadata } from './quizEngine.js';
+import { executeAiAction } from './aiClient.js';
+import { enqueueOfflineMutation } from './offlineSyncQueue.js';
+import { resolveVideoLink } from '../utils/videoLinkResolver.js';
+import { apiFetch, buildApiUrl, getStudentAliasIds } from './apiClient.js';
 import {
   saveQuestionBank,
   getQuestionBank,
   deleteDocumentCascade,
+  getDeletedDocumentIds,
+  applySyncedDocumentDeletions,
   getCachedMaterials,
   saveFlashcards,
   buildTopicWiseFlashcardsFromQuestions,
-} from './dbClient';
+} from './dbClient.js';
 
 export { getStudentAliasIds };
 
@@ -52,6 +57,7 @@ export function getEmbedVideoUrl(rawUrl) {
     type: resolved.embedType,
     embedUrl: resolved.embedUrl,
     provider: resolved.provider,
+    videoId: resolved.videoId,
     providerLabel: resolved.providerLabel,
     thumbnailUrl: resolved.thumbnailUrl,
   };
@@ -286,35 +292,88 @@ function getInitialPlaylistStore() {
   };
 }
 
-function readPlaylistStore() {
+let inMemoryPlaylistStore = null;
+
+function stripOversizedDataUrls(store) {
+  if (!store || typeof store !== 'object') return store;
+  const trimDoc = (doc) => {
+    if (!doc || typeof doc !== 'object') return doc;
+    const next = { ...doc };
+    if (typeof next.dataUrl === 'string' && next.dataUrl.length > 180000) {
+      next.dataUrl = '';
+    }
+    return next;
+  };
+  return {
+    ...store,
+    items: (store.items || []).map((it) => ({
+      ...it,
+      ...(it.primary_document ? { primary_document: trimDoc(it.primary_document) } : {}),
+      ...(it.primaryDocument ? { primaryDocument: trimDoc(it.primaryDocument) } : {}),
+      ...(Array.isArray(it.assets) ? { assets: it.assets.map(trimDoc) } : {}),
+    })),
+  };
+}
+
+function readUnfilteredPlaylistStore() {
   try {
     const raw = safeGetStorage(PLAYLIST_STORAGE_KEY);
     if (!raw) {
       const seeded = getInitialPlaylistStore();
       safeSetStorage(PLAYLIST_STORAGE_KEY, JSON.stringify(seeded));
+      inMemoryPlaylistStore = seeded;
       return seeded;
     }
-    return JSON.parse(raw);
+    const parsed = JSON.parse(raw);
+    if (
+      inMemoryPlaylistStore &&
+      Array.isArray(inMemoryPlaylistStore.items) &&
+      Array.isArray(parsed?.items) &&
+      inMemoryPlaylistStore.items.length === parsed.items.length
+    ) {
+      return inMemoryPlaylistStore;
+    }
+    inMemoryPlaylistStore = parsed;
+    return parsed;
   } catch {
-    return getInitialPlaylistStore();
+    return inMemoryPlaylistStore || getInitialPlaylistStore();
   }
 }
 
+function readPlaylistStore() {
+  const store = readUnfilteredPlaylistStore();
+  const ids = getDeletedDocumentIds();
+  return ids.size ? stripDocumentReferences(store, ids) : store;
+}
+
 function writePlaylistStore(store, { emitEvent = true } = {}) {
-  safeSetStorage(PLAYLIST_STORAGE_KEY, JSON.stringify(store));
+  inMemoryPlaylistStore = store;
+  const serialized = JSON.stringify(store);
+  const payload =
+    serialized.length > 2500000
+      ? JSON.stringify(stripOversizedDataUrls(store))
+      : serialized;
+  const saved = safeSetStorage(PLAYLIST_STORAGE_KEY, payload);
+  if (!saved && payload === serialized) {
+    safeSetStorage(PLAYLIST_STORAGE_KEY, JSON.stringify(stripOversizedDataUrls(store)));
+  }
   if (emitEvent && typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
     window.dispatchEvent(new CustomEvent('cognira-playlist-updated'));
   }
 }
 
 async function postPlaylistApi(path, body, userRole = 'teacher') {
+  // The gateway accepts the canonical document field. Avoid transmitting its binary twice.
+  const payload = { ...body, userRole };
+  if (payload.primaryDocument === payload.primary_document) delete payload.primaryDocument;
   const data = await apiFetch(path, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
       'x-user-role': userRole,
+      ...(getStoredToken() ? { Authorization: `Bearer ${getStoredToken()}` } : {}),
     },
-    body: JSON.stringify({ ...body, userRole }),
+    body: JSON.stringify(payload),
   });
   if (data?.configured) return data;
   if (path !== '/api/playlists/sync') {
@@ -324,6 +383,7 @@ async function postPlaylistApi(path, body, userRole = 'teacher') {
       headers: {
         'Content-Type': 'application/json',
         'x-user-role': userRole,
+      ...(getStoredToken() ? { Authorization: `Bearer ${getStoredToken()}` } : {}),
       },
       body: JSON.stringify({ ...store, userRole }),
     });
@@ -409,6 +469,7 @@ export async function hydratePlaylistsFromCloud(studentId = null, { force = fals
       const query = studentId ? `?student_id=${encodeURIComponent(studentId)}` : '';
       const data = await apiFetch(`/api/playlists${query}`, { method: 'GET' });
       if (data?.configured && Array.isArray(data.playlists)) {
+        applySyncedDocumentDeletions(data.deletedDocumentIds);
         playlistHydrateCache.set(cacheKey, { ts: Date.now() });
         return mergeRemoteStoreIntoLocal(data);
       }
@@ -571,9 +632,10 @@ export function normalizeLectureRecord(rawItem, allItemChunks = [], materials = 
       : null,
     assets: Array.isArray(rawItem.assets) ? rawItem.assets : [],
     content_type: String(
-      rawItem.content_type || rawItem.contentType || (rawItem.primary_document ? 'document' : 'video')
+      rawItem.content_type || rawItem.contentType || (rawItem.kind === 'quiz' ? 'quiz' : rawItem.primary_document ? 'document' : 'video')
     ),
-    primary_document: rawItem.primary_document || rawItem.primaryDocument || null,
+    primary_document: rawItem.primary_document === undefined ? rawItem.primaryDocument || null : rawItem.primary_document,
+    primaryDocument: rawItem.primary_document === undefined ? rawItem.primaryDocument || null : rawItem.primary_document,
   };
 }
 
@@ -773,6 +835,7 @@ export function normalizeCourseModules(courseId, storeOverride = null) {
     if (!moduleMap.has(defaultId)) {
       moduleMap.set(defaultId, {
         id: defaultId,
+        synthetic: true,
         playlistId: canonicalCourseId,
         number: '1',
         title: 'Introduction',
@@ -848,7 +911,7 @@ export async function createMainModule({
   }
   if (!playlistId) return { error: 'Missing playlistId', status: 400 };
   const store = readPlaylistStore();
-  const existing = normalizeCourseModules(playlistId, store);
+  const existing = normalizeCourseModules(playlistId, store).filter((module) => !module.synthetic || module.lectures.length);
   const nextNum = String(number || existing.length + 1);
   const id = `mod_${playlistId}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
   const mod = {
@@ -951,8 +1014,8 @@ export async function createPlaylist({
   store.playlists = [playlist, ...(store.playlists || [])];
   writePlaylistStore(store);
 
-  await postPlaylistApi('/api/playlists', playlist, userRole);
-  return { playlist };
+  const remote = await postPlaylistApi('/api/playlists', playlist, userRole);
+  return { playlist, syncStatus: remote && !remote.error ? 'synced' : 'local' };
 }
 
 export async function addPlaylistItem({
@@ -971,6 +1034,8 @@ export async function addPlaylistItem({
   transcriptSegments = [],
   videoMetadata,
   selectedChunks = [],
+  cached_mcqs = [],
+  kind = null,
   content_type = 'video',
   primary_document = null,
   assets = [],
@@ -1024,7 +1089,9 @@ export async function addPlaylistItem({
     title: String(title || 'Untitled Lesson'),
     video_url: normalizedUrl,
     embedUrl: normalizedUrl,
-    providerType: providerType || resolved.providerLabel || resolved.provider || 'direct',
+    providerType:
+      providerType ||
+      (resolved.valid ? resolved.providerLabel : content_type === 'quiz' ? 'QUIZ' : content_type === 'document' ? 'DOCUMENT' : ''),
     thumbnailUrl: thumbnailUrl || resolved.thumbnailUrl || '',
     duration: duration || videoMetadata?.duration || '10:00',
     isFreePreview: Boolean(isFreePreview),
@@ -1039,13 +1106,14 @@ export async function addPlaylistItem({
       tags: [],
       duration: duration || '10:00',
     },
-    cached_mcqs: [],
+    cached_mcqs: Array.isArray(cached_mcqs) ? cached_mcqs : [],
+    ...(kind ? { kind } : {}),
     content_type: content_type || (primary_document ? 'document' : 'video'),
     contentType: content_type || (primary_document ? 'document' : 'video'),
     primary_document: primary_document || null,
     primaryDocument: primary_document || null,
     assets: Array.isArray(assets) ? assets : [],
-    attached_notes: attachedNotes || primary_document?.text || '',
+    attached_notes: attachedNotes || '',
     attached_pdf_id: primary_document?.id || '',
     attached_pdf_title: primary_document?.title || '',
     lock_mode: lock_mode || 'sequential',
@@ -1090,13 +1158,13 @@ export async function addPlaylistItem({
   store.itemChunks = [...(store.itemChunks || []), ...chunkLinks];
   writePlaylistStore(store);
 
-  await postPlaylistApi(
+  const remote = await postPlaylistApi(
     `/api/playlists/${encodeURIComponent(playlistId)}/items`,
     { ...item, selected_chunks: chunkLinks },
     userRole
   );
 
-  return { item, chunkLinks };
+  return { item, chunkLinks, syncStatus: remote && !remote.error ? 'synced' : 'local' };
 }
 
 export async function updatePlaylistItemVideo({ itemId, videoUrl, userRole = 'teacher' }) {
@@ -1167,7 +1235,10 @@ export async function generateLessonMcqs({
   try {
     const res = await fetch(`/api/playlists/items/${encodeURIComponent(itemId)}/generate-mcqs`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-user-role': userRole },
+      headers: {
+        'Content-Type': 'application/json', 'x-user-role': userRole,
+        ...(getStoredToken() ? { Authorization: `Bearer ${getStoredToken()}` } : {}),
+      },
       body: JSON.stringify({ regenerate, userRole }),
     });
     if (res.ok) {
@@ -1193,6 +1264,10 @@ export async function generateLessonMcqs({
   );
   writePlaylistStore(store);
   return { cached: false, mcqs };
+}
+
+export function listLessonProgressForReview() {
+  return Object.values(readPlaylistStore().progress || {});
 }
 
 export function getStudentLessonProgress(studentId) {
@@ -1307,10 +1382,17 @@ export async function hydrateProgressFromCloud(studentId, { force = false } = {}
               watched_buckets: mergedBuckets,
               watch_percentage: bestPct,
               watched_pct: bestPct,
-              last_position_seconds: Math.max(
-                Number(existing.last_position_seconds || 0),
-                Number(remoteRec.last_position_seconds || 0)
-              ),
+              ...((existing.position_updated_at || existing.updated_at || '') >
+                (remoteRec.position_updated_at || remoteRec.updated_at || '') ||
+                remoteRec.last_position_seconds == null
+                ? {
+                    last_position_seconds: existing.last_position_seconds,
+                    position_updated_at: existing.position_updated_at || existing.updated_at,
+                  }
+                : {
+                    last_position_seconds: remoteRec.last_position_seconds,
+                    position_updated_at: remoteRec.position_updated_at || remoteRec.updated_at,
+                  }),
               duration_seconds: Math.max(
                 Number(existing.duration_seconds || 0),
                 Number(remoteRec.duration_seconds || 0)
@@ -1385,6 +1467,7 @@ export async function recordLessonVideoPlayback({
   studentId,
   currentTime = 0,
   duration = 0,
+  watchedFrom = currentTime,
   sync = false,
   keepalive = false,
 }) {
@@ -1407,8 +1490,12 @@ export async function recordLessonVideoPlayback({
       .map((b) => Math.floor(Number(b)))
       .filter((b) => Number.isFinite(b) && b >= 0 && b < totalBuckets)
   );
-  if (safePos > 0) {
-    bucketSet.add(Math.min(totalBuckets - 1, Math.floor(safePos / 5)));
+  if (safePos > 0 && Number.isFinite(watchedFrom) && watchedFrom <= safePos + 1) {
+    const startBucket = Math.max(0, Math.floor(watchedFrom / 5));
+    const endBucket = Math.min(totalBuckets - 1, Math.floor(safePos / 5));
+    for (let bucket = Math.min(startBucket, endBucket); bucket <= endBucket; bucket += 1) {
+      bucketSet.add(bucket);
+    }
   }
   const mergedBuckets = Array.from(bucketSet).sort((a, b) => a - b);
   const computedPct = Math.min(100, Math.round((mergedBuckets.length / totalBuckets) * 100));
@@ -1423,6 +1510,7 @@ export async function recordLessonVideoPlayback({
     course_id: courseId || existing.course_id || '',
     playlist_item_id: itemId,
     last_position_seconds: safePos,
+    position_updated_at: now,
     duration_seconds: safeDur,
     watched_buckets: mergedBuckets,
     watch_percentage: watchPct,
@@ -1449,6 +1537,7 @@ export async function recordLessonVideoPlayback({
     student_id: studentId,
     course_id: updated.course_id,
     last_position_seconds: safePos,
+    position_updated_at: now,
     duration_seconds: safeDur,
     watched_buckets: mergedBuckets,
   };
@@ -1475,8 +1564,12 @@ export async function recordLessonVideoPlayback({
     if (res.ok) {
       const data = await res.json().catch(() => null);
       if (data?.configured && data?.progress) {
-        const reconciled = { ...updated, ...data.progress };
         const latestStore = readPlaylistStore();
+        const latest = latestStore.progress?.[key];
+        if (latest && latest.position_updated_at !== now) {
+          return { progress: latest, syncStatus: 'synced' };
+        }
+        const reconciled = { ...latest, ...data.progress };
         latestStore.progress = { ...(latestStore.progress || {}), [key]: reconciled };
         writePlaylistStore(latestStore, { emitEvent: false });
         return { progress: reconciled, syncStatus: 'synced' };
@@ -1823,6 +1916,7 @@ export async function updateLectureItem({
   score_bands,
   scoreBands,
   assets,
+  kind,
   content_type,
   primary_document,
   userRole = 'teacher',
@@ -1905,6 +1999,7 @@ export async function updateLectureItem({
           }
         : {}),
       ...(Array.isArray(assets) ? { assets } : {}),
+      ...(kind !== undefined ? { kind } : {}),
       ...(content_type !== undefined ? { content_type, contentType: content_type } : {}),
       ...(primary_document !== undefined
         ? { primary_document, primaryDocument: primary_document }
@@ -1926,8 +2021,9 @@ export async function updateLectureItem({
   }
 
   writePlaylistStore(store);
+  let remote;
   if (updatedItem) {
-    await postPlaylistApi(
+    remote = await postPlaylistApi(
       `/api/playlists/items/${encodeURIComponent(itemId)}/update`,
       {
         ...updatedItem,
@@ -1936,7 +2032,7 @@ export async function updateLectureItem({
       userRole
     );
   }
-  return { ok: true, item: updatedItem };
+  return { ok: Boolean(updatedItem), item: updatedItem, syncStatus: remote && !remote.error ? 'synced' : 'local' };
 }
 
 export async function deleteLectureItem({ itemId, userRole = 'teacher' }) {
@@ -2423,10 +2519,7 @@ export function recordLearnerActivity({
   metadata = {},
 }) {
   if (!studentId || !eventType) return null;
-  if (typeof document !== 'undefined' && document.hidden && eventType === 'video_watch') {
-    return null;
-  }
-  const clampedDuration = Math.max(0, Math.min(300, Math.round(Number(durationSeconds) || 0)));
+  const clampedDuration = Math.max(0, Math.min(eventType === 'quiz_submitted' || eventType === 'quiz_abandoned' ? 7200 : 300, Math.round(Number(durationSeconds) || 0)));
   const entry = {
     id: `act-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
     student_id: studentId,
@@ -2442,7 +2535,7 @@ export function recordLearnerActivity({
   try {
     const raw = localStorage.getItem(ACTIVITY_LOGS_KEY);
     const list = raw ? JSON.parse(raw) : [];
-    const next = [entry, ...(Array.isArray(list) ? list : [])].slice(0, 500);
+    const next = [entry, ...(Array.isArray(list) ? list : [])].slice(0, 2000);
     localStorage.setItem(ACTIVITY_LOGS_KEY, JSON.stringify(next));
   } catch {
     // ignore storage errors
@@ -2464,6 +2557,9 @@ export function recordLearnerActivity({
     store.progress = { ...(store.progress || {}), [key]: updated };
     writePlaylistStore(store, { emitEvent: false });
   }
+
+  if (typeof window !== 'undefined') window.dispatchEvent(new Event(LEARNING_REVIEW_CHANGED));
+  queueLearningActivitySync(studentId, ['quiz_started', 'quiz_submitted', 'quiz_abandoned'].includes(eventType));
 
   return entry;
 }
@@ -2644,4 +2740,66 @@ export function resizeBrandLogoImage(file, maxHeight = 200) {
     reader.onerror = () => reject(new Error('Could not read logo file.'));
     reader.readAsDataURL(file);
   });
+}
+
+const LAST_ACCESSED_KEY = 'cognira_last_accessed_v1';
+
+export function getLastAccessedLesson(studentId = '', courseId = '') {
+  if (!studentId || !courseId) return '';
+  try {
+    const raw = localStorage.getItem(LAST_ACCESSED_KEY);
+    if (!raw) return '';
+    const map = JSON.parse(raw);
+    return String(map?.[`${studentId}::${courseId}`] || '');
+  } catch {
+    return '';
+  }
+}
+
+export function setLastAccessedLesson(studentId = '', courseId = '', lessonId = '') {
+  if (!studentId || !courseId || !lessonId) return;
+  try {
+    const raw = localStorage.getItem(LAST_ACCESSED_KEY);
+    const map = raw ? JSON.parse(raw) : {};
+    map[`${studentId}::${courseId}`] = String(lessonId);
+    localStorage.setItem(LAST_ACCESSED_KEY, JSON.stringify(map));
+  } catch {
+    // ignore
+  }
+}
+
+export async function removeDocumentFromLecture({ itemId, document, userRole = 'teacher' }) {
+  if (userRole !== 'teacher' && userRole !== 'admin') {
+    return { ok: false, error: 'Forbidden: Teacher role required.', status: 403 };
+  }
+  const store = readPlaylistStore();
+  const item = (store.items || []).find((it) => String(it.id || it._id) === String(itemId));
+  if (!item) return { ok: false, error: 'Lesson not found.' };
+  const primary = item.primary_document || item.primaryDocument;
+  const ids = new Set(documentIds(document || primary));
+  if (item.attached_pdf_id && !ids.size) {
+    ids.add(String(item.attached_pdf_id));
+  }
+  if (!ids.size) return { ok: false, error: 'This attachment has no document ID.' };
+
+  // Unlink here. A library copy may still be used by another lesson.
+  const scoped = stripDocumentReferences({
+    items: [item],
+    itemChunks: (store.itemChunks || []).filter((chunk) => String(chunk.playlist_item_id) === String(itemId)),
+  }, ids);
+  const updatedItem = { ...scoped.items[0], updated_at: new Date().toISOString() };
+  const next = {
+    ...store,
+    items: store.items.map((it) => it === item ? updatedItem : it),
+    itemChunks: (store.itemChunks || []).filter((chunk) => String(chunk.playlist_item_id) !== String(itemId))
+      .concat(scoped.itemChunks),
+  };
+  writePlaylistStore(next);
+  try {
+    const sync = await postPlaylistApi('/api/playlists/sync', next, userRole);
+    if (!sync?.synced) return { ok: true, item: updatedItem, syncError: 'Attachment removal has not synced.' };
+    return { ok: true, item: updatedItem };
+  } catch (error) {
+    return { ok: true, item: updatedItem, syncError: error.message || 'Attachment removal has not synced.' };
+  }
 }

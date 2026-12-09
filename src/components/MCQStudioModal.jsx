@@ -93,16 +93,17 @@ function escapeCsvCell(val = '') {
   return s;
 }
 
-function parseBulkLines(rawText = '') {
+export function parseBulkLines(rawText = '') {
   const lines = String(rawText || '')
-    .split(/\r?\n/)
+    .split(/\r?\n(?=(?:[^"]*"[^"]*")*[^"]*$)/)
     .map((l) => l.trim())
     .filter(Boolean);
   const parsed = [];
   const errors = [];
 
+  const firstLine = lines[0] || '';
+  const sep = splitCsvLine(firstLine, ',').length >= 6 ? ',' : '|';
   lines.forEach((line, idx) => {
-    const sep = line.includes('|') ? '|' : ',';
     const cols = splitCsvLine(line, sep);
     // Skip header row if detected
     if (idx === 0 && /^question\b/i.test(cols[0] || '')) return;
@@ -112,8 +113,11 @@ function parseBulkLines(rawText = '') {
     }
     const [question, optA, optB, optC, optD, correctRaw, conceptTag = '', explanation = ''] = cols;
     const letterIdx = LETTERS.indexOf(String(correctRaw || '').trim().toUpperCase());
-    const numericIdx = Number.isInteger(Number(correctRaw)) ? Number(correctRaw) : -1;
-    const correctIndex = letterIdx >= 0 ? letterIdx : numericIdx >= 0 && numericIdx <= 3 ? numericIdx : 0;
+    const correctIndex = letterIdx >= 0 ? letterIdx : /^[0-3]$/.test(correctRaw) ? Number(correctRaw) : -1;
+    if (correctIndex < 0) {
+      errors.push(`Line ${idx + 1}: enter a correct answer of A through D or 0 through 3.`);
+      return;
+    }
 
     if (!question || !optA || !optB || !optC || !optD) {
       errors.push(`Line ${idx + 1}: question and all 4 options are required.`);
@@ -135,6 +139,23 @@ function parseBulkLines(rawText = '') {
   });
 
   return { parsed, errors };
+}
+
+export function downloadSampleMcqCsv() {
+    const sample = [
+      'Question,Option A,Option B,Option C,Option D,Correct Letter (A-D),Concept Tag',
+      '"What is 2+2, in base 10?",3,4,5,6,B,Arithmetic',
+      'Which HTTP status code indicates Created?,200,201,400,404,B,REST APIs',
+    ].join('\n');
+    const blob = new Blob([sample], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'sample_mcq_import.csv';
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
 }
 
 function buildLocalSentenceMcqs(sourceText = '', topic = 'Course Concepts', maxCount = 5) {
@@ -263,22 +284,7 @@ export default function MCQStudioModal({
     }
   };
 
-  const handleDownloadSampleCsv = () => {
-    const sample = [
-      'Question,Option A,Option B,Option C,Option D,Correct Letter (A-D),Concept Tag',
-      '"What is 2+2, in base 10?",3,4,5,6,B,Arithmetic',
-      'Which HTTP status code indicates Created?,200,201,400,404,B,REST APIs',
-    ].join('\n');
-    const blob = new Blob([sample], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = 'sample_mcq_import.csv';
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
-  };
+
 
   // AI Generate state
   const [aiSourceText, setAiSourceText] = useState('');
@@ -605,7 +611,7 @@ export default function MCQStudioModal({
         if (e.target === e.currentTarget) onClose?.();
       }}
     >
-      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl max-w-4xl w-full max-h-[90vh] flex flex-col shadow-2xl overflow-hidden text-slate-900 dark:text-slate-100">
+      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl max-w-4xl w-full max-h-[calc(100dvh-2rem)] flex flex-col shadow-2xl overflow-hidden text-slate-900 dark:text-slate-100">
         {/* Header */}
         <div className="px-6 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3">
           <div className="min-w-0">
@@ -880,7 +886,7 @@ export default function MCQStudioModal({
                     )}
                     <button
                       type="button"
-                      onClick={handleDownloadSampleCsv}
+                      onClick={downloadSampleMcqCsv}
                       className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-[11px] font-bold cursor-pointer"
                     >
                       <Download className="w-3.5 h-3.5" />

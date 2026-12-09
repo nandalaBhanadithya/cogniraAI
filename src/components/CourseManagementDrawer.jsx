@@ -30,7 +30,7 @@ export default function CourseManagementDrawer({
   course = null,
   initialTab = 'enrollment',
   existingAssignments = [],
-  assignedBy = 'Dr. Aris Thorne',
+  assignedBy = 'Instructor',
   onAssignmentsChanged,
 }) {
   const [activeTab, setActiveTab] = useState(initialTab);
@@ -53,7 +53,7 @@ export default function CourseManagementDrawer({
     let active = true;
     setLoading(true);
     Promise.all([
-      listActiveStudents(),
+      listActiveStudents({ includeDemo: false }),
       listEnrollmentRequests({ status: 'requested' }),
     ])
       .then(([activeList, reqs]) => {

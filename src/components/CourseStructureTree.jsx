@@ -522,6 +522,21 @@ export default function CourseStructureTree({
                         />
                       )}
 
+                      {isTeacher && (
+                        <button
+                          type="button"
+                          data-testid={`edit-module-btn-${mod.id}`}
+                          onClick={() => {
+                            setRenamingModuleId(mod.id);
+                            setRenameModuleTitle(mod.title);
+                          }}
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-[11px] font-bold cursor-pointer"
+                        >
+                          <Pencil className="w-3 h-3 text-amber-500" />
+                          <span>Edit</span>
+                        </button>
+                      )}
+
                       <ActionOverflowMenu
                         ariaLabel={`Module actions for ${mod.title}`}
                         menuTestId={`module-menu-${mod.id}`}
@@ -587,15 +602,42 @@ export default function CourseStructureTree({
                       modIdx,
                       lecIdx
                     );
-                    const mcqLen = (it.cached_mcqs || []).length;
+                    const mcqLen = Math.max(
+                      Array.isArray(it.cached_mcqs) ? it.cached_mcqs.length : 0,
+                      Array.isArray(it.mcqBank) ? it.mcqBank.length : 0
+                    );
                     const resolvedVid = resolveVideoLink(it.embedUrl || it.video_url || '');
+                    const rawProvider = String(
+                      it.providerType || (resolvedVid.valid ? resolvedVid.providerLabel : '') || ''
+                    ).trim();
+                    const hasVideo =
+                      Boolean(String(it.embedUrl || it.video_url || '').trim()) &&
+                      it.content_type !== 'document' &&
+                      it.content_type !== 'quiz';
+                    const hasNotes = Boolean(String(it.attached_notes || it.lectureNotes || '').trim());
+                    const hasDoc = Boolean(
+                      it.primary_document ||
+                        it.primaryDocument ||
+                        it.attached_pdf_id ||
+                        (Array.isArray(it.attachedPdfs) && it.attachedPdfs.length > 0)
+                    );
+                    const isStandaloneQuiz =
+                      it.content_type === 'quiz' ||
+                      it.kind === 'quiz' ||
+                      it.type === 'quiz' ||
+                      (!hasVideo && !hasDoc && !hasNotes && (mcqLen > 0 || Boolean(it.quizTitle)));
                     const providerLabel =
-                      it.providerType || (resolvedVid.valid ? resolvedVid.providerLabel : '');
-                    const durLabel = it.duration || it.video_metadata?.duration || '10:00';
+                      hasVideo && rawProvider && rawProvider.toLowerCase() !== 'none'
+                        ? rawProvider
+                        : '';
+                    const durLabel = hasVideo ? it.duration || it.video_metadata?.duration || '10:00' : '';
                     const metaParts = [
-                      providerLabel || null,
-                      durLabel,
-                      `${mcqLen} MCQs`,
+                      providerLabel || (hasVideo ? 'Video' : null),
+                      durLabel || null,
+                      hasDoc ? `${String(it.primary_document?.type || 'PDF').toUpperCase()} Attached` : null,
+                      hasNotes ? 'Notes Attached' : null,
+                      isStandaloneQuiz ? 'Standalone Quiz' : null,
+                      mcqLen > 0 || isStandaloneQuiz ? `${mcqLen} MCQs` : null,
                     ].filter(Boolean);
 
                     return (
@@ -619,14 +661,24 @@ export default function CourseStructureTree({
                               </span>
                               {it.title}
                             </span>
-                            {it.isFreePreview && (
+                            {isStandaloneQuiz && (
+                              <span className="px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-[10px] font-bold shrink-0">
+                                Standalone Quiz
+                              </span>
+                            )}
+                            {hasNotes && (
+                              <span className="px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300 text-[10px] font-bold shrink-0">
+                                Notes
+                              </span>
+                            )}
+                            {it.isFreePreview && hasVideo && (
                               <span className="px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-[10px] font-bold shrink-0">
                                 Free Preview
                               </span>
                             )}
                           </div>
                           <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                            {metaParts.join(' • ')}
+                            {metaParts.length > 0 ? metaParts.join(' • ') : 'Lesson'}
                           </p>
                         </div>
 
@@ -656,6 +708,11 @@ export default function CourseStructureTree({
                               menuTestId={`lesson-menu-${iid}`}
                               items={[
                                 {
+                                  label: 'Edit Lesson',
+                                  icon: Pencil,
+                                  onClick: () => onOpenEditLesson?.(it, mod),
+                                },
+                                {
                                   label: 'Change Video Link',
                                   icon: Link2,
                                   onClick: () => onOpenEditLesson?.(it, mod, 'link'),
@@ -671,7 +728,7 @@ export default function CourseStructureTree({
                                   onClick: () => onOpenLessonNotes?.(it),
                                 },
                                 {
-                                  label: 'Manage MCQs',
+                                  label: mcqLen > 0 ? 'Manage MCQs' : 'Create Quiz',
                                   icon: BrainCircuit,
                                   onClick: () => onOpenLessonMcqs?.(it),
                                 },

@@ -9,11 +9,17 @@ import Navbar from '../Navbar';
 import { resetAssignmentStoreForTests } from '../../services/assignmentService';
 
 beforeEach(() => {
+  vi.stubGlobal('IntersectionObserver', class {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  });
   resetAssignmentStoreForTests();
 });
 
 afterEach(() => {
   cleanup();
+  vi.unstubAllGlobals();
 });
 
 describe('Zero-State Student Dashboard & Course Enrollment Request', () => {
@@ -65,7 +71,7 @@ describe('Zero-State Student Dashboard & Course Enrollment Request', () => {
     });
   });
 
-  it('renders a single fixed top-0 Navbar and deep-links when clicking a notification', () => {
+  it('renders a single sticky top-0 Navbar and deep-links when clicking a notification', () => {
     const onSelectNotification = vi.fn();
     const studentNotifs = [
       {
@@ -92,7 +98,7 @@ describe('Zero-State Student Dashboard & Course Enrollment Request', () => {
     // Only one header pinned at top-0
     const headers = container.querySelectorAll('header');
     expect(headers).toHaveLength(1);
-    expect(headers[0]).toHaveClass('fixed', 'top-0', 'z-40');
+    expect(headers[0]).toHaveClass('sticky', 'top-0', 'z-40');
 
     fireEvent.click(screen.getByRole('button', { name: 'Notifications' }));
     fireEvent.click(screen.getByText('Study Suggestion Ready'));

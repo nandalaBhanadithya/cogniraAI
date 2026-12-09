@@ -1,6 +1,7 @@
 // src/services/gatingEngine.js
 // Deterministic gating & completion threshold engine for courses, modules, and sub-modules.
 import { getCachedPdfPageProgress } from './theaterSync';
+import { evaluateModuleUnlock } from './playlistClient';
 import { isModuleAssignmentComplete } from './practicalAssignmentService';
 
 export function clampPct(val, fallback = 100) {
@@ -153,13 +154,26 @@ export function sanitizeQuizResultForRole({
   };
 }
 
-function getLessonContentPresence(lesson, options = {}) {
+export function getLessonDocument(lesson) {
+  const assets = Array.isArray(lesson?.assets) ? lesson.assets : [];
+  return lesson?.primary_document || lesson?.primaryDocument || assets.find((asset) =>
+    ['pdf', 'ppt', 'pptx', 'docx', 'notes', 'txt'].includes(asset.type) &&
+    (asset.url || asset.dataUrl || asset.text || asset.slides?.length || asset.pages?.length)) ||
+    (lesson?.content_type === 'document' && lesson.attached_notes?.trim()
+      ? { id: `notes-${lesson.id || lesson._id}`, type: 'notes', text: lesson.attached_notes }
+      : null);
+}
+
+export function getLessonContentPresence(lesson, options = {}) {
+  if (lesson?.kind === 'quiz' || lesson?.content_type === 'quiz') {
+    return { hasVideo: false, hasDocument: false, hasQuiz: true };
+  }
   const lid = lesson?.id || lesson?._id || '';
   const itemChunks = Array.isArray(options.itemChunks) ? options.itemChunks : [];
   const lecChunks = itemChunks.filter((c) => c.playlist_item_id === lid);
-  const primaryDoc = lesson?.primary_document || lesson?.primaryDocument || null;
+  const primaryDoc = getLessonDocument(lesson);
 
-  const videoUrl = String(lesson?.video_url || lesson?.embedUrl || '').trim();
+  const videoUrl = String(lesson?.video_url || lesson?.embedUrl || lesson?.videoUrl || '').trim();
   const hasVideoAsset =
     Array.isArray(lesson?.assets) &&
     lesson.assets.some(
@@ -206,7 +220,7 @@ function getLessonPdfStats(lesson, lp = {}, options = {}) {
   const materials = Array.isArray(options.materials) ? options.materials : [];
   const pdfProgressById = options.pdfProgressById || {};
   const studentId = options.studentId || '';
-  const primaryDoc = lesson?.primary_document || lesson?.primaryDocument || null;
+  const primaryDoc = getLessonDocument(lesson);
 
   const lecChunks = itemChunks.filter((c) => c.playlist_item_id === lid);
   const pdfId =
@@ -214,8 +228,6 @@ function getLessonPdfStats(lesson, lp = {}, options = {}) {
     lesson?.attached_pdf_id ||
     lesson?.attachedPdfs?.[0]?.id ||
     lecChunks[0]?.document_id ||
-    materials[0]?._id ||
-    materials[0]?.id ||
     `pdf-${lid}`;
 
   const totalHint = Math.max(
@@ -225,7 +237,7 @@ function getLessonPdfStats(lesson, lp = {}, options = {}) {
         primaryDoc?.pages?.length ||
         primaryDoc?.slides?.length ||
         lecChunks.length ||
-        materials[0]?.pageCount ||
+        materials.find((material) => (material.id || material._id) === pdfId)?.pageCount ||
         1
     )
   );
@@ -253,7 +265,7 @@ export function isSubModuleComplete(lesson, progressMap = {}, options = {}) {
   const { pdfDone } = hasDocument ? getLessonPdfStats(lesson, lp, options) : { pdfDone: true };
 
   if (!hasVideo && !hasDocument && !hasQuiz) {
-    return Boolean(lp.video_completed || lp.active_learning_completed || lp.pdf_completed);
+    return Boolean(lesson.document_removed || lp.video_completed || lp.active_learning_completed || lp.pdf_completed);
   }
   return Boolean(
     (!hasVideo || videoDone) &&
@@ -285,7 +297,7 @@ export function computeSubModuleCompletionPct(lesson, progressMap = {}, options 
     const bandAction = lp.score_band?.action;
     scores.push(lp.active_learning_completed && bandAction !== 'lock' ? 100 : 0);
   }
-  if (scores.length === 0) return 0;
+  if (scores.length === 0) return lesson.document_removed ? 100 : 0;
   return Math.round(scores.reduce((sum, s) => sum + s, 0) / scores.length);
 }
 
@@ -364,10 +376,18 @@ export function evaluateSubModuleLock({
   studentId = '',
   course = null,
   isPreviewMode = false,
+  attempts = [],
 }) {
   if (isPreviewMode || !lesson) {
     return { isLocked: false, lockReason: '' };
   }
+
+  const moduleIndex = module ? allModules.findIndex((entry) =>
+    String(entry.id || entry._id) === String(module.id || module._id)) : -1;
+  const previous = allModules[moduleIndex - 1];
+  const moduleGate = evaluateModuleUnlock({ module, prevModule: previous, prevModuleItems: previous?.lectures || [],
+    progressMap, attempts });
+  if (!moduleGate.unlocked) return { isLocked: true, lockReason: moduleGate.reason };
 
   const rawMode = String(lesson.lock_mode || lesson.lockMode || '').toLowerCase();
   if (rawMode === 'unlocked') {
@@ -476,4 +496,194 @@ export function evaluateCourseCertificateEligibility({
     allModulesPassed,
     hasLockedScoreBand,
   };
+}
+
+export function resolveContinueLearningTarget({
+  course = null,
+  modules = [],
+  allLectures = [],
+  progressMap = {},
+  lastAccessedId = '',
+  options = {},
+} = {}) {
+  const ordered = [];
+  const mods = Array.isArray(modules) ? modules : [];
+  if (mods.length > 0) {
+    mods.forEach((mod) => {
+      const lecs = Array.isArray(mod?.lectures) ? mod.lectures : [];
+      lecs.forEach((lec, lecIdx) => {
+        ordered.push({ lesson: lec, module: mod, lessonIndex: lecIdx, moduleLectures: lecs });
+      });
+    });
+  } else {
+    (Array.isArray(allLectures) ? allLectures : []).forEach((lec, idx, arr) => {
+      ordered.push({ lesson: lec, module: null, lessonIndex: idx, moduleLectures: arr });
+    });
+  }
+
+  if (ordered.length === 0) {
+    return {
+      status: 'empty',
+      allCompleted: false,
+      lesson: null,
+      module: null,
+      ctaLabel: 'Start First Module',
+      actionType: 'video',
+      lastPositionSeconds: 0,
+      lastReadPage: 1,
+    };
+  }
+
+  const courseStats = computeCourseProgress(course, mods, progressMap, options);
+  const flatLectures = ordered.map((o) => o.lesson);
+  const lockMap = {};
+  const moduleProgress = new Map(mods.map((module) => [
+    module, computeModuleProgress(module, module.lectures || [], progressMap, options).progressPct,
+  ]));
+  ordered.forEach((entry) => {
+    const lid = entry.lesson?.id || entry.lesson?._id;
+    if (!lid) return;
+    const modPct = moduleProgress.get(entry.module) ?? courseStats.progressPct;
+    lockMap[lid] = evaluateSubModuleLock({
+      lesson: entry.lesson,
+      lessonIndex: entry.lessonIndex,
+      module: entry.module,
+      moduleLectures: entry.moduleLectures,
+      allModules: mods,
+      allLectures: flatLectures,
+      progressMap,
+      courseProgressPct: courseStats.progressPct,
+      moduleProgressPct: modPct,
+      ...options,
+      course,
+    });
+  });
+
+  const buildResumeAction = (entry) => {
+    const lec = entry.lesson;
+    const lid = lec?.id || lec?._id;
+    const lp = (lid && progressMap[lid]) || {};
+    const { hasVideo, hasDocument, hasQuiz } = getLessonContentPresence(lec, options);
+    const videoDone = Boolean(
+      lp.video_completed || Number(lp.watch_percentage ?? lp.watched_pct ?? 0) >= 90
+    );
+    const { pdfDone, pdfId, lastPage } = hasDocument
+      ? (() => {
+          const stats = getLessonPdfStats(lec, lp, options);
+          const primaryDoc = getLessonDocument(lec);
+          const lecChunks = (options.itemChunks || []).filter((c) => c.playlist_item_id === lid);
+          const pid =
+            primaryDoc?.id ||
+            lec?.attached_pdf_id ||
+            lec?.attachedPdfs?.[0]?.id ||
+            lecChunks[0]?.document_id ||
+            `pdf-${lid}`;
+          const prog = options.pdfProgressById?.[pid] || getCachedPdfPageProgress(pid, 1, options.studentId || '');
+          return {
+            ...stats,
+            pdfId: pid,
+            lastPage: Math.max(1, Number(prog?.lastPage || 1)),
+          };
+        })()
+      : { pdfDone: true, pdfId: '', lastPage: 1 };
+    const bandAction = lp.score_band?.action;
+    const quizDone = Boolean(lp.active_learning_completed) && bandAction !== 'lock';
+
+    if (hasVideo && !videoDone) {
+      return {
+        status: 'in_progress',
+        allCompleted: false,
+        lesson: lec,
+        module: entry.module,
+        ctaLabel: 'Resume Video',
+        actionType: 'video',
+        lastPositionSeconds: Math.max(0, Number(lp.last_position_seconds || 0)),
+        lastReadPage: lastPage,
+        pdfId,
+      };
+    }
+    if (hasDocument && !pdfDone) {
+      return {
+        status: 'in_progress',
+        allCompleted: false,
+        lesson: lec,
+        module: entry.module,
+        ctaLabel: 'Resume Reading',
+        actionType: 'reading',
+        lastPositionSeconds: 0,
+        lastReadPage: lastPage,
+        pdfId,
+      };
+    }
+    if (hasQuiz && !quizDone) {
+      return {
+        status: 'in_progress',
+        allCompleted: false,
+        lesson: lec,
+        module: entry.module,
+        ctaLabel: 'Take Quiz',
+        actionType: 'quiz',
+        lastPositionSeconds: 0,
+        lastReadPage: lastPage,
+        pdfId,
+      };
+    }
+    return {
+      status: 'in_progress',
+      allCompleted: false,
+      lesson: lec,
+      module: entry.module,
+      ctaLabel: 'Submit Assignment',
+      actionType: 'assignment',
+      lastPositionSeconds: 0,
+      lastReadPage: lastPage,
+      pdfId,
+    };
+  };
+
+  if (lastAccessedId) {
+    const lastEntry = ordered.find(
+      (o) => String(o.lesson?.id || o.lesson?._id) === String(lastAccessedId)
+    );
+    if (lastEntry) {
+      const lid = lastEntry.lesson?.id || lastEntry.lesson?._id;
+      if (!lockMap[lid]?.isLocked && !isSubModuleComplete(lastEntry.lesson, progressMap, options)) {
+        return buildResumeAction(lastEntry);
+      }
+    }
+  }
+
+  const nextEntry = ordered.find((o) => {
+    const lid = o.lesson?.id || o.lesson?._id;
+    return !lockMap[lid]?.isLocked && !isSubModuleComplete(o.lesson, progressMap, options);
+  });
+
+  if (nextEntry) {
+    return buildResumeAction(nextEntry);
+  }
+
+  if (ordered.some(({ lesson }) => !isSubModuleComplete(lesson, progressMap, options))) {
+    return { status: 'locked', allCompleted: false, lesson: null, ctaLabel: 'Open course', actionType: 'video' };
+  }
+
+  const last = ordered[ordered.length - 1];
+  return {
+    status: 'completed',
+    allCompleted: true,
+    lesson: last.lesson,
+    module: last.module,
+    ctaLabel: 'Course Completed',
+    actionType: 'certificate',
+    lastPositionSeconds: 0,
+    lastReadPage: 1,
+  };
+}
+
+export function isCertificateSigned(certificate) {
+  return Boolean(certificate?.signed_at && Number.isFinite(Date.parse(certificate.signed_at)) &&
+    ['issued', 'published'].includes(certificate.status));
+}
+
+export function isCertificatePendingSignoff(certificate) {
+  return Boolean(certificate && certificate.status !== 'revoked' && !isCertificateSigned(certificate));
 }

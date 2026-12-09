@@ -12,6 +12,7 @@ import {
   Eye,
   FileText,
   Download,
+  Trash2,
 } from 'lucide-react';
 import {
   resolveVideoLink,
@@ -24,13 +25,14 @@ import {
   addPlaylistItem,
   updateLectureItem,
   attachExistingPdfToLecture,
+  removeDocumentFromLecture,
 } from '../services/playlistClient';
 import { getCachedMaterials, savePdfBinaryToVault } from '../services/dbClient';
-import { extractDocumentLossless } from '../services/documentExtractor';
+import { extractDocumentLossless, stripRawXmlMarkup } from '../services/documentExtractor';
 import { DEFAULT_SCORE_BANDS, normalizeScoreBands } from '../services/gatingEngine';
 import { transcribeVideoToVtt } from '../services/transcriptionService';
 
-const MAX_VIDEO_BYTES = 2 * 1024 * 1024 * 1024;
+const MAX_VIDEO_BYTES = 512 * 1024;
 const ALLOWED_MIME_TYPES = new Set(['video/mp4', 'video/quicktime', 'video/webm']);
 
 export default function EditLessonDrawer({
@@ -49,7 +51,8 @@ export default function EditLessonDrawer({
 }) {
   // 100% of hooks unconditionally at the very top
   const [title, setTitle] = useState('');
-  const [videoSourceMode, setVideoSourceMode] = useState('link'); // 'upload' | 'link'
+  const [authoringType, setAuthoringType] = useState('video'); // 'video' | 'document' | 'quiz' | 'combined'
+  const [videoSourceMode, setVideoSourceMode] = useState('link'); // 'upload' | 'link' | 'document'
   const [rawLink, setRawLink] = useState('');
   const [duration, setDuration] = useState('10:00');
   const [isFreePreview, setIsFreePreview] = useState(false);
@@ -83,8 +86,10 @@ export default function EditLessonDrawer({
   const [previewPage, setPreviewPage] = useState(1);
   const [primaryDoc, setPrimaryDoc] = useState(null);
   const [saving, setSaving] = useState(false);
+  const [confirmDiscardOpen, setConfirmDiscardOpen] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
   const fileInputRef = useRef(null);
+  const attemptCloseRef = useRef(null);
 
   const materials = getCachedMaterials();
 
@@ -92,6 +97,7 @@ export default function EditLessonDrawer({
     if (!isOpen) return;
     setErrorMsg('');
     setFileError('');
+    setConfirmDiscardOpen(false);
     setShowExtraOptions(false);
     setSelectedFile(null);
     setFileObjectUrl('');
@@ -104,7 +110,8 @@ export default function EditLessonDrawer({
       setTitle(lecture.title || '');
       setDuration(lecture.duration || lecture.video_metadata?.duration || '10:00');
       setIsFreePreview(Boolean(lecture.isFreePreview));
-      setNotesText(lecture.attached_notes || '');
+      setNotesText(stripRawXmlMarkup(lecture.attached_notes || ''));
+      setSelectedPdfId(String(lecture.attached_pdf_id || ''));
       const rawMode = String(lecture.lock_mode || lecture.lockMode || 'sequential');
       setLockMode(rawMode === 'none' ? 'sequential' : rawMode);
       const prereqs = Array.isArray(lecture.prerequisite_ids)
@@ -129,10 +136,17 @@ export default function EditLessonDrawer({
       }
       setBundledAssets(Array.isArray(lecture.assets) ? lecture.assets : []);
       setPrimaryDoc(lecture.primary_document || lecture.primaryDocument || null);
+      const hasVid = Boolean(existingUrl);
+      const hasDoc = Boolean(lecture.primary_document || lecture.primaryDocument || lecture.attached_pdf_id);
       const isDocMode =
         lecture.content_type === 'document' ||
         lecture.contentType === 'document' ||
-        Boolean(lecture.primary_document || lecture.primaryDocument);
+        (lecture.content_type !== 'combined' && hasDoc && !hasVid);
+      const isQuizMode = lecture.content_type === 'quiz' && !hasVid && !hasDoc;
+      const isCombinedMode = lecture.content_type === 'combined' || (hasVid && hasDoc);
+      setAuthoringType(
+        isCombinedMode ? 'combined' : isDocMode ? 'document' : isQuizMode ? 'quiz' : 'video'
+      );
       setRawLink(isBlob ? '' : existingUrl);
       setVideoSourceMode(
         isDocMode ? 'document' : initialVideoMode === 'upload' || isBlob ? 'upload' : 'link'
@@ -140,6 +154,7 @@ export default function EditLessonDrawer({
       setLinkInfo(resolveVideoLink(isBlob ? '' : existingUrl));
     } else {
       setTitle('');
+      setAuthoringType('video');
       setDuration('10:00');
       setIsFreePreview(false);
       setNotesText('');
@@ -194,10 +209,44 @@ export default function EditLessonDrawer({
     };
   }, [isOpen, rawLink]);
 
+  const isUploading = Boolean(saving || (selectedFile && uploadProgress > 0 && !uploadReady));
+  const isDirty = (() => {
+    if (isUploading || selectedFile) return true;
+    if (mode === 'edit' && lecture) {
+      const existingUrl = lecture.embedUrl || lecture.video_url || '';
+      const isBlob = /^blob:|^local-video:/i.test(existingUrl);
+      const initialDoc = lecture.primary_document || lecture.primaryDocument || null;
+      const initialAssetsLen = Array.isArray(lecture.assets) ? lecture.assets.length : 0;
+      return (
+        title !== (lecture.title || '') ||
+        rawLink !== (isBlob ? '' : existingUrl) ||
+        primaryDoc !== initialDoc ||
+        notesText !== stripRawXmlMarkup(lecture.attached_notes || '') ||
+        bundledAssets.length !== initialAssetsLen
+      );
+    }
+    return Boolean(
+      title.trim() ||
+      rawLink.trim() ||
+      primaryDoc ||
+      notesText.trim() ||
+      bundledAssets.length > 0
+    );
+  })();
+
+  const attemptClose = () => {
+    if (isDirty) {
+      setConfirmDiscardOpen(true);
+      return;
+    }
+    onClose?.();
+  };
+  attemptCloseRef.current = attemptClose;
+
   useEffect(() => {
     if (!isOpen) return undefined;
     const onKeyDown = (e) => {
-      if (e.key === 'Escape') onClose?.();
+      if (e.key === 'Escape') attemptCloseRef.current?.();
     };
     document.addEventListener('keydown', onKeyDown);
     return () => document.removeEventListener('keydown', onKeyDown);
@@ -215,7 +264,7 @@ export default function EditLessonDrawer({
       return;
     }
     if (file.size > MAX_VIDEO_BYTES) {
-      setFileError('File exceeds the 2 GB maximum limit.');
+      setFileError('Use a hosted video link for files larger than 512 KB.');
       return;
     }
     const url =
@@ -244,11 +293,24 @@ export default function EditLessonDrawer({
     let finalProvider = lecture?.providerType || '';
     let finalThumbnail = lecture?.thumbnailUrl || '';
 
-    if (videoSourceMode === 'upload') {
-      if (fileObjectUrl) {
-        finalVideoUrl = fileObjectUrl;
-        finalEmbedUrl = fileObjectUrl;
-        finalProvider = 'MP4';
+    if (authoringType === 'quiz') {
+      finalVideoUrl = '';
+      finalEmbedUrl = '';
+      finalProvider = 'QUIZ';
+    } else if (videoSourceMode === 'document' && authoringType === 'document') {
+      if (!primaryDoc && bundledAssets.length === 0 && !notesText.trim()) {
+        setErrorMsg('Please select a document file (PDF, PPT, PPTX, or DOCX) or enter notes.');
+        return;
+      }
+      finalVideoUrl = '';
+      finalEmbedUrl = '';
+      finalProvider = primaryDoc?.type ? primaryDoc.type.toUpperCase() : 'DOCUMENT';
+    } else if (videoSourceMode === 'upload') {
+      if (selectedFile) {
+        finalProvider = 'Direct video';
+      } else if (!finalVideoUrl && authoringType !== 'combined') {
+        setErrorMsg('Please select a video file to upload.');
+        return;
       }
     } else if (rawLink.trim()) {
       if (!linkInfo.valid) {
@@ -259,131 +321,153 @@ export default function EditLessonDrawer({
       finalEmbedUrl = linkInfo.embedUrl;
       finalProvider = linkInfo.providerLabel;
       finalThumbnail = fetchedThumbnail || linkInfo.thumbnailUrl || '';
+    } else if (!finalVideoUrl && bundledAssets.length === 0 && !primaryDoc && authoringType !== 'combined') {
+      setErrorMsg('Please provide a video link, upload a video, or attach assets.');
+      return;
     }
 
     setSaving(true);
 
-    let subtitleFields = {};
-    if (autoGenerateVtt && finalVideoUrl) {
-      const vttRes = await transcribeVideoToVtt({
-        videoUrl: finalVideoUrl,
-        title: cleanTitle,
-        existingNotes: notesText,
-      });
-      subtitleFields = {
-        subtitlesVtt: vttRes.subtitlesVtt || '',
-        transcriptText: vttRes.transcriptText || '',
-        transcriptSegments: vttRes.transcriptSegments || [],
-      };
-    }
-
-    const parsedPrereqIds = prerequisiteIdsText
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean);
-
-    const docChunks =
-      videoSourceMode === 'document' && primaryDoc
-        ? Array.isArray(primaryDoc.chunks) && primaryDoc.chunks.length > 0
-          ? primaryDoc.chunks
-          : (primaryDoc.pages || []).map((p, idx) => ({
-              id: `chunk_${primaryDoc.id}_${idx + 1}`,
-              document_id: primaryDoc.id,
-              page_number: p.pageNumber || idx + 1,
-              text: p.text || '',
-              heading: p.headings?.[0] || `Page ${p.pageNumber || idx + 1}`,
-            }))
-        : null;
-    const effectiveNotes = notesText || (videoSourceMode === 'document' ? primaryDoc?.text || '' : '');
-
-    let savedItem = null;
-    if (mode === 'edit' && lecture) {
-      const lecId = lecture.id || lecture._id;
-      const res = await updateLectureItem({
-        itemId: lecId,
-        title: cleanTitle,
-        videoUrl: finalVideoUrl,
-        embedUrl: finalEmbedUrl,
-        providerType: finalProvider,
-        thumbnailUrl: finalThumbnail,
-        duration: duration.trim() || '10:00',
-        isFreePreview,
-        attachedNotes: effectiveNotes,
-        lock_mode: lockMode,
-        prerequisite_ids: parsedPrereqIds,
-        required_progress_percentage: Math.max(0, Math.min(100, Number(requiredProgressPct) || 0)),
-        progress_scope: progressScope,
-        lock_answers:
-          lockAnswersOverride === 'locked'
-            ? true
-            : lockAnswersOverride === 'unlocked'
-            ? false
-            : null,
-        score_bands: useCustomScoreBands ? normalizeScoreBands(lessonScoreBands) : null,
-        assets: bundledAssets,
-        content_type: videoSourceMode === 'document' ? 'document' : 'video',
-        primary_document: videoSourceMode === 'document' ? primaryDoc : null,
-        ...(docChunks && docChunks.length > 0 ? { attachedChunks: docChunks } : {}),
-        ...subtitleFields,
-        ...(autoGenerateVtt ? { transcriptionStatus: 'ready' } : {}),
-        userRole,
-      });
-      savedItem = res?.item || { ...lecture, title: cleanTitle };
-    } else {
-      const nextCode = `${moduleNumber || '1'}.${existingLectureCount + 1}`;
-      const res = await addPlaylistItem({
-        playlistId: courseId,
-        moduleId,
-        code: nextCode,
-        title: cleanTitle,
-        videoUrl: finalVideoUrl,
-        embedUrl: finalEmbedUrl,
-        providerType: finalProvider,
-        thumbnailUrl: finalThumbnail,
-        duration: duration.trim() || '10:00',
-        isFreePreview,
-        attachedNotes: effectiveNotes,
-        lock_mode: lockMode,
-        prerequisite_ids: parsedPrereqIds,
-        required_progress_percentage: Math.max(0, Math.min(100, Number(requiredProgressPct) || 0)),
-        progress_scope: progressScope,
-        lock_answers:
-          lockAnswersOverride === 'locked'
-            ? true
-            : lockAnswersOverride === 'unlocked'
-            ? false
-            : null,
-        score_bands: useCustomScoreBands ? normalizeScoreBands(lessonScoreBands) : null,
-        assets: bundledAssets,
-        content_type: videoSourceMode === 'document' ? 'document' : 'video',
-        primary_document: videoSourceMode === 'document' ? primaryDoc : null,
-        selectedChunks: docChunks || [],
-        ...subtitleFields,
-        videoMetadata: {
+    try {
+      if (videoSourceMode === 'upload' && selectedFile) {
+        finalVideoUrl = await new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(reader.result);
+          reader.onerror = () => reject(new Error('Unable to read the video file.'));
+          reader.readAsDataURL(selectedFile);
+        });
+        finalEmbedUrl = finalVideoUrl;
+      }
+      let subtitleFields = {};
+      if (autoGenerateVtt && finalVideoUrl) {
+        const vttRes = await transcribeVideoToVtt({
+          videoUrl: finalVideoUrl,
           title: cleanTitle,
-          description: effectiveNotes,
-          tags: [],
-          duration: duration.trim() || '10:00',
-        },
-        userRole,
-      });
-      savedItem = res?.item || null;
-    }
+          existingNotes: notesText,
+        });
+        subtitleFields = {
+          subtitlesVtt: vttRes.subtitlesVtt || '',
+          transcriptText: vttRes.transcriptText || '',
+          transcriptSegments: vttRes.transcriptSegments || [],
+        };
+      }
 
-    if (savedItem && selectedPdfId && videoSourceMode !== 'document') {
-      const mat = materials.find((m) => (m._id || m.id) === selectedPdfId);
-      if (mat) {
-        await attachExistingPdfToLecture({
-          itemId: savedItem.id || savedItem._id,
-          material: mat,
+      const parsedPrereqIds = prerequisiteIdsText
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+
+      const docChunks =
+        videoSourceMode === 'document' && primaryDoc
+          ? Array.isArray(primaryDoc.chunks) && primaryDoc.chunks.length > 0
+            ? primaryDoc.chunks
+            : (primaryDoc.pages || []).map((p, idx) => ({
+                id: `chunk_${primaryDoc.id}_${idx + 1}`,
+                document_id: primaryDoc.id,
+                page_number: p.pageNumber || idx + 1,
+                text: p.text || '',
+                heading: p.headings?.[0] || `Page ${p.pageNumber || idx + 1}`,
+              }))
+          : null;
+      const effectiveNotes = stripRawXmlMarkup(notesText).trim();
+
+      let savedItem = null;
+      let syncStatus = 'local';
+      if (mode === 'edit' && lecture) {
+        const lecId = lecture.id || lecture._id;
+        const res = await updateLectureItem({
+          itemId: lecId,
+          title: cleanTitle,
+          videoUrl: finalVideoUrl,
+          embedUrl: finalEmbedUrl,
+          providerType: finalProvider,
+          thumbnailUrl: finalThumbnail,
+          duration: duration.trim() || '10:00',
+          isFreePreview,
+          attachedNotes: effectiveNotes,
+          lock_mode: lockMode,
+          prerequisite_ids: parsedPrereqIds,
+          required_progress_percentage: Math.max(0, Math.min(100, Number(requiredProgressPct) || 0)),
+          progress_scope: progressScope,
+          lock_answers:
+            lockAnswersOverride === 'locked'
+              ? true
+              : lockAnswersOverride === 'unlocked'
+              ? false
+              : null,
+          score_bands: useCustomScoreBands ? normalizeScoreBands(lessonScoreBands) : null,
+          assets: bundledAssets,
+          content_type: authoringType,
+          primary_document: authoringType === 'document' || authoringType === 'combined' ? primaryDoc : null,
+          ...(docChunks && docChunks.length > 0 ? { attachedChunks: docChunks } : {}),
+          ...subtitleFields,
+          ...(autoGenerateVtt ? { transcriptionStatus: 'ready' } : {}),
           userRole,
         });
+        if (!res?.item) throw new Error(res?.error || 'The lesson is no longer available.');
+        savedItem = res.item;
+        syncStatus = res.syncStatus;
+      } else {
+        const nextCode = `${moduleNumber || '1'}.${existingLectureCount + 1}`;
+        const res = await addPlaylistItem({
+          playlistId: courseId,
+          moduleId,
+          code: nextCode,
+          title: cleanTitle,
+          videoUrl: finalVideoUrl,
+          embedUrl: finalEmbedUrl,
+          providerType: finalProvider,
+          thumbnailUrl: finalThumbnail,
+          duration: duration.trim() || '10:00',
+          isFreePreview,
+          attachedNotes: effectiveNotes,
+          lock_mode: lockMode,
+          prerequisite_ids: parsedPrereqIds,
+          required_progress_percentage: Math.max(0, Math.min(100, Number(requiredProgressPct) || 0)),
+          progress_scope: progressScope,
+          lock_answers:
+            lockAnswersOverride === 'locked'
+              ? true
+              : lockAnswersOverride === 'unlocked'
+              ? false
+              : null,
+          score_bands: useCustomScoreBands ? normalizeScoreBands(lessonScoreBands) : null,
+          assets: bundledAssets,
+          content_type: videoSourceMode === 'document' ? 'document' : 'video',
+          primary_document: videoSourceMode === 'document' ? primaryDoc : null,
+          selectedChunks: docChunks || [],
+          ...subtitleFields,
+          videoMetadata: {
+            title: cleanTitle,
+            description: effectiveNotes,
+            tags: [],
+            duration: duration.trim() || '10:00',
+          },
+          userRole,
+        });
+        if (!res?.item) throw new Error(res?.error || 'The lesson could not be saved.');
+        savedItem = res.item;
+        syncStatus = res.syncStatus;
       }
-    }
 
-    setSaving(false);
-    onSaved?.(savedItem);
-    onClose?.();
+      if (savedItem && selectedPdfId && videoSourceMode !== 'document') {
+        const mat = materials.find((m) => (m._id || m.id) === selectedPdfId);
+        if (mat) {
+          await attachExistingPdfToLecture({
+            itemId: savedItem.id || savedItem._id,
+            material: mat,
+            userRole,
+          });
+        }
+      }
+
+      onSaved?.(savedItem, syncStatus);
+      onClose?.();
+    } catch (error) {
+      setErrorMsg(error.message || 'Could not save the lesson.');
+    } finally {
+      setSaving(false);
+    }
   };
 
   return (
@@ -391,7 +475,7 @@ export default function EditLessonDrawer({
       data-testid="edit-lesson-drawer"
       className="fixed inset-0 z-50 flex justify-end bg-slate-950/60 backdrop-blur-xs"
       onClick={(e) => {
-        if (e.target === e.currentTarget) onClose?.();
+        if (e.target === e.currentTarget) attemptClose();
       }}
     >
       <div className="w-full max-w-lg h-full bg-white dark:bg-slate-900 border-l border-slate-200 dark:border-slate-800 shadow-2xl flex flex-col text-slate-900 dark:text-slate-100">
@@ -402,7 +486,7 @@ export default function EditLessonDrawer({
           </h2>
           <button
             type="button"
-            onClick={onClose}
+            onClick={attemptClose}
             aria-label="Close Edit Lesson drawer"
             className="p-1.5 rounded-lg text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-slate-100 cursor-pointer"
           >
@@ -431,51 +515,89 @@ export default function EditLessonDrawer({
             />
           </div>
 
-          {/* Video Source Radio Selector */}
+          {/* Structured Lesson Content Mode (Unified Add & Edit Flow) */}
           <div className="space-y-3">
             <span className="block text-xs font-bold text-slate-800 dark:text-slate-200">
-              Video Source
+              Lesson Content Type
             </span>
-            <div className="space-y-2">
-              <label className="flex items-center gap-2.5 text-xs font-semibold text-slate-700 dark:text-slate-300 cursor-pointer">
-                <input
-                  type="radio"
-                  name="drawer-video-source"
-                  value="upload"
-                  checked={videoSourceMode === 'upload'}
-                  onChange={() => setVideoSourceMode('upload')}
-                  className="accent-indigo-600"
-                />
-                <span>Upload File</span>
-              </label>
-              <label className="flex items-center gap-2.5 text-xs font-semibold text-slate-700 dark:text-slate-300 cursor-pointer">
-                <input
-                  type="radio"
-                  name="drawer-video-source"
-                  value="link"
-                  checked={videoSourceMode === 'link'}
-                  onChange={() => setVideoSourceMode('link')}
-                  className="accent-indigo-600"
-                />
-                <span>Paste Link (Google Drive, YouTube...)</span>
-              </label>
-              <label className="flex items-center gap-2.5 text-xs font-semibold text-slate-700 dark:text-slate-300 cursor-pointer">
-                <input
-                  type="radio"
-                  name="drawer-video-source"
-                  value="document"
-                  checked={videoSourceMode === 'document'}
-                  onChange={() => setVideoSourceMode('document')}
-                  className="accent-indigo-600"
-                />
-                <span>Document (PDF, PPT, PPTX, DOCX)</span>
-              </label>
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+              {[
+                { id: 'video', label: 'Video Lecture' },
+                { id: 'document', label: 'Notes / Document' },
+                { id: 'quiz', label: 'Standalone Quiz' },
+                { id: 'combined', label: 'Combined' },
+              ].map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => {
+                    setAuthoringType(tab.id);
+                    if (tab.id === 'document') setVideoSourceMode('document');
+                    else if (videoSourceMode === 'document') setVideoSourceMode('link');
+                  }}
+                  className={`px-2.5 py-2 rounded-xl text-[11px] font-bold border transition-colors cursor-pointer ${
+                    authoringType === tab.id
+                      ? 'bg-indigo-600 text-white border-indigo-600'
+                      : 'bg-slate-50 dark:bg-slate-950 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-800 hover:border-indigo-400'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              ))}
             </div>
 
-            {videoSourceMode === 'document' ? (
+            {authoringType === 'quiz' ? (
+              <div className="p-4 rounded-xl bg-emerald-500/10 border border-emerald-500/30 space-y-2 text-xs">
+                <p className="font-bold text-emerald-700 dark:text-emerald-300">
+                  Standalone Quiz Sub-Module
+                </p>
+                <p className="text-slate-600 dark:text-slate-300">
+                  Save this lesson and use MCQ Studio to add or import questions.
+                </p>
+                {onOpenMcqStudio && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenMcqStudio(lecture, title)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold cursor-pointer"
+                  >
+                    <BrainCircuit className="w-3.5 h-3.5" />
+                    <span>Open MCQ Studio ({(lecture?.cached_mcqs || []).length} MCQs)</span>
+                  </button>
+                )}
+              </div>
+            ) : (
+              <>
+                {(authoringType === 'video' || authoringType === 'combined') && (
+                  <div className="flex flex-wrap gap-3">
+                    <label className="flex items-center gap-2 text-xs font-semibold text-slate-700 dark:text-slate-300 cursor-pointer">
+                      <input
+                        type="radio"
+                        name="drawer-video-source"
+                        value="upload"
+                        checked={videoSourceMode === 'upload'}
+                        onChange={() => setVideoSourceMode('upload')}
+                        className="accent-indigo-600"
+                      />
+                      <span>Upload Video File</span>
+                    </label>
+                    <label className="flex items-center gap-2 text-xs font-semibold text-slate-700 dark:text-slate-300 cursor-pointer">
+                      <input
+                        type="radio"
+                        name="drawer-video-source"
+                        value="link"
+                        checked={videoSourceMode === 'link'}
+                        onChange={() => setVideoSourceMode('link')}
+                        className="accent-indigo-600"
+                      />
+                      <span>Paste Video Link</span>
+                    </label>
+                  </div>
+                )}
+
+            {(authoringType === 'document' || authoringType === 'combined') && (
               <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 space-y-2.5 text-xs">
                 <label className="block font-bold text-slate-700 dark:text-slate-300">
-                  Primary Lesson Document (PDF, PPT, PPTX, DOCX)
+                  {primaryDoc ? 'Replace Lesson Document (PDF, PPT, PPTX, DOCX)' : 'Lesson Document (PDF, PPT, PPTX, DOCX)'}
                 </label>
                 <input
                   type="file"
@@ -505,13 +627,26 @@ export default function EditLessonDrawer({
                         extracted = null;
                       }
                     }
+                    let dataUrl = '';
+                    if (f.size <= 4 * 1024 * 1024) {
+                      try {
+                        dataUrl = await new Promise((resolve, reject) => {
+                          const reader = new FileReader();
+                          reader.onload = () => resolve(String(reader.result || ''));
+                          reader.onerror = () => reject(reader.error);
+                          reader.readAsDataURL(f);
+                        });
+                      } catch {
+                        dataUrl = '';
+                      }
+                    }
                     const pages = Array.isArray(extracted?.pages) ? extracted.pages : [];
                     const docBase = {
                       id: docId,
                       type: docType,
                       title: cleanVideoTitleFromFilename(f.name) || f.name,
                       fileName: f.name,
-                      dataUrl: '',
+                      dataUrl,
                       text: extracted?.text || '',
                       pages,
                       chunks: Array.isArray(extracted?.chunks) ? extracted.chunks : [],
@@ -535,40 +670,69 @@ export default function EditLessonDrawer({
                             ]
                           : [],
                     };
-                    if (f.size <= 4 * 1024 * 1024) {
-                      const reader = new FileReader();
-                      reader.onload = () => setPrimaryDoc({ ...docBase, dataUrl: String(reader.result || '') });
-                      reader.readAsDataURL(f);
-                    } else {
-                      setPrimaryDoc(docBase);
-                    }
+                    setPrimaryDoc(docBase);
                     setTitle((prev) => (prev.trim() ? prev : docBase.title));
                   }}
                   className="w-full text-xs text-slate-600 dark:text-slate-300"
                 />
-                {primaryDoc && (
-                  <div className="flex items-center justify-between gap-2">
+                {(primaryDoc || selectedPdfId) && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
                     <p className="text-[11px] font-semibold text-emerald-600 dark:text-emerald-400 truncate">
-                      Selected {primaryDoc.type?.toUpperCase()}: {primaryDoc.fileName || primaryDoc.title}
-                      {primaryDoc.pageCount > 0 ? ` • ${primaryDoc.pageCount} pages/slides` : ''}
+                      {primaryDoc
+                        ? `${primaryDoc.type?.toUpperCase()}: ${primaryDoc.fileName || primaryDoc.title}${primaryDoc.pageCount > 0 ? ` • ${primaryDoc.pageCount} pages` : ''}`
+                        : `Attached PDF: ${lecture?.attached_pdf_title || selectedPdfId}`}
                     </p>
-                    <button
-                      type="button"
-                      data-testid="preview-primary-document-btn"
-                      onClick={() => {
-                        setPreviewAssetIdx(0);
-                        setPreviewPage(1);
-                        setShowPreviewModal(true);
-                      }}
-                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-[11px] font-bold shrink-0 cursor-pointer"
-                    >
-                      <Eye className="w-3 h-3" />
-                      <span>Preview</span>
-                    </button>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {primaryDoc && (
+                        <button
+                          type="button"
+                          data-testid="preview-primary-document-btn"
+                          onClick={() => {
+                            setPreviewAssetIdx(0);
+                            setPreviewPage(1);
+                            setShowPreviewModal(true);
+                          }}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-[11px] font-bold cursor-pointer"
+                        >
+                          <Eye className="w-3 h-3" />
+                          <span>Preview</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        data-testid="remove-lesson-document-btn"
+                        onClick={async () => {
+                          if (!window.confirm('Remove this attached document from the lesson?')) return;
+                          if (mode === 'edit' && lecture) {
+                            const removal = removeDocumentFromLecture({
+                              itemId: lecture.id || lecture._id,
+                              document: primaryDoc,
+                              userRole,
+                            });
+                            setPrimaryDoc(null);
+                            setSelectedPdfId('');
+                            const outcome = await removal;
+                            if (!outcome.ok) {
+                              setPrimaryDoc(primaryDoc);
+                              setSelectedPdfId(selectedPdfId);
+                            }
+                            setErrorMsg(outcome.error || outcome.syncError || '');
+                            return;
+                          }
+                          setPrimaryDoc(null);
+                          setSelectedPdfId('');
+                        }}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 text-rose-600 dark:text-rose-400 text-[11px] font-bold cursor-pointer"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                        <span>Remove</span>
+                      </button>
+                    </div>
                   </div>
                 )}
               </div>
-            ) : videoSourceMode === 'upload' ? (
+            )}
+            {(authoringType === 'video' || authoringType === 'combined') && (videoSourceMode === 'upload' ? (
               <div className="space-y-2">
                 {!selectedFile ? (
                   <div
@@ -683,10 +847,12 @@ export default function EditLessonDrawer({
                   </div>
                 )}
               </div>
+            ))}
+              </>
             )}
           </div>
 
-          {videoSourceMode !== 'document' && (
+          {authoringType !== 'document' && authoringType !== 'quiz' && (
             <>
               {/* Duration */}
               <div>
@@ -742,7 +908,7 @@ export default function EditLessonDrawer({
                   placeholder="Optional lesson notes or summary..."
                   className="w-full px-3 py-2 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs"
                 />
-                {videoSourceMode !== 'document' && (
+                {authoringType !== 'document' && authoringType !== 'quiz' && (
                   <>
                     <select
                       aria-label="Attach PDF to lesson"
@@ -967,17 +1133,16 @@ export default function EditLessonDrawer({
                                 ]
                               : [],
                         };
+                        setBundledAssets((prev) => [...prev, baseAsset]);
                         if (type !== 'video' && f.size <= 4 * 1024 * 1024) {
                           const reader = new FileReader();
                           reader.onload = () => {
-                            setBundledAssets((prev) => [
-                              ...prev,
-                              { ...baseAsset, dataUrl: String(reader.result || '') },
-                            ]);
+                            const dataUrl = String(reader.result || '');
+                            setBundledAssets((prev) =>
+                              prev.map((a) => (a.id === baseAsset.id ? { ...a, dataUrl } : a))
+                            );
                           };
                           reader.readAsDataURL(f);
-                        } else {
-                          setBundledAssets((prev) => [...prev, baseAsset]);
                         }
                       });
                     }}
@@ -1080,7 +1245,7 @@ export default function EditLessonDrawer({
           <div className="pt-3 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3">
             <button
               type="button"
-              onClick={onClose}
+              onClick={attemptClose}
               className="px-4 py-2 rounded-xl text-xs font-semibold text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
             >
               Cancel
@@ -1095,6 +1260,45 @@ export default function EditLessonDrawer({
           </div>
         </form>
       </div>
+
+      {confirmDiscardOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Discard unsaved lesson changes"
+          className="fixed inset-0 z-[70] flex items-center justify-center p-4 bg-slate-950/75 backdrop-blur-xs"
+        >
+          <div className="w-full max-w-sm rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 shadow-2xl space-y-3 text-slate-900 dark:text-slate-100">
+            <h3 className="text-sm font-extrabold">
+              {isUploading ? 'Upload in progress' : 'Discard unsaved changes?'}
+            </h3>
+            <p className="text-xs text-slate-600 dark:text-slate-400">
+              {isUploading
+                ? 'A file upload or save is still in progress. Closing now will cancel and discard your changes.'
+                : 'You have unsaved upload files or lesson changes. Are you sure you want to close without saving?'}
+            </p>
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setConfirmDiscardOpen(false)}
+                className="px-3.5 py-2 rounded-xl text-xs font-semibold border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+              >
+                Keep Editing
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setConfirmDiscardOpen(false);
+                  onClose?.();
+                }}
+                className="px-3.5 py-2 rounded-xl text-xs font-bold bg-rose-600 hover:bg-rose-700 text-white cursor-pointer"
+              >
+                Discard &amp; Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {showPreviewModal && (
         <div
@@ -1171,6 +1375,7 @@ export default function EditLessonDrawer({
                   );
                 }
                 if (activeAsset.type === 'pdf') {
+                  const pdfSrc = activeAsset.dataUrl || activeAsset.url || '';
                   return (
                     <div className="space-y-3">
                       <div className="flex items-center justify-between text-xs">
@@ -1192,24 +1397,42 @@ export default function EditLessonDrawer({
                           </button>
                         </div>
                       </div>
-                      <iframe
-                        title={activeAsset.title}
-                        src={`${activeAsset.dataUrl || activeAsset.url}#page=${previewPage}`}
-                        className="w-full h-[420px] rounded-xl border border-slate-200 dark:border-slate-800 bg-white"
-                      />
+                      {pdfSrc ? (
+                        <iframe
+                          title={activeAsset.title}
+                          src={`${pdfSrc}#page=${previewPage}`}
+                          className="w-full h-[420px] rounded-xl border border-slate-200 dark:border-slate-800 bg-white"
+                        />
+                      ) : (
+                        <p className="p-6 rounded-xl border border-slate-200 dark:border-slate-800 text-xs text-slate-500">
+                          Original PDF file is not available for inline preview. Re-upload the PDF to preview it directly.
+                        </p>
+                      )}
                     </div>
                   );
                 }
                 const slides = activeAsset.slides || [];
                 const slide = slides[previewPage - 1] || slides[0];
+                const origUrl = activeAsset.dataUrl || activeAsset.url || '';
                 return (
                   <div className="space-y-3">
-                    <div className="flex items-center justify-between text-xs">
+                    <div className="flex items-center justify-between text-xs gap-2">
                       <span className="font-bold flex items-center gap-1.5">
                         <FileText className="w-4 h-4 text-amber-500" />
-                        <span>PPT/PPTX Slide {previewPage} of {Math.max(1, slides.length)}</span>
+                        <span>
+                          {activeAsset.type === 'docx' ? 'DOCX Section' : 'PPT/PPTX Slide'} {previewPage} of {Math.max(1, slides.length)}
+                        </span>
                       </span>
                       <div className="flex items-center gap-2">
+                        {origUrl && (
+                          <a
+                            href={origUrl}
+                            download={activeAsset.fileName || activeAsset.title || `document.${activeAsset.type || 'docx'}`}
+                            className="px-2.5 py-1 rounded bg-indigo-600 text-white font-semibold"
+                          >
+                            Open Original File
+                          </a>
+                        )}
                         <button
                           type="button"
                           disabled={previewPage <= 1}

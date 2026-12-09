@@ -84,6 +84,9 @@ export default function Navbar({
   searchQuery = '',
   onSearchChange,
   streakDays = 0,
+  streakActiveDates,
+  longestStreak,
+  streakConsistency,
   theme = 'dark',
   onToggleTheme,
   serverNotifications = EMPTY_NOTIFICATIONS,
@@ -274,11 +277,11 @@ export default function Navbar({
   const safeCourses = Array.isArray(courseOptions) ? courseOptions.filter(Boolean) : [];
 
   return (
-    <header className="fixed top-0 inset-x-0 z-40 bg-white/95 dark:bg-[#090d16]/95 backdrop-blur-md border-b border-slate-200 dark:border-slate-800/80 text-slate-900 dark:text-slate-100 transition-colors">
-      <div className="max-w-7xl mx-auto px-4 sm:px-6">
-        <div className="flex items-center justify-between h-14 gap-3">
+    <header className="sticky top-0 z-40 shrink-0 bg-white/95 dark:bg-[#090d16]/95 backdrop-blur-md border-b border-slate-200 dark:border-slate-800/80 text-slate-900 dark:text-slate-100 transition-colors">
+      <div className="max-w-7xl mx-auto px-2 sm:px-6">
+        <div className="flex items-center justify-between h-14 gap-1.5 sm:gap-3">
           {/* Left: Brand Mark + Course Context Switcher */}
-          <div className="flex items-center gap-3 min-w-0">
+          <div className="flex items-center gap-1.5 min-w-0 sm:gap-2">
             <div className="flex items-center gap-2.5 shrink-0">
               <div className="w-8 h-8 rounded-xl bg-indigo-500 flex items-center justify-center text-white shadow-sm shadow-indigo-500/20">
                 <Bot className="w-4 h-4" />
@@ -291,13 +294,14 @@ export default function Navbar({
             {activeRoleKey === 'student' && safeCourses.length > 0 && (
               <>
                 <span className="text-slate-300 dark:text-slate-700 hidden sm:inline">/</span>
-                <div className="relative hidden sm:block">
+                <div className="relative hidden min-w-0 sm:block">
                   <select
                     aria-label="Active Course Context"
-                    value={selectedCourseId || safeCourses[0]?.id || safeCourses[0]?._id || ''}
+                    value={selectedCourseId || ''}
                     onChange={(e) => onSelectCourse?.(e.target.value)}
-                    className="appearance-none bg-slate-100 dark:bg-slate-900/90 hover:bg-slate-200/70 dark:hover:bg-slate-800/90 border border-slate-200 dark:border-slate-800 text-slate-900 dark:text-slate-100 text-xs font-semibold rounded-xl pl-3 pr-7 py-1.5 focus:outline-none focus:border-indigo-500 transition-colors cursor-pointer"
+                    className="w-full max-w-40 truncate appearance-none bg-slate-100 dark:bg-slate-900/90 hover:bg-slate-200/70 dark:hover:bg-slate-800/90 border border-slate-200 dark:border-slate-800 text-slate-900 dark:text-slate-100 text-xs font-semibold rounded-xl pl-3 pr-7 py-1.5 focus:outline-none focus:border-indigo-500 transition-colors cursor-pointer"
                   >
+                    <option value="">All Courses</option>
                     {safeCourses.map((course) => (
                       <option key={course.id || course._id} value={course.id || course._id}>
                         {course.title}
@@ -312,7 +316,7 @@ export default function Navbar({
 
           {/* Center: Global Command Search (Desktop — Student & Teacher only) */}
           {showGlobalSearch ? (
-            <div className="flex-1 max-w-md hidden md:flex items-center" ref={searchContainerRef}>
+            <div className="flex-1 min-w-0 max-w-md hidden md:flex items-center" ref={searchContainerRef}>
             <div className="relative w-full">
               <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
               <input
@@ -356,7 +360,7 @@ export default function Navbar({
                       No matching courses, modules, lectures, or PDFs.
                     </div>
                   ) : (
-                    <div className="max-h-72 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800/80">
+                    <div className="max-h-[min(18rem,55dvh)] overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800/80">
                       {liveSearchResults.map((res) => (
                         <button
                           key={res.id}
@@ -391,7 +395,7 @@ export default function Navbar({
           )}
 
           {/* Right: Streak Pill, Notes Trigger, Notification Bell, Locked Profile */}
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-1 shrink-0 sm:gap-2">
             {showGlobalSearch && (
               <button
                 type="button"
@@ -419,7 +423,9 @@ export default function Navbar({
             )}
 
             {activeRoleKey === 'student' && (
-              <StreakBadge streakDays={streakDays} className="hidden sm:inline-flex" />
+              <StreakBadge streakDays={streakDays} activeDates={streakActiveDates || []}
+                longestStreak={longestStreak} consistency30dPct={streakConsistency}
+                className="hidden sm:inline-flex" />
             )}
 
             {activeRoleKey === 'student' && (
@@ -430,7 +436,7 @@ export default function Navbar({
                 }
                 title="Toggle Study Notes"
                 aria-expanded={notepadOpen && notepadOriginId === 'navbar-notes'}
-                className={`relative inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold border transition-colors cursor-pointer ${
+                className={`relative inline-flex items-center gap-1.5 px-2 py-1.5 sm:px-3 rounded-xl text-xs font-semibold border transition-colors cursor-pointer ${
                   notepadOpen
                     ? 'bg-indigo-500/15 border-indigo-500/40 text-indigo-600 dark:text-indigo-300'
                     : 'bg-slate-100 dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-200/70 dark:hover:bg-slate-800'
@@ -445,7 +451,7 @@ export default function Navbar({
             )}
 
             {/* Notification Bell with Sticky Header & Scrollable List */}
-            <div className="relative" ref={notificationsRef}>
+            <div className="sm:relative" ref={notificationsRef}>
               <button
                 type="button"
                 onClick={() => {
@@ -468,7 +474,7 @@ export default function Navbar({
               </button>
 
               {showNotifications && (
-                <div className="absolute right-0 mt-2 w-80 max-w-[calc(100vw-2rem)] bg-white dark:bg-slate-900 rounded-2xl shadow-2xl border border-slate-200 dark:border-slate-800 overflow-hidden z-50">
+                <div className="absolute right-0 mt-2 w-80 max-sm:inset-x-2 max-sm:top-full max-sm:w-auto max-sm:max-w-none max-w-[calc(100vw-2rem)] bg-white dark:bg-slate-900 rounded-2xl shadow-2xl border border-slate-200 dark:border-slate-800 overflow-hidden z-50">
                   <div className="sticky top-0 z-10 bg-white dark:bg-slate-900 flex items-center justify-between px-4 py-2.5 border-b border-slate-200 dark:border-slate-800 gap-2">
                     <span className="font-bold text-xs text-slate-900 dark:text-slate-100">
                       Notifications {unreadCount > 0 ? `(${unreadCount})` : ''}
@@ -589,9 +595,9 @@ export default function Navbar({
                 <div className="w-8 h-8 rounded-full bg-indigo-500/15 dark:bg-indigo-500/20 border border-indigo-500/40 flex items-center justify-center text-indigo-700 dark:text-indigo-300 text-xs font-bold shrink-0">
                   {displayInitials}
                 </div>
-                <div className="hidden lg:block text-left">
+                <div className="hidden min-w-0 max-w-40 xl:block text-left">
                   <div className="flex items-center gap-1.5">
-                    <p className="text-xs font-bold text-slate-900 dark:text-slate-100 leading-none">
+                    <p className="truncate text-xs font-bold text-slate-900 dark:text-slate-100 leading-none">
                       {displayName}
                     </p>
                     {studentCode && (
@@ -618,7 +624,7 @@ export default function Navbar({
                 <div
                   role="menu"
                   aria-label="Account profile menu"
-                  className="absolute right-0 mt-2 w-72 max-w-[calc(100vw-2rem)] bg-white dark:bg-slate-900 rounded-2xl shadow-2xl border border-slate-200 dark:border-slate-800 p-3 z-50 space-y-3"
+                  className="absolute right-0 mt-2 w-72 max-w-[calc(100vw-2rem)] max-h-[calc(100dvh-5rem)] overflow-y-auto bg-white dark:bg-slate-900 rounded-2xl shadow-2xl border border-slate-200 dark:border-slate-800 p-3 z-50 space-y-3"
                 >
                   {/* Identity */}
                   <div className="flex items-center gap-2.5 px-2 py-1">
@@ -745,11 +751,12 @@ export default function Navbar({
             {activeRoleKey === 'student' && safeCourses.length > 0 && (
               <select
                 aria-label="Mobile Active Course Context"
-                value={selectedCourseId || safeCourses[0]?.id || safeCourses[0]?._id || ''}
+                value={selectedCourseId || ''}
                 onChange={(e) => onSelectCourse?.(e.target.value)}
                 className="w-full bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-900 dark:text-slate-100 text-xs font-semibold rounded-xl px-3 py-2 focus:outline-none focus:border-indigo-500"
               >
-                {safeCourses.map((course) => (
+                <option value="">All Courses</option>
+                    {safeCourses.map((course) => (
                   <option key={course.id || course._id} value={course.id || course._id}>
                     {course.title}
                   </option>

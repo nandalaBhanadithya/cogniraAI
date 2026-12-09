@@ -1,7 +1,7 @@
 // src/services/emailService.js
 // Production Email Delivery Client via Netlify Serverless Relay (/.netlify/functions/send-email)
 
-import { renderEmailTemplate } from './emailTemplates';
+import { renderEmailTemplate } from './emailTemplates.js';
 
 const SEND_EMAIL_ENDPOINT =
   (typeof import.meta !== 'undefined' && import.meta.env?.VITE_SEND_EMAIL_ENDPOINT) ||

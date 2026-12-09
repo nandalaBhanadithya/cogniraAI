@@ -1,7 +1,7 @@
 // src/components/student/__tests__/StreakBadge.test.jsx
 import React from 'react';
-import { describe, it, expect, afterEach } from 'vitest';
-import { render, screen, cleanup } from '@testing-library/react';
+import { describe, it, expect, afterEach, vi } from 'vitest';
+import { render, screen, cleanup, fireEvent, within } from '@testing-library/react';
 import '@testing-library/jest-dom/vitest';
 
 import StreakBadge from '../StreakBadge';
@@ -17,7 +17,7 @@ describe('StreakBadge dynamic fire scaling & 21-day glow', () => {
     let badge = screen.getByTestId('streak-badge');
     let flame = screen.getByTestId('streak-flame-icon');
     expect(badge).toHaveAttribute('data-streak-tier', 'dormant');
-    expect(flame).toHaveClass('text-slate-500', 'fill-none', 'scale-95', 'opacity-60');
+    expect(flame).toHaveClass('text-slate-500', 'fill-transparent', 'scale-95', 'opacity-60');
     expect(badge).not.toHaveClass('border-amber-400/60');
 
     rerender(<StreakBadge streakDays={5} />);
@@ -46,6 +46,31 @@ describe('StreakBadge dynamic fire scaling & 21-day glow', () => {
     );
     expect(badge).toHaveClass('border-amber-400/60', 'shadow-[0_0_20px_rgba(245,158,11,0.35)]');
   });
+});
+
+it('shows the monthly activity on hover and focus, and fills sparse current streak dates', () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date('2026-02-10T12:00:00Z'));
+  try {
+    render(<StreakBadge streakDays={4} activeDates={['2026-02-06', '2026-02-10']} longestStreak={12} />);
+    const button = screen.getByRole('button', { name: /4-Day Streak/i });
+    fireEvent.mouseEnter(button);
+    const preview = within(screen.getByRole('tooltip'));
+    expect(preview.getAllByRole('img')).toHaveLength(28);
+    expect(preview.getByRole('img', { name: /day 10 \(today\).*Active/ })).toBeInTheDocument();
+    expect(preview.getByRole('img', { name: /day 9 .*Active/ })).toBeInTheDocument();
+    expect(preview.getByRole('img', { name: /day 5 .*Inactive/ })).toBeInTheDocument();
+    expect(preview.getByRole('img', { name: /day 11 .*Future/ })).toBeInTheDocument();
+    expect(screen.getByRole('tooltip')).toHaveTextContent(/Active days 5 .* Longest streak 12/);
+    fireEvent.mouseLeave(button);
+    expect(screen.queryByRole('tooltip')).toBeNull();
+    fireEvent.focus(button);
+    expect(button).toHaveAttribute('aria-describedby', screen.getByRole('tooltip').id);
+    fireEvent.keyDown(button, { key: 'Escape' });
+    expect(screen.queryByRole('tooltip')).toBeNull();
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 describe('CohortStandingsCard relative calculations & empty fallback', () => {

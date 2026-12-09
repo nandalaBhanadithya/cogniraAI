@@ -1,9 +1,12 @@
+import { documentIds, expandDocumentIds, lessonDocumentRecords, stripDocumentReferences } from '../utils/documentReferences.js';
+import { getStoredToken } from './authService.js';
+import { getStudentAliasIds } from './apiClient.js';
 // src/services/dbClient.js
 import {
   deduplicateQuestionBank,
   drawStratifiedSixQuestions,
-} from './quizEngine';
-import { enqueueOfflineMutation } from './offlineSyncQueue';
+} from './quizEngine.js';
+import { enqueueOfflineMutation } from './offlineSyncQueue.js';
 
 const DB_GATEWAY_URL = '/.netlify/functions/db-gateway';
 const FALLBACK_STORAGE_KEY = 'cogniraai_db_fallback_v2';
@@ -36,6 +39,7 @@ function safeSetItem(key, value) {
   try {
     if (typeof window === 'undefined' || !window.localStorage) return;
     window.localStorage.setItem(key, value);
+    return true;
   } catch {
     // ignore storage quota or privacy mode errors
   }
@@ -608,9 +612,10 @@ async function postDbGateway(body) {
       typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
         ? AbortSignal.timeout(4000)
         : undefined;
+    const token = body.action === 'save_attempt' ? getStoredToken() : '';
     const res = await fetch(DB_GATEWAY_URL, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
       body: JSON.stringify(body),
       signal,
     });
@@ -716,8 +721,9 @@ function mergeDedupeAttempts(...lists) {
 export function getCachedQuizAttempts(studentId = DEFAULT_STUDENT_ID) {
   const db = readFallbackDb();
   const merged = mergeDedupeAttempts(db.attempts || [], readDedicatedQuizAttempts());
+  const aliases = studentId ? getStudentAliasIds(studentId) : null;
   return merged
-    .filter((a) => (a.studentId || a.student_id || DEFAULT_STUDENT_ID) === studentId)
+    .filter((a) => !aliases || aliases.has(a.studentId || a.student_id || a.userId || a.user_id || DEFAULT_STUDENT_ID))
     .map(normalizeAttempt);
 }
 
@@ -1005,97 +1011,124 @@ export function getCachedCoursePdfs(courseId) {
     : base;
 }
 
+const DOCUMENT_DELETIONS_KEY = 'cogniraai_document_deletions_v1';
+
+function getDocumentDeletions() {
+  try {
+    return JSON.parse(safeGetItem(DOCUMENT_DELETIONS_KEY) || '{}') || {};
+  } catch {
+    return {};
+  }
+}
+
+export function getDeletedDocumentIds() {
+  return new Set(Object.keys(getDocumentDeletions()));
+}
+
+const documentReferenceFields = ['materialId', 'material_id', 'documentId', 'document_id'];
+function purgeCachedDocuments(ids) {
+  const db = readFallbackDb();
+  for (const key of ['materials', 'libraryPdfs', 'coursePdfs']) {
+    db[key] = (db[key] || []).filter((record) => !documentIds(record).some((id) => ids.has(id)));
+  }
+  for (const key of ['documentChunks', 'quizzes', 'questionBank', 'flashcards']) {
+    db[key] = (db[key] || []).filter((record) =>
+      !documentReferenceFields.some((field) => ids.has(String(record[field] ?? '').trim())));
+  }
+  writeFallbackDb(db);
+}
+
+export function applySyncedDocumentDeletions(ids) {
+  if (!Array.isArray(ids) || !ids.length) return;
+  const deletions = getDocumentDeletions();
+  const newlyDeleted = new Set(ids.filter((id) => !Object.hasOwn(deletions, id)));
+  if (!newlyDeleted.size) return;
+  for (const id of newlyDeleted) deletions[id] = '';
+  safeSetItem(DOCUMENT_DELETIONS_KEY, JSON.stringify(deletions));
+  purgeCachedDocuments(newlyDeleted);
+  const vault = readPdfVaultFallback();
+  for (const id of newlyDeleted) {
+    delete vault[id];
+    void idbDeletePdfVault(id);
+  }
+  writePdfVaultFallback(vault);
+  window.dispatchEvent(new Event('cognira-materials-updated'));
+}
+
+const documentDeletesInFlight = new Map();
+function syncDocumentDeletion(targetId, userRole) {
+  if (documentDeletesInFlight.has(targetId)) return documentDeletesInFlight.get(targetId);
+  const request = (async () => {
+    try {
+      const token = getStoredToken();
+      const res = await fetch(`/api/documents/${encodeURIComponent(targetId)}`, {
+        method: 'DELETE',
+        headers: { 'x-user-role': userRole, ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+        signal: AbortSignal.timeout(5000),
+      });
+      const result = await res.json().catch(() => null);
+      if (!res.ok || result?.status !== 'deleted') {
+        throw new Error(result?.error || (result?.configured === false
+          ? 'Document sync is unavailable.' : `Document server did not confirm deletion (HTTP ${res.status}).`));
+      }
+      applySyncedDocumentDeletions(result.deleted_ids);
+      const latest = getDocumentDeletions();
+      for (const id of Object.keys(latest)) if (latest[id] === targetId) latest[id] = '';
+      safeSetItem(DOCUMENT_DELETIONS_KEY, JSON.stringify(latest));
+      return { remoteSynced: true };
+    } catch (error) {
+      return { remoteSynced: false, syncError: error.message || 'Document sync failed.' };
+    }
+  })().finally(() => documentDeletesInFlight.delete(targetId));
+  documentDeletesInFlight.set(targetId, request);
+  return request;
+}
+
+export function retryDocumentDeletions(userRole) {
+  if (userRole !== 'teacher' && userRole !== 'admin') return Promise.resolve([]);
+  return Promise.all([...new Set(Object.values(getDocumentDeletions()).filter(Boolean))]
+    .map((id) => syncDocumentDeletion(id, userRole)));
+}
+
 export async function deleteDocumentCascade({ documentId, userRole = 'teacher' }) {
-  if (userRole !== 'teacher') {
+  if (userRole !== 'teacher' && userRole !== 'admin') {
     return { error: 'Forbidden: Teacher role required.', status: 403 };
   }
-  if (!documentId) {
-    return { error: 'Missing documentId', status: 400 };
-  }
+  const targetId = String(documentId ?? '').trim();
+  if (!targetId) return { error: 'Missing document ID.', status: 400 };
 
   const db = readFallbackDb();
-  const matExists = (db.materials || []).some((m) => (m._id || m.id) === documentId);
-  const matchingChunks = (db.documentChunks || []).filter((c) => c.document_id === documentId);
-
-  db.materials = (db.materials || []).filter((m) => (m._id || m.id) !== documentId);
-  db.libraryPdfs = (db.libraryPdfs || []).filter((m) => (m._id || m.id) !== documentId);
-  db.coursePdfs = (db.coursePdfs || []).filter((m) => (m._id || m.id) !== documentId);
-  db.documentChunks = (db.documentChunks || []).filter((c) => c.document_id !== documentId);
-  db.quizzes = (db.quizzes || []).filter((q) => (q.materialId || q.material_id) !== documentId);
-  db.questionBank = (db.questionBank || []).filter((q) => q.materialId !== documentId);
-  db.flashcards = (db.flashcards || []).filter(
-    (f) => (f.materialId || f.material_id) !== documentId
-  );
-  writeFallbackDb(db);
+  let playlist;
+  try {
+    playlist = JSON.parse(safeGetItem(PLAYLIST_STORAGE_KEY) || 'null');
+  } catch {
+    // The deletion can still proceed when the cached playlist is unreadable.
+  }
+  const ids = expandDocumentIds(new Set([targetId]), [
+    ...(db.materials || []), ...(db.libraryPdfs || []), ...(db.coursePdfs || []),
+    ...(playlist?.items || []).flatMap(lessonDocumentRecords),
+  ]);
+  const deletions = getDocumentDeletions();
+  for (const id of ids) deletions[id] = targetId;
+  if (!safeSetItem(DOCUMENT_DELETIONS_KEY, JSON.stringify(deletions))) {
+    return { error: 'Could not save the deletion locally. Free browser storage and try again.', status: 500 };
+  }
+  const chunksRemoved = (db.documentChunks || []).filter((chunk) => ids.has(String(chunk.document_id))).length;
+  purgeCachedDocuments(ids);
 
   const vault = readPdfVaultFallback();
-  if (vault[documentId]) {
-    delete vault[documentId];
-    writePdfVaultFallback(vault);
+  for (const id of ids) delete vault[id];
+  writePdfVaultFallback(vault);
+  if (playlist) safeSetItem(PLAYLIST_STORAGE_KEY, JSON.stringify(stripDocumentReferences(playlist, ids)));
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('cognira-materials-updated', { detail: { documentId: targetId } }));
+    window.dispatchEvent(new Event('cognira-playlist-updated'));
   }
-  await idbDeletePdfVault(documentId);
-
-  try {
-    if (typeof window !== 'undefined') {
-      const rawPl = safeGetItem(PLAYLIST_STORAGE_KEY);
-      if (rawPl) {
-        const plStore = JSON.parse(rawPl);
-        const nextItems = (plStore.items || []).map((it) => ({
-          ...it,
-          attached_pdf_id: it.attached_pdf_id === documentId ? null : it.attached_pdf_id,
-          attachedPdfs: Array.isArray(it.attachedPdfs)
-            ? it.attachedPdfs.filter((p) => p.id !== documentId)
-            : it.attachedPdfs,
-        }));
-        const nextChunks = (plStore.itemChunks || []).filter(
-          (c) => c.document_id !== documentId
-        );
-        safeSetItem(
-          PLAYLIST_STORAGE_KEY,
-          JSON.stringify({ ...plStore, items: nextItems, itemChunks: nextChunks })
-        );
-      }
-      window.dispatchEvent(
-        new CustomEvent('cognira-materials-updated', { detail: { documentId } })
-      );
-      window.dispatchEvent(new Event('cognira-playlist-updated'));
-    }
-  } catch {
-    // ignore storage errors
-  }
-
-  let remoteResult = null;
-  try {
-    const res = await fetch(`/api/documents/${encodeURIComponent(documentId)}`, {
-      method: 'DELETE',
-      headers: {
-        'x-user-role': userRole,
-      },
-    });
-    if (res.ok) {
-      remoteResult = await res.json();
-    }
-  } catch {
-    // fall through
-  }
-
-  if (!remoteResult) {
-    remoteResult = await postDbGateway({
-      action: 'delete_document',
-      documentId,
-      userRole,
-    });
-  }
-
-  if (!matExists && matchingChunks.length === 0 && !remoteResult?.status) {
-    return { error: 'Document not found', status: 404 };
-  }
-
-  return {
-    status: 'deleted',
-    document_id: documentId,
-    chunks_removed: remoteResult?.chunks_removed ?? matchingChunks.length,
-  };
+  const [sync] = await Promise.all([
+    syncDocumentDeletion(targetId, userRole),
+    Promise.all([...ids].map((id) => idbDeletePdfVault(id))),
+  ]);
+  return { status: 'deleted', document_id: targetId, chunks_removed: chunksRemoved, ...sync };
 }
 
 export async function uploadPdfBinaryToCloud(pdfId, arrayBuffer, meta = {}) {
@@ -1301,6 +1334,7 @@ export async function saveQuizAttempt({
   scorePct,
   aiDiagnosis,
   weakTopics = [],
+  review = {},
 }) {
   const id = generateId('att');
   const record = {
@@ -1311,6 +1345,7 @@ export async function saveQuizAttempt({
     materialId,
     ...(playlistId ? { playlistId } : {}),
     scorePct,
+    review,
     telemetry: answersTelemetry || {},
     analysisReport: aiDiagnosis || {},
     weakTopics: Array.isArray(weakTopics) ? weakTopics : [],

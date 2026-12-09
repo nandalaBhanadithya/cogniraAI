@@ -247,6 +247,23 @@ function paginateTextIntoPages(rawText, charsPerPage = 1800) {
 /**
  * Browser-native .docx extractor using DecompressionStream on word/document.xml.
  */
+export function stripRawXmlMarkup(raw = '') {
+  if (!raw) return '';
+  return String(raw)
+    .replace(/<w:p\b[^>]*>/gi, '\n')
+    .replace(/<\/w:p>/gi, '\n')
+    .replace(/<w:br\b[^>]*\/?>/gi, '\n')
+    .replace(/<w:tab\b[^>]*\/?>/gi, ' ')
+    .replace(/<[^>]+>/g, '')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
 export async function extractDocxLossless(file) {
   const arrayBuffer = await file.arrayBuffer();
   const bytes = new Uint8Array(arrayBuffer);
@@ -296,14 +313,15 @@ export async function extractDocxLossless(file) {
   if (pMatches && pMatches.length > 0) {
     for (const pXml of pMatches) {
       const runs = pXml.match(/<w:t[^>]*>([\s\S]*?)<\/w:t>/g) || [];
-      const line = runs
-        .map((r) => r.replace(/<w:t[^>]*>/, '').replace(/<\/w:t>/, ''))
-        .join('')
-        .replace(/\s+$/g, '');
+      const line = stripRawXmlMarkup(
+        runs
+          .map((r) => r.replace(/<w:t[^>]*>/, '').replace(/<\/w:t>/, ''))
+          .join('')
+      );
       if (line.trim()) paragraphs.push(line);
     }
   } else {
-    const stripped = xmlText.replace(/<[^>]+>/g, ' ').replace(/[ \t]+/g, ' ').trim();
+    const stripped = stripRawXmlMarkup(xmlText).replace(/[ \t]+/g, ' ').trim();
     if (stripped) paragraphs.push(stripped);
   }
 

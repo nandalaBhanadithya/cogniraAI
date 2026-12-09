@@ -1,3 +1,4 @@
+import { activeSigningSecret, enrollmentPlaybackEnabled, adminRoles, staffRoles, hasDefaultDemoPassword, verifiedAccount } from './lib/access.mjs';
 // netlify/functions/auth.mjs
 import crypto from 'node:crypto';
 import { MongoClient } from 'mongodb';
@@ -159,6 +160,33 @@ export default async (req) => {
   const usersCol = db.collection('users');
   await ensureSeededUsers(usersCol);
   const { action } = body || {};
+  if (action === 'delete_user') {
+    const account = await verifiedAccount(req, db);
+    if (!account || !adminRoles.includes(account.role)) {
+      return Response.json({ ok: false, error: 'Authorized administrator required.' }, { status: 403 });
+    }
+    const userId = typeof body.userId === 'string' ? body.userId.trim() : '';
+    if (!userId || userId === account.id || ['usr-admin-root', 'usr-student-alex', 'usr-teacher-aris'].includes(userId)) {
+      return Response.json({ ok: false, error: 'This account cannot be deleted.' }, { status: 403 });
+    }
+    const filter = { id: userId, ...(account.role === 'co_admin' && { role: { $nin: adminRoles } }) };
+    const result = await usersCol.deleteOne(filter);
+    if (!result.deletedCount) {
+      return Response.json({ ok: false, error: 'Account unavailable or protected.' }, { status: 404 });
+    }
+    return Response.json({ ok: true, deletedUserId: userId });
+  }
+  if (enrollmentPlaybackEnabled() || activeSigningSecret()) {
+    const accountMutations = ['create_user_temp', 'provision_user', 'admin_reset_temp_password',
+      'approve_user', 'reject_user', 'suspend_user', 'reactivate_user'];
+    if (accountMutations.includes(action) || action === 'list_users') {
+      const account = await verifiedAccount(req, db);
+      const permitted = action === 'list_users' ? staffRoles : adminRoles;
+      if (!account || !permitted.includes(account.role)) {
+        return Response.json({ ok: false, error: 'Authorized LMS account required.' }, { status: 403 });
+      }
+    }
+  }
 
   if (action === 'request_access') {
     const email = String(body.email || '').trim().toLowerCase();
@@ -185,8 +213,17 @@ export default async (req) => {
 
   if (action === 'login') {
     const email = String(body.email || '').trim().toLowerCase();
-    const user = await usersCol.findOne({ email });
-    if (!matchesPassword(user, body.password)) {
+    let user = await usersCol.findOne({ email });
+    const bootstrapPassword = process.env.LMS_BOOTSTRAP_ADMIN_PASSWORD;
+    if (activeSigningSecret() && user?.id === 'usr-admin-root' && hasDefaultDemoPassword(user) &&
+        bootstrapPassword?.length >= 16 && hashPassword(body.password) === hashPassword(bootstrapPassword)) {
+      const passwordHash = hashPassword(bootstrapPassword);
+      const result = await usersCol.updateOne({ _id: user._id, passwordHash: user.passwordHash }, {
+        $set: { passwordHash }, $unset: { password: '' },
+      });
+      if (result.matchedCount) user = { ...user, password: undefined, passwordHash };
+    }
+    if (!matchesPassword(user, body.password) || (enrollmentPlaybackEnabled() && hasDefaultDemoPassword(user))) {
       return Response.json({ ok: false, error: 'Invalid email or password.' }, { status: 401 });
     }
     if (user.status === 'pending') {
@@ -291,7 +328,8 @@ export default async (req) => {
       return Response.json({ ok: false, error: 'Permanent password must be at least 8 characters.' }, { status: 400 });
     }
     const user = await usersCol.findOne({ email });
-    if (!matchesPassword(user, body.currentTempPassword)) {
+    if (!matchesPassword(user, body.currentTempPassword) ||
+        ((enrollmentPlaybackEnabled() || activeSigningSecret()) && (hasDefaultDemoPassword(user) || user.status !== 'active'))) {
       return Response.json({ ok: false, error: 'Invalid credentials for password update.' }, { status: 401 });
     }
     const updatedFields = {
@@ -326,7 +364,7 @@ export default async (req) => {
   }
 
   if (action === 'reject_user') {
-    await usersCol.deleteOne({ id: body.userId });
+    await usersCol.deleteOne({ id: body.userId, status: 'pending' });
     const docs = await usersCol.find({}).sort({ createdAt: -1 }).limit(500).toArray();
     return Response.json({ ok: true, users: docs.map(sanitizeServerUser) }, { status: 200 });
   }

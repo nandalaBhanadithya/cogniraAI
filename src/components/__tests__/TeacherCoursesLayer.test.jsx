@@ -7,7 +7,7 @@ import TeacherStudio from '../TeacherStudio';
 import * as assignmentService from '../../services/assignmentService';
 import * as playlistClient from '../../services/playlistClient';
 
-describe('Two-Layer Teacher Studio Course Management (Layer 1 Cover Cards -> Layer 2 Tree)', () => {
+describe('Teacher Studio course workbench', () => {
   beforeEach(() => {
     localStorage.clear();
     playlistClient.resetPlaylistStoreForTests?.();
@@ -24,7 +24,7 @@ describe('Two-Layer Teacher Studio Course Management (Layer 1 Cover Cards -> Lay
     vi.restoreAllMocks();
   });
 
-  it('renders My Courses cover card grid by default without rendering module trees inline', async () => {
+  it('opens with a searchable course list and a single create action', async () => {
     await playlistClient.createPlaylist({
       title: 'System Design',
       description: 'Distributed caching, sharding, and consensus protocols.',
@@ -35,15 +35,10 @@ describe('Two-Layer Teacher Studio Course Management (Layer 1 Cover Cards -> Lay
     render(<TeacherStudio userRole="teacher" />);
 
     expect(await screen.findByTestId('teacher-my-courses-layer1')).toBeInTheDocument();
-    expect(screen.getByText('My Courses')).toBeInTheDocument();
-    expect(screen.getByText('System Design')).toBeInTheDocument();
-    expect(
-      screen.getByText('Distributed caching, sharding, and consensus protocols.')
-    ).toBeInTheDocument();
-    expect(screen.getAllByRole('button', { name: /Manage Course/i }).length).toBeGreaterThanOrEqual(2);
-    expect(screen.getAllByText(/\d+ Lectures? • \d+ Students?/i).length).toBeGreaterThanOrEqual(2);
+    expect(screen.getByRole('heading', { name: 'Courses' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Manage Course: System Design' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'New Course' })).toBeInTheDocument();
 
-    // Module trees must NOT be rendered inline in Layer 1
     expect(screen.queryByTestId('teacher-course-manager-layer2')).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /\+ Add Module/i })).not.toBeInTheDocument();
   });
@@ -84,7 +79,7 @@ describe('Two-Layer Teacher Studio Course Management (Layer 1 Cover Cards -> Lay
     expect(await screen.findByTestId('teacher-course-manager-layer2')).toBeInTheDocument();
   });
 
-  it('filters courses in My Courses search and updates cover card when saving custom coverImageUrl', async () => {
+  it('filters the course list and updates the selected course cover', async () => {
     const created = await playlistClient.createPlaylist({
       title: 'Operating Systems',
       description: 'Processes, threads, and virtual memory.',
@@ -104,9 +99,8 @@ describe('Two-Layer Teacher Studio Course Management (Layer 1 Cover Cards -> Lay
 
     fireEvent.change(searchInput, { target: { value: '' } });
 
-    // Edit Course & Cover via ⋮ menu
-    fireEvent.click(screen.getByRole('button', { name: 'Course actions for Operating Systems' }));
-    fireEvent.click(screen.getByRole('menuitem', { name: /Edit Course & Cover/i }));
+    fireEvent.click(screen.getByRole('button', { name: 'Manage Course: Operating Systems' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Edit Course' }));
 
     expect(await screen.findByTestId('published-content-editor')).toBeInTheDocument();
     const coverInput = screen.getByLabelText('Cover Image URL');
@@ -117,10 +111,22 @@ describe('Two-Layer Teacher Studio Course Management (Layer 1 Cover Cards -> Lay
     fireEvent.click(screen.getByRole('button', { name: /Save Changes/i }));
 
     await waitFor(() => {
-      const card = screen.getByTestId(`instructor-course-card-${osId}`);
+      const card = screen.getByTestId('teacher-course-manager-layer2');
       const img = card.querySelector('img');
       expect(img).toBeTruthy();
       expect(img.getAttribute('src')).toBe('https://example.com/os-cover.png');
     });
   });
+
+  it('opens the selected course queue and returns to the same course panel', async () => {
+    const { playlist } = await playlistClient.createPlaylist({ title: 'Operating Systems' });
+    render(<TeacherStudio userRole="teacher" />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Manage Course: Operating Systems' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Assignments', exact: true }));
+    fireEvent.click(screen.getByRole('button', { name: 'Open course queue' }));
+    expect(screen.getByLabelText('Course')).toHaveValue(playlist.id);
+    fireEvent.click(screen.getByRole('button', { name: 'Back to Operating Systems' }));
+    expect(screen.getByRole('button', { name: 'Assignments', exact: true })).toHaveAttribute('aria-pressed', 'true');
+  });
+
 });

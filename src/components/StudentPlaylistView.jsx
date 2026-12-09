@@ -20,6 +20,8 @@ const COVER_GRADIENTS = [
 export default function StudentPlaylistView({
   studentId = DEFAULT_STUDENT_ID,
   onLaunchCourse,
+  assignmentBadges = {},
+  onOpenAssignments,
 }) {
   const authenticatedStudentId = studentId || DEFAULT_STUDENT_ID;
   const [data, setData] = useState(() => listAssignedPlaylistsForStudent(authenticatedStudentId));
@@ -138,6 +140,15 @@ export default function StudentPlaylistView({
                     {pl.description ||
                       'Structured video lectures, reference materials, and active mastery quizzes.'}
                   </p>
+
+                  {Object.hasOwn(assignmentBadges, plId) && onOpenAssignments && (
+                    <button type="button"
+                      aria-label={`Assignments for ${pl.title} (${assignmentBadges[plId]} pending)`}
+                      onClick={(event) => { event.stopPropagation(); onOpenAssignments(plId); }}
+                      className="self-start rounded-full bg-amber-100 px-3 py-1.5 text-xs font-bold text-amber-900 hover:bg-amber-200">
+                      {assignmentBadges[plId] ? `${assignmentBadges[plId]} pending ? Assignments` : 'Assignments'}
+                    </button>
+                  )}
 
                   {/* Dual Progress Bars */}
                   <div className="space-y-2.5">

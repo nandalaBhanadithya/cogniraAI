@@ -1,10 +1,18 @@
 // src/services/quizSampler.js
 import { getQuestionBank, DEFAULT_STUDENT_ID } from './dbClient';
-import { listTeacherPlaylists } from './playlistClient';
+import { listLearnerActivityLogs, listTeacherPlaylists } from './playlistClient';
 
 export const MAX_QUIZ_ATTEMPTS = 4;
 
+// Extra reading time is 10 seconds per started 50 words above 150.
+export function getQuizQuestionTimeSeconds(questionText = '') {
+  const wordCount = String(questionText || '').trim().split(/\s+/).filter(Boolean).length;
+  return 40 + Math.ceil(Math.max(0, wordCount - 150) / 50) * 10;
+}
+
 const memoryAttemptCounts = new Map();
+const HOUR = 3_600_000;
+const LOCKOUT = 4 * 24 * HOUR;
 
 export function computeQuestionsPerQuiz(availableCount, divisor = 4) {
   const safeDiv = divisor === 5 ? 5 : 4;
@@ -17,31 +25,59 @@ function getAttemptCountKey(userId, quizKey) {
   return `cognira_quiz_attempts_${userId || DEFAULT_STUDENT_ID}_${quizKey || 'general'}`;
 }
 
-export function getQuizAttemptsUsed(userId = DEFAULT_STUDENT_ID, quizKey = 'general') {
-  const k = getAttemptCountKey(userId, quizKey);
+export function getQuizAttemptStatus(userId = DEFAULT_STUDENT_ID, quizKey = 'general', now = Date.now()) {
+  const key = getAttemptCountKey(userId, quizKey);
+  let saved = memoryAttemptCounts.get(key) || {};
   try {
-    const raw = localStorage.getItem(k);
-    if (raw !== null) return Math.max(0, Number(raw) || 0);
-  } catch {
-    // ignore
+    const raw = JSON.parse(localStorage.getItem(key));
+    if (typeof raw === 'number') {
+      saved = { used: raw, at: raw >= MAX_QUIZ_ATTEMPTS ? now : 0 };
+      if (saved.at) localStorage.setItem(key, JSON.stringify(saved));
+    }
+    else saved = raw || {};
+  } catch { /* Use in-memory fallback. */ }
+  let weakTopics = [];
+  const separator = quizKey.indexOf('::');
+  if (separator >= 0) {
+    const courseId = quizKey.slice(0, separator);
+    const lessonId = quizKey.slice(separator + 2);
+    const events = listLearnerActivityLogs({ studentId: userId, courseId })
+      .filter((entry) => entry.lesson_id === lessonId && ['quiz_started', 'quiz_submitted', 'quiz_abandoned'].includes(entry.event_type))
+      .sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at));
+    const latest = events[0];
+    weakTopics = events.find((entry) => entry.event_type === 'quiz_submitted')?.metadata?.weakTopics || [];
+    const at = Date.parse(latest?.created_at);
+    if (at >= (saved.at || 0) && latest.metadata?.attemptNumber) {
+      saved = { used: latest.metadata.attemptNumber, at };
+    }
   }
-  return memoryAttemptCounts.get(k) || 0;
+  const used = Math.min(MAX_QUIZ_ATTEMPTS, Math.max(0, Number(saved.used) || 0));
+  const at = saved.at || 0;
+  if (used === MAX_QUIZ_ATTEMPTS && at && now >= at + LOCKOUT) return { used: 0, retryAt: 0, locked: false, weakTopics };
+  const locked = used === MAX_QUIZ_ATTEMPTS;
+  const retryAt = at ? at + (locked ? LOCKOUT : HOUR) : 0;
+  return { used, retryAt: retryAt > now ? retryAt : 0, locked, weakTopics };
 }
 
-export function canAttemptQuiz(userId = DEFAULT_STUDENT_ID, quizKey = 'general') {
-  return getQuizAttemptsUsed(userId, quizKey) < MAX_QUIZ_ATTEMPTS;
+export function getQuizAttemptsUsed(userId, quizKey) {
+  return getQuizAttemptStatus(userId, quizKey).used;
+}
+
+export function canAttemptQuiz(userId, quizKey) {
+  const { locked, retryAt } = getQuizAttemptStatus(userId, quizKey);
+  return !locked && !retryAt;
 }
 
 export function incrementQuizAttempt(userId = DEFAULT_STUDENT_ID, quizKey = 'general') {
-  const k = getAttemptCountKey(userId, quizKey);
-  const next = getQuizAttemptsUsed(userId, quizKey) + 1;
-  memoryAttemptCounts.set(k, next);
+  const { used, retryAt, locked } = getQuizAttemptStatus(userId, quizKey);
+  if (locked || retryAt) return null;
+  const next = { used: used + 1, at: Date.now() };
+  const key = getAttemptCountKey(userId, quizKey);
+  memoryAttemptCounts.set(key, next);
   try {
-    localStorage.setItem(k, String(next));
-  } catch {
-    // ignore
-  }
-  return next;
+    localStorage.setItem(key, JSON.stringify(next));
+  } catch { /* Use in-memory fallback. */ }
+  return next.used;
 }
 
 export function fisherYatesShuffle(list = []) {

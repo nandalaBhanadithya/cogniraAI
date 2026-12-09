@@ -36,7 +36,7 @@ export function extractActivityTimestamps({
 
   for (const att of Array.isArray(quizAttempts) ? quizAttempts : []) {
     if (!att) continue;
-    const ts = att.completedAt || att.submittedAt || att.createdAt || att.timestamp || att.date;
+    const ts = att.completedAt || att.submittedAt || att.createdAt || att.created_at || att.timestamp || att.date;
     if (ts) raw.push(ts);
   }
 
@@ -51,7 +51,7 @@ export function extractActivityTimestamps({
       raw.push(vp);
       continue;
     }
-    const ts = vp.completedAt || vp.watchedAt || vp.lastWatchedAt || vp.updatedAt || vp.timestamp;
+    const ts = vp.completedAt || vp.watchedAt || vp.lastWatchedAt || vp.updatedAt || vp.updated_at || vp.timestamp;
     if (ts) raw.push(ts);
   }
 

@@ -43,49 +43,36 @@ const SAMPLE_MODULES = [
   },
 ];
 
-describe('ModuleMatrix Segmented Tabs', () => {
-  it('shows only Lectures by default on initial render with accurate tab counts', () => {
-    render(<ModuleMatrix modules={SAMPLE_MODULES} />);
+describe('Course progress summaries', () => {
+  const courses = [
+    { id: 'python', title: 'Python', completionPct: 42, rows: [SAMPLE_MODULES[0], SAMPLE_MODULES[2]] },
+    { id: 'dsa', title: 'DSA', completionPct: 0, rows: [SAMPLE_MODULES[1]] },
+  ];
 
-    expect(screen.getByRole('tab', { name: /Lectures \(2\)/i })).toHaveAttribute(
-      'aria-selected',
-      'true'
-    );
-    expect(screen.getByRole('tab', { name: /Reference Material \(1\)/i })).toHaveAttribute(
-      'aria-selected',
-      'false'
-    );
-
-    expect(screen.getByText('Intro to Python and Data Structures')).toBeInTheDocument();
-    expect(
-      screen.getByText('Comprehensions, Generators & Memory Efficiency')
-    ).toBeInTheDocument();
-    expect(screen.queryByText('AlgorithmsNotesForProfessionals')).not.toBeInTheDocument();
+  it('starts with compact summaries and expands one course at a time', () => {
+    render(<ModuleMatrix courseGroups={courses} />);
+    const python = screen.getByRole('button', { name: /^Python/ });
+    const dsa = screen.getByRole('button', { name: /^DSA/ });
+    expect(python).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.queryByRole('button', { name: 'Launch Lecture' })).toBeNull();
+    fireEvent.click(python);
+    expect(screen.getByText('85% Mastered', { exact: false })).toBeInTheDocument();
+    fireEvent.click(dsa);
+    expect(python).toHaveAttribute('aria-expanded', 'false');
+    expect(dsa).toHaveAttribute('aria-expanded', 'true');
   });
 
-  it('switches to Reference Material tab to show PDF items and hide video lectures', () => {
+  it('keeps references accessible inside the selected course', () => {
     const onLaunchModule = vi.fn();
-    render(<ModuleMatrix modules={SAMPLE_MODULES} onLaunchModule={onLaunchModule} />);
-
-    fireEvent.click(screen.getByRole('tab', { name: /Reference Material \(1\)/i }));
-
-    expect(screen.getByText('AlgorithmsNotesForProfessionals')).toBeInTheDocument();
-    expect(screen.getByText('78% Mastered')).toBeInTheDocument();
-    expect(screen.getByText('Notes (4)')).toBeInTheDocument();
-    expect(screen.queryByText('Intro to Python and Data Structures')).not.toBeInTheDocument();
-
-    fireEvent.click(screen.getByRole('button', { name: /Read/i }));
+    render(<ModuleMatrix courseGroups={courses} initialCourseId="python" onLaunchModule={onLaunchModule} />);
+    fireEvent.click(screen.getByText('Reference materials (1)'));
+    fireEvent.click(screen.getByRole('button', { name: 'Open PDF' }));
     expect(onLaunchModule).toHaveBeenCalledWith(SAMPLE_MODULES[2]);
+    expect(screen.queryByText('Notes (0)')).toBeNull();
   });
 
-  it('renders clean empty states for both tabs when modules are empty or undefined', () => {
-    const { rerender } = render(<ModuleMatrix modules={undefined} />);
-    expect(screen.getByText(/No video lectures assigned yet\./i)).toBeInTheDocument();
-
-    fireEvent.click(screen.getByRole('tab', { name: /Reference Material \(0\)/i }));
-    expect(screen.getByText(/No PDF reference materials uploaded yet\./i)).toBeInTheDocument();
-
-    rerender(<ModuleMatrix modules={[]} />);
-    expect(screen.getByText(/No PDF reference materials uploaded yet\./i)).toBeInTheDocument();
+  it('handles an empty enrollment list', () => {
+    render(<ModuleMatrix courseGroups={[]} />);
+    expect(screen.getByText(/once you enroll/i)).toBeInTheDocument();
   });
 });

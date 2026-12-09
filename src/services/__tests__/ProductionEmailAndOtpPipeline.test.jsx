@@ -58,6 +58,64 @@ describe('Production Email Relay, Cryptographic Passwords & Batch Onboarding', (
     expect(created.tempPassword).toHaveLength(12);
   });
 
+  it('emails a newly provisioned password only on request and can retry a failed send', async () => {
+    const sent = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (_input, options) => {
+      const payload = JSON.parse(options?.body || '{}');
+      if (payload.action === 'send') {
+        sent.push(payload);
+        return sent.length > 1 ? Response.json({ ok: true })
+          : Response.json({ ok: false, error: 'You can only send testing emails to your own email address.' }, { status: 502 });
+      }
+      return Response.json({ fallback: true });
+    });
+    await signIn('admin@cognira.ai', 'Admin@2026!');
+    render(<AdminOps />);
+    fireEvent.click(screen.getByRole('button', { name: 'Create User', exact: true }));
+    fireEvent.change(screen.getByPlaceholderText('Maya Patel'), { target: { value: 'Test Learner' } });
+    fireEvent.change(screen.getByPlaceholderText('maya@cognira.ai'), { target: { value: 'learner@example.test' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Provision Account' }));
+    const emailButton = await screen.findByRole('button', { name: 'Email Temporary Password' });
+    expect(sent).toHaveLength(0);
+    fireEvent.click(emailButton);
+    expect(await screen.findByText(/test sender can only email your Resend account address/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Retry Email' }));
+    expect(await screen.findByText('Credentials emailed to learner@example.test.')).toBeInTheDocument();
+    expect(sent).toHaveLength(2);
+    expect(sent[1].to).toBe('learner@example.test');
+    expect(sent[1].text).toMatch(/Temporary Password: .+/);
+    expect(sent[1].text).toBe(sent[0].text);
+  });
+
+  it('requires confirmation and removes a user only after the database confirms deletion', async () => {
+    let deleting = false;
+    const deletedIds = [];
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_input, options) => {
+      const payload = JSON.parse(options?.body || '{}');
+      if (payload.action !== 'delete_user') return Response.json({ fallback: true });
+      deletedIds.push(payload.userId);
+      return deleting ? Response.json({ ok: true, deletedUserId: payload.userId })
+        : Response.json({ ok: false, error: 'Database unavailable.' }, { status: 503 });
+    });
+    await signIn('admin@cognira.ai', 'Admin@2026!');
+    const { user } = await createUserWithTempPassword({
+      name: 'Delete Test User', email: 'delete@example.test', emailCredentials: false,
+    });
+    render(<AdminOps />);
+    fireEvent.click(screen.getByRole('button', { name: 'Delete Delete Test User' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel', exact: true }));
+    expect(deletedIds).toHaveLength(0);
+    fireEvent.click(screen.getByRole('button', { name: 'Delete Delete Test User' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Delete Account' }));
+    expect(await screen.findByText('Database unavailable.')).toBeInTheDocument();
+    expect(screen.getByText('delete@example.test', { exact: true })).toBeInTheDocument();
+    deleting = true;
+    fireEvent.click(screen.getByRole('button', { name: 'Delete Account' }));
+    await waitFor(() => expect(screen.queryByText('delete@example.test', { exact: true })).not.toBeInTheDocument());
+    expect(deletedIds).toEqual([user.id, user.id]);
+    expect(fetchMock.mock.calls.some(([_input, options]) => Boolean(options?.headers?.Authorization))).toBe(true);
+  });
+
   it('send-email.js generates server-side 6-digit OTPs, never leaks plaintext OTP, and verifies via HMAC token (max 5 attempts)', async () => {
     let deliveredText = '';
     process.env.EMAIL_WEBHOOK_URL = 'https://mock-relay.local/send';

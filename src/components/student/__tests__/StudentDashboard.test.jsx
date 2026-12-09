@@ -1,19 +1,32 @@
 // src/components/student/__tests__/StudentDashboard.test.jsx
 import React from 'react';
-import { describe, it, expect, vi, afterEach } from 'vitest';
-import { render, screen, fireEvent, waitFor, cleanup } from '@testing-library/react';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { render, screen, fireEvent, waitFor, cleanup, within, act } from '@testing-library/react';
 import '@testing-library/jest-dom/vitest';
 
 import ContinueLearningCard from '../ContinueLearningCard';
+import StudentHomeCourses from '../StudentHomeCourses';
 import SpacedRepetitionCard from '../SpacedRepetitionCard';
 import AISuggestedCard from '../AISuggestedCard';
 import CohortStandingsCard from '../CohortStandingsCard';
 import ModuleMatrix from '../ModuleMatrix';
 import DashboardErrorBoundary from '../DashboardErrorBoundary';
 import StudentWorkspace from '../../StudentWorkspace';
+import { saveFlashcards } from '../../../services/dbClient';
+import { createPracticalAssignment, gradeAssignmentSubmission, submitPracticalAssignment } from '../../../services/practicalAssignmentService';
+import { assignPlaylistToStudents, addPlaylistItem, createPlaylist } from '../../../services/playlistClient';
+
+beforeEach(() => {
+  vi.stubGlobal('IntersectionObserver', class {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  });
+});
 
 afterEach(() => {
   cleanup();
+  vi.unstubAllGlobals();
 });
 
 describe('ContinueLearningCard', () => {
@@ -188,9 +201,9 @@ describe('ModuleMatrix', () => {
       />
     );
     expect(screen.getByText('Python Data Structures')).toBeInTheDocument();
-    expect(screen.getByText('83% Mastered')).toBeInTheDocument();
-    expect(screen.getByText('50% (<60%)')).toBeInTheDocument();
-    expect(screen.getByText('Notes (2)')).toBeInTheDocument();
+    expect(screen.getByText(/83% Mastered/)).toBeInTheDocument();
+    expect(screen.getByText(/50%.*Needs practice/)).toBeInTheDocument();
+    expect(screen.queryByText('Notes (0)')).toBeNull();
   });
 
   it('renders loading skeleton and handles null/empty modules without crashing', () => {
@@ -198,7 +211,7 @@ describe('ModuleMatrix', () => {
     expect(screen.getByTestId('module-matrix-skeleton')).toBeInTheDocument();
 
     rerender(<ModuleMatrix modules={undefined} isLoading={false} />);
-    expect(screen.getByText(/No video lectures assigned yet/i)).toBeInTheDocument();
+    expect(screen.getByText(/Your courses will appear here once you enroll/i)).toBeInTheDocument();
   });
 
   it('triggers onOpenNotes and onLaunchModule callbacks on click', () => {
@@ -252,7 +265,128 @@ describe('DashboardErrorBoundary', () => {
   });
 });
 
+it('pauses course rotation on hover and focus and gives manual navigation a fresh interval', () => {
+  vi.useFakeTimers();
+  try {
+    const courses = ['Python', 'DSA', 'Operating Systems'].map((title) => ({
+      id: title, title, completionPct: 0, masteryPct: null, assignmentCounts: {}, target: { status: 'empty' },
+    }));
+    render(<StudentHomeCourses courses={courses} onResume={vi.fn()} />);
+    const card = screen.getByRole('region', { name: 'Continue Learning' });
+    const next = screen.getByRole('button', { name: 'Next course' });
+    const tick = (ms) => act(() => vi.advanceTimersByTime(ms));
+    tick(6000);
+    expect(screen.getByRole('article', { name: 'DSA' })).toBeInTheDocument();
+    fireEvent.mouseEnter(card);
+    tick(7000);
+    expect(screen.getByRole('article', { name: 'DSA' })).toBeInTheDocument();
+    fireEvent.focus(next);
+    fireEvent.mouseLeave(card);
+    tick(7000);
+    expect(screen.getByRole('article', { name: 'DSA' })).toBeInTheDocument();
+    fireEvent.click(next);
+    expect(screen.getByRole('article', { name: 'Operating Systems' })).toBeInTheDocument();
+    fireEvent.blur(next);
+    tick(4000);
+    fireEvent.click(screen.getByRole('button', { name: 'Previous course' }));
+    tick(2000);
+    expect(screen.getByRole('article', { name: 'DSA' })).toBeInTheDocument();
+    tick(4000);
+    expect(screen.getByRole('article', { name: 'Operating Systems' })).toBeInTheDocument();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 describe('StudentWorkspace (Student Dashboard)', () => {
+  it('shows all enrollments on Home and preserves the exact launch target when switching courses', async () => {
+    const studentId = 'multi-course-home-test';
+    const { playlist: python } = await createPlaylist({ title: 'Python home test' });
+    const { playlist: design } = await createPlaylist({ title: 'Design home test' });
+    const { item: pythonLesson } = await addPlaylistItem({
+      playlistId: python.id, title: 'Python loops', videoUrl: 'https://example.com/loops.mp4',
+    });
+    await addPlaylistItem({
+      playlistId: python.id, title: 'List and sequences', content_type: 'document',
+      primary_document: { id: 'locked-notes', type: 'notes', text: 'Read only after Python loops.' },
+    });
+    const { item: designQuiz } = await addPlaylistItem({
+      playlistId: design.id, title: 'Design quiz', kind: 'quiz', content_type: 'quiz',
+      cached_mcqs: [{ id: 'q', question: 'Which layout?', options: ['Grid', 'None'], correctIndex: 0 }],
+    });
+    await assignPlaylistToStudents({ playlistId: python.id, studentIds: [studentId] });
+    await assignPlaylistToStudents({ playlistId: design.id, studentIds: [studentId] });
+
+    const onLaunchTheater = vi.fn();
+    render(<StudentWorkspace studentId={studentId} allVideos={[]} onLaunchTheater={onLaunchTheater} />);
+    const next = await screen.findByRole('button', { name: 'Next course' });
+    if (!screen.queryByRole('article', { name: python.title })) fireEvent.click(next);
+    const pythonCard = within(await screen.findByRole('article', { name: python.title }));
+    expect(pythonCard.getByText('Python loops')).toBeInTheDocument();
+    fireEvent.click(next);
+    expect(screen.queryByRole('article', { name: python.title })).toBeNull();
+    const designCard = within(await screen.findByRole('article', { name: design.title }));
+    expect(designCard.getByText('Design quiz')).toBeInTheDocument();
+    fireEvent.click(designCard.getByRole('button', { name: /take quiz/i }));
+    expect(onLaunchTheater).toHaveBeenLastCalledWith(design.id, expect.objectContaining({ itemId: designQuiz.id, actionType: 'quiz' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Previous course' }));
+    expect(screen.getByRole('article', { name: python.title })).toBeInTheDocument();
+
+    const progress = within(screen.getByRole('region', { name: 'Course Progress' }));
+    fireEvent.click(progress.getByRole('button', { name: /Python home test/ }));
+    expect(progress.getByRole('button', { name: /Design home test/ })).toHaveAttribute('aria-expanded', 'false');
+    fireEvent.click(progress.getByRole('button', { name: 'Launch Lecture' }));
+    expect(progress.queryByRole('img', { name: 'List and sequences locked' })).toBeNull();
+    fireEvent.click(progress.getByRole('button', { name: 'Show 1 locked lesson' }));
+    const locked = within(progress.getByRole('img', { name: 'List and sequences locked' }).closest('li'));
+    expect(locked.queryByRole('button')).toBeNull();
+    expect(onLaunchTheater).toHaveBeenLastCalledWith(python.id, expect.objectContaining({ itemId: pythonLesson.id }));
+  });
+
+  it('opens the exact deadlines, graded feedback, and study actions from the learning agenda', async () => {
+    const studentId = 'learning-agenda-test';
+    const { playlist } = await createPlaylist({ title: 'Agenda course' });
+    const { item: lesson } = await addPlaylistItem({
+      playlistId: playlist.id, title: 'Plan lesson', videoUrl: 'https://example.com/plan.mp4',
+    });
+    await assignPlaylistToStudents({ playlistId: playlist.id, studentIds: [studentId] });
+    const rubric = ['Correctness', 'Readability', 'Tests'].map((criterion) => ({ id: criterion, criterion, maxPoints: 10 }));
+    const makeAssignment = (title, dueInHours) => createPracticalAssignment({
+      courseId: playlist.id, title, dueInHours, prompt: 'Write a solution', rubric,
+    }).assignment;
+    makeAssignment('Later deadline', 72);
+    const nearest = makeAssignment('Nearest deadline', 24);
+    const reviewed = makeAssignment('Reviewed assignment', 24);
+    const { submission } = submitPracticalAssignment({
+      assignmentId: reviewed.id, courseId: playlist.id, studentId, content: 'Submitted solution',
+    });
+    await gradeAssignmentSubmission({ submissionId: submission.id, score: 90, feedback: 'Add one more boundary case.' }).sync;
+    await saveFlashcards([{
+      studentId, topicTitle: 'Boundaries', frontPrompt: 'What is a boundary case?', backExplanation: 'An input at the edge.',
+      srsStage: 0,
+    }]);
+    const onLaunchTheater = vi.fn();
+    render(<StudentWorkspace studentId={studentId} allVideos={[]} onLaunchTheater={onLaunchTheater} />);
+    const agenda = within(await screen.findByRole('region', { name: 'Learning agenda' }));
+    expect(agenda.getAllByRole('listitem').map((row) => row.textContent)).toEqual([
+      expect.stringContaining('Nearest deadline'), expect.stringContaining('Later deadline'),
+    ]);
+    fireEvent.click(agenda.getByRole('button', { name: 'Open submission Nearest deadline' }));
+    expect(onLaunchTheater).toHaveBeenLastCalledWith(playlist.id, { actionType: 'assignment', assignmentId: nearest.id });
+
+    fireEvent.click(agenda.getByRole('button', { name: 'Instructor Feedback' }));
+    fireEvent.click(agenda.getByText('Read feedback'));
+    expect(agenda.getByText('Add one more boundary case.')).toBeInTheDocument();
+    fireEvent.click(agenda.getByRole('button', { name: 'View graded work Reviewed assignment' }));
+    expect(onLaunchTheater).toHaveBeenLastCalledWith(playlist.id, { actionType: 'assignment', assignmentId: reviewed.id });
+
+    fireEvent.click(agenda.getByRole('button', { name: 'Weekly Study Plan' }));
+    fireEvent.click(agenda.getByRole('button', { name: /Resume Video Plan lesson/i }));
+    expect(onLaunchTheater).toHaveBeenLastCalledWith(playlist.id, expect.objectContaining({ itemId: lesson.id, actionType: 'video' }));
+    fireEvent.click(await agenda.findByRole('button', { name: 'Review Due flashcards' }));
+    expect(await screen.findByText(/Due Flashcards/i)).toBeInTheDocument();
+  });
+
   it('renders the Bento Grid overview without crashing with valid props', () => {
     render(
       <StudentWorkspace
@@ -274,7 +408,7 @@ describe('StudentWorkspace (Student Dashboard)', () => {
       />
     );
 
-    expect(screen.getAllByText('Intro to Python and Data Structures').length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByRole('region', { name: 'Course Progress' })).toBeInTheDocument();
     expect(screen.getAllByText('0 Days').length).toBeGreaterThanOrEqual(1);
     expect(screen.getByText('Course Progress')).toBeInTheDocument();
   });
@@ -327,16 +461,16 @@ describe('StudentWorkspace (Student Dashboard)', () => {
 
     // Left Sidebar visible on Overview & strictly scoped to DSA
     expect(screen.getByLabelText('Student Workspace Sidebar')).toBeInTheDocument();
-    expect(screen.getAllByText('Graph Traversal: BFS & DFS').length).toBeGreaterThanOrEqual(1);
-    expect(screen.queryByText('Intro to Python and Data Structures')).not.toBeInTheDocument();
+    const progress = within(screen.getByRole('region', { name: 'Course Progress' }));
+    expect(progress.getByRole('button', { name: /^DSA/ })).toHaveAttribute('aria-expanded', 'true');
+    expect(progress.getByRole('button', { name: /^Python/ })).toHaveAttribute('aria-expanded', 'false');
 
     // Navigate to Flashcards via Left Sidebar
     fireEvent.click(screen.getByRole('button', { name: /Start Flashcard Drill/i }));
     expect(screen.getByText(/Due Flashcards/i)).toBeInTheDocument();
 
-    // Switching back to Overview & launching Quiz hides Left Sidebar (Zero-Distraction Rule)
-    fireEvent.click(screen.getByRole('button', { name: /Overview/i }));
-    fireEvent.click(screen.getByRole('button', { name: /Take 6-Q Quiz|Retake 6-Q Quiz/i }));
+    // An assessment view hides the sidebar during focused work.
+    rerender(<StudentWorkspace allVideos={[]} requestedView={{ tab: 'assessments' }} />);
     await waitFor(() => {
       expect(screen.queryByLabelText('Student Workspace Sidebar')).not.toBeInTheDocument();
     });

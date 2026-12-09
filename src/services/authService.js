@@ -1,6 +1,6 @@
 // src/services/authService.js
-import { sendEmail, requestServerOtp, verifyServerOtp } from './emailService';
-import { syncUserToCloud, fetchCloudUsers, findCloudUserByEmail } from './dbClient';
+import { sendEmail, requestServerOtp, verifyServerOtp } from './emailService.js';
+import { syncUserToCloud, fetchCloudUsers, findCloudUserByEmail } from './dbClient.js';
 
 const USERS_STORAGE_KEY = 'cognira_users';
 
@@ -1128,6 +1128,29 @@ export async function rejectUser(userId) {
   return saved.map(sanitizeUser);
 }
 
+export function canDeleteUserAccount(user, session = getCurrentSession()) {
+  return Boolean(user?.id && isAdminRole(session?.role) && user.id !== session.sub &&
+    !['usr-admin-root', 'usr-student-alex', 'usr-teacher-aris'].includes(user.id) &&
+    (session.role === 'admin' || !isAdminRole(user.role)));
+}
+
+export async function deleteUserAccount(user) {
+  const admin = getCurrentSession();
+  if (!canDeleteUserAccount(user, admin)) return { ok: false, error: 'This account cannot be deleted.' };
+  const result = await callAuthBackend({ action: 'delete_user', userId: user.id, email: user.email });
+  if (!result?.ok || result.deletedUserId !== user.id) {
+    return { ok: false, error: result?.error || 'Could not confirm deletion from the database.' };
+  }
+  const deleted = new Set([user.id, result.canonicalUserId].filter(Boolean));
+  const users = saveUsersStore(loadUsersStore().filter((entry) => !deleted.has(entry.id)));
+  appendAdminAuditLog({
+    actorId: admin.sub, actorName: admin.name, actorRole: admin.role,
+    action: 'DELETE_USER', targetType: 'user', targetId: user.id,
+    details: `Deleted account for ${user.email}.`,
+  });
+  return { ok: true, users: users.map(sanitizeUser), deletedUserIds: [...deleted] };
+}
+
 export async function provisionUserAccount({
   name,
   email,
@@ -1270,6 +1293,7 @@ export async function createUserWithTempPassword({
   role = 'student',
   courseCode = '',
   tempPassword = null,
+  emailCredentials = true,
 }) {
   const admin = assertAdminCaller();
   const provisionRes = await provisionUserAccount({
@@ -1289,7 +1313,7 @@ export async function createUserWithTempPassword({
   const cleanRole = provisionRes.user.role;
   const cleanName = provisionRes.user.name;
 
-  const emailResult = await sendEmail({
+  const emailResult = emailCredentials ? await sendEmail({
     to: cleanEmail,
     template: 'welcome_credentials',
     templateData: {
@@ -1299,7 +1323,7 @@ export async function createUserWithTempPassword({
       tempPassword: cleanPass,
     },
     category: 'onboarding',
-  });
+  }) : null;
 
   appendAdminAuditLog({
     actorId: admin.sub,

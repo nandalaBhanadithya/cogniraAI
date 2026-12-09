@@ -87,7 +87,6 @@ Rather than only grading right vs. wrong, `cogniraAI` pairs **Stratified 6-Quest
   - Hybrid **Type + Stylus Ink** (`HTML5 Pointer Events` with `e.pressure` stroke scaling) and **Mouse Highlighter** with horizontal line snapping on PDF sheets.
   - **`Saved Notes`** deep-link back to the exact Video timestamp or PDF page where the note began.
 - **Security & Cost Protection (`ai-gateway.mjs`):**
-  - **6-Hour Hard Expiration Cutoff (`GEMINI_KEY_EXPIRES_AT`):** Returns `503 Service Unavailable` when expired or unset to prevent unexpected API billing.
   - Sliding-window IP rate limiter (10 req/min, 30 req/hr), daily client quota (`25/day`), and strict academic-scope prompt firewall (permitting STEM, Git, JavaScript, Python, SQL, and coursework while blocking off-topic/image/injection requests).
 
 ---

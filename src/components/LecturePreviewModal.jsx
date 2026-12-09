@@ -16,12 +16,13 @@ import {
   getEmbedVideoUrl,
   getLectureById,
   normalizeLectureRecord,
-  sampleSixUniqueLectureMcqs,
   attachExistingPdfToLecture,
 } from '../services/playlistClient';
-import { getCachedMaterials, renameUploadedPdf } from '../services/dbClient';
+import { getCachedMaterials, getQuestionBank, renameUploadedPdf } from '../services/dbClient';
+import { getLessonDocument } from '../services/gatingEngine';
 import { stripQuizMetadata } from '../services/quizEngine';
 import FloatingNotepad from './FloatingNotepad';
+import PDFReferenceReader from './student/PDFReferenceReader';
 import FullViewQuizArena from './student/FullViewQuizArena';
 import { parseVttToCues } from '../utils/vttParser';
 
@@ -58,10 +59,12 @@ export default function LecturePreviewModal({
   const [renamingPdfId, setRenamingPdfId] = useState(null);
   const [renamePdfDraft, setRenamePdfDraft] = useState('');
   const [expandedPdfId, setExpandedPdfId] = useState(null);
+  const [readingDocument, setReadingDocument] = useState(null);
   const [switchPdfId, setSwitchPdfId] = useState('');
 
   useEffect(() => {
     setPreviewTab(initialTab);
+    setReadingDocument(null);
   }, [initialTab, effectiveLectureId]);
 
   useEffect(() => {
@@ -77,25 +80,37 @@ export default function LecturePreviewModal({
 
   const sampledMcqs = useMemo(() => {
     if (!isOpen || !liveLecture) return [];
-    const pool = liveLecture.mcqBank || liveLecture.cached_mcqs || [];
-    return sampleSixUniqueLectureMcqs({
-      itemId: effectiveLectureId || 'preview-lecture',
-      studentId: 'teacher-preview-readonly',
-      pool,
-    });
+    const pool = liveLecture.mcqBank?.length ? liveLecture.mcqBank
+      : liveLecture.cached_mcqs?.length ? liveLecture.cached_mcqs : getQuestionBank(effectiveLectureId);
+    return pool.slice(0, 6).map((question) => ({
+      ...question,
+      question: stripQuizMetadata(question.question || ''),
+      options: (question.options || []).map((option) => stripQuizMetadata(option)),
+    }));
   }, [isOpen, liveLecture, effectiveLectureId]);
 
   if (!isOpen || !liveLecture) return null;
 
-  const embed = getEmbedVideoUrl(liveLecture.videoUrl || liveLecture.video_url);
+  const embed = getEmbedVideoUrl(liveLecture.videoUrl || liveLecture.video_url || liveLecture.embedUrl);
   const attachedPdfs = Array.isArray(liveLecture.attachedPdfs)
     ? liveLecture.attachedPdfs
     : [];
+
+  const primaryDoc = getLessonDocument(liveLecture);
+  const videoExists = Boolean(embed.embedUrl) && !['document', 'quiz'].includes(liveLecture.content_type);
+  const cues = parseVttToCues(liveLecture.subtitlesVtt || liveLecture.subtitles_vtt || '', liveLecture.transcriptSegments || [], liveLecture.transcriptText || '');
+  const available = { video: videoExists, pdf: Boolean(primaryDoc || attachedPdfs.length || liveLecture.lectureNotes), quiz: Boolean(sampledMcqs.length), transcript: videoExists && Boolean(cues.length) };
+  const visibleTab = available[previewTab] ? previewTab : Object.keys(available).find((tab) => available[tab]);
+  const firstPdf = attachedPdfs[0];
+  const readerDoc = (readingDocument && (materials.find((mat) => (mat.id || mat._id) === readingDocument) || attachedPdfs.find((pdf) => pdf.id === readingDocument))) || primaryDoc || materials.find((mat) => (mat.id || mat._id) === firstPdf?.id) ||
+    firstPdf || { title: liveLecture.title, text: liveLecture.lectureNotes, type: 'notes' };
 
   const handleRenamePdf = async (pdfId) => {
     if (!renamePdfDraft.trim()) return;
     await renameUploadedPdf({ materialId: pdfId, newTitle: renamePdfDraft.trim() });
     setRenamingPdfId(null);
+    setReadingDocument(pdfId);
+    setMaterials(getCachedMaterials());
     setLiveLecture(resolveLiveLecture());
   };
 
@@ -125,6 +140,11 @@ export default function LecturePreviewModal({
           </span>
         </div>
         <div className="flex items-center gap-2">
+          {onOpenMcqGenerator && (
+            <button type="button" onClick={() => onOpenMcqGenerator(effectiveLectureId)} className="text-xs font-bold text-indigo-300">
+              Generate / Review MCQs
+            </button>
+          )}
           {onEditLecture && (
             <button
               type="button"
@@ -159,52 +179,60 @@ export default function LecturePreviewModal({
         </div>
 
         <div className="inline-flex p-1 rounded-2xl bg-slate-900 border border-slate-800">
+          {available.video && (
           <button
             type="button"
             onClick={() => setPreviewTab('video')}
             className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold cursor-pointer ${
-              previewTab === 'video' ? 'bg-indigo-600 text-white' : 'text-slate-400'
+              visibleTab === 'video' ? 'bg-indigo-600 text-white' : 'text-slate-400'
             }`}
           >
             <Video className="w-3.5 h-3.5" />
             <span>Video & Notepad</span>
           </button>
+          )}
+          {available.pdf && (
           <button
             type="button"
             onClick={() => setPreviewTab('pdf')}
             className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold cursor-pointer ${
-              previewTab === 'pdf' ? 'bg-indigo-600 text-white' : 'text-slate-400'
+              visibleTab === 'pdf' ? 'bg-indigo-600 text-white' : 'text-slate-400'
             }`}
           >
             <BookOpen className="w-3.5 h-3.5" />
-            <span>Attached PDF / Notes ({attachedPdfs.length})</span>
+            <span>Attached PDF / Notes ({attachedPdfs.length || 1})</span>
           </button>
+          )}
+          {available.quiz && (
           <button
             type="button"
             onClick={() => setPreviewTab('quiz')}
             className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold cursor-pointer ${
-              previewTab === 'quiz' ? 'bg-indigo-600 text-white' : 'text-slate-400'
+              visibleTab === 'quiz' ? 'bg-indigo-600 text-white' : 'text-slate-400'
             }`}
           >
             <ClipboardCheck className="w-3.5 h-3.5" />
             <span>6-MCQ Test Preview ({sampledMcqs.length})</span>
           </button>
+          )}
+          {available.transcript && (
           <button
             type="button"
             onClick={() => setPreviewTab('transcript')}
             className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold cursor-pointer ${
-              previewTab === 'transcript' ? 'bg-indigo-600 text-white' : 'text-slate-400'
+              visibleTab === 'transcript' ? 'bg-indigo-600 text-white' : 'text-slate-400'
             }`}
           >
             <FileText className="w-3.5 h-3.5" />
             <span>Transcript</span>
           </button>
+          )}
         </div>
       </div>
 
       {/* Main Content */}
       <div className="flex-1 max-w-6xl w-full mx-auto p-4 sm:p-6">
-        {previewTab === 'video' && (
+        {visibleTab === 'video' && (
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
             <div className="lg:col-span-7 bg-black rounded-3xl overflow-hidden border border-slate-800">
               {embed.type === 'iframe' ? (
@@ -260,12 +288,8 @@ export default function LecturePreviewModal({
           </div>
         )}
 
-        {previewTab === 'transcript' && (() => {
-          const previewCues = parseVttToCues(
-            liveLecture.subtitlesVtt || '',
-            liveLecture.transcriptSegments || [],
-            liveLecture.transcriptText || ''
-          );
+        {visibleTab === 'transcript' && (() => {
+          const previewCues = cues;
           return (
             <div className="bg-slate-900 border border-slate-800 rounded-3xl p-6 space-y-3">
               <h3 className="text-sm font-bold text-slate-100">
@@ -311,8 +335,23 @@ export default function LecturePreviewModal({
           );
         })()}
 
-        {previewTab === 'pdf' && (
+        {visibleTab === 'pdf' && (
           <div className="space-y-5">
+            <PDFReferenceReader
+              key={readerDoc.id || readerDoc._id || effectiveLectureId}
+              pdfId={readerDoc.id || readerDoc._id || effectiveLectureId}
+              title={readerDoc.title || liveLecture.title}
+              courseId={liveLecture.courseId}
+              assetType={readerDoc.type || 'pdf'}
+              pdfUrl={readerDoc.dataUrl || readerDoc.pdfUrl || readerDoc.url || ''}
+              totalPages={readerDoc.pageCount || readerDoc.totalPages || readerDoc.pages?.length || 1}
+              slides={readerDoc.slides?.length ? readerDoc.slides : (readerDoc.pages || []).map((page) => ({ body: page.text }))}
+              conceptIndex={(readerDoc.pages?.length ? readerDoc.pages : readerDoc.chunks?.length ? readerDoc.chunks : [{ text: readerDoc.text }]).map((page, index) => ({ startPage: page.pageNumber || index + 1, highlightSnippet: page.text || page.preview }))}
+              downloadUrl={readerDoc.dataUrl || readerDoc.url || ''}
+              allowStudentDownload={readerDoc.downloadOnly === true}
+              previewOnly
+              embedded
+            />
             {/* Switch / Attach PDF Bar */}
             {materials.length > 0 && (
               <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4 flex flex-wrap items-center gap-3">
@@ -409,6 +448,10 @@ export default function LecturePreviewModal({
                             </span>
                           </button>
 
+                          <button type="button" className="px-3 py-1.5 text-xs font-bold"
+                            onClick={() => setReadingDocument(pdf.id)}>
+                            View document
+                          </button>
                           {onOpenMcqGenerator && (
                             <button
                               type="button"
@@ -422,7 +465,7 @@ export default function LecturePreviewModal({
                         </div>
                       </div>
 
-                      <div className="space-y-2.5">
+                      {isExpanded && <div className="space-y-2.5">
                         {(pdf.chunks || []).map((ch, idx) => (
                           <div
                             key={ch.chunk_id || idx}
@@ -436,24 +479,29 @@ export default function LecturePreviewModal({
                             </p>
                           </div>
                         ))}
-                      </div>
+                      </div>}
                     </div>
                   );
                 })}
               </div>
-            ) : liveLecture.lectureNotes ? (
-              <pre className="whitespace-pre-wrap text-xs font-mono text-slate-300 bg-slate-900 p-5 rounded-3xl border border-slate-800">
-                {liveLecture.lectureNotes}
-              </pre>
-            ) : (
-              <div className="bg-slate-900 border border-slate-800 rounded-3xl p-6 text-xs text-slate-400">
-                No PDF chunks or notes attached to this lecture yet.
+            ) : primaryDoc ? (
+              <div className="rounded-2xl bg-slate-900 border border-slate-800 p-4 flex items-center justify-between gap-3">
+                <p className="text-xs text-slate-300">
+                  {primaryDoc.fileName || primaryDoc.title || 'Attached document'} ({(primaryDoc.type || 'PDF').toUpperCase()})
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setReadingDocument(primaryDoc.id || `doc-${effectiveLectureId}`)}
+                  className="px-3 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-xs font-bold text-white cursor-pointer"
+                >
+                  View Original Document
+                </button>
               </div>
-            )}
+            ) : null}
           </div>
         )}
 
-        {previewTab === 'quiz' && (
+        {visibleTab === 'quiz' && (
           <FullViewQuizArena
             userId="teacher-preview-readonly"
             courseId="preview"

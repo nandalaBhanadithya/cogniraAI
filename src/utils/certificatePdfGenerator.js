@@ -1,8 +1,9 @@
+import { isCertificateSigned } from '../services/gatingEngine';
 // src/utils/certificatePdfGenerator.js
 // Zero-dependency High-DPI (2x A4 Landscape) Certificate Renderer & Native PDF 1.4 Binary Generator
 
-import { logCertificateShare, getCertificateTemplateConfig } from '../services/certificateService';
-import { getCourseBrandingConfig } from '../services/playlistClient';
+import { hydrateCertificateTemplates, logCertificateShare } from '../services/certificateService';
+import { getCertificatePresentation } from './certificatePresentation';
 
 const A4_LANDSCAPE_PT_W = 841.89;
 const A4_LANDSCAPE_PT_H = 595.28;
@@ -15,7 +16,7 @@ function escapePdfText(str = '') {
     .replace(/[^\x20-\x7E]/g, ' ');
 }
 
-function buildPdfFromJpegBytes(jpegBytes, imgWidth, imgHeight) {
+function buildPdfFromJpegBytes(jpegBytes, imgWidth, imgHeight, verification) {
   const encoder = new TextEncoder();
   const chunks = [];
   const offsets = [0];
@@ -44,7 +45,7 @@ function buildPdfFromJpegBytes(jpegBytes, imgWidth, imgHeight) {
   // 3: Page (A4 Landscape)
   offsets.push(bytePos);
   pushStr(
-    `3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${A4_LANDSCAPE_PT_W} ${A4_LANDSCAPE_PT_H}] /Resources << /XObject << /Im0 4 0 R >> >> /Contents 5 0 R >>\nendobj\n`
+    `3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${A4_LANDSCAPE_PT_W} ${A4_LANDSCAPE_PT_H}] /Resources << /XObject << /Im0 4 0 R >> >> /Contents 5 0 R${verification ? ' /Annots [6 0 R]' : ''} >>\nendobj\n`
   );
 
   // 4: Image XObject
@@ -60,6 +61,21 @@ function buildPdfFromJpegBytes(jpegBytes, imgWidth, imgHeight) {
   offsets.push(bytePos);
   pushStr(`5 0 obj\n<< /Length ${contentStr.length} >>\nstream\n${contentStr}endstream\nendobj\n`);
 
+  if (verification) {
+    const { url, x, y, width, height } = verification;
+    const rect = [
+      x * A4_LANDSCAPE_PT_W / imgWidth,
+      (imgHeight - y - height) * A4_LANDSCAPE_PT_H / imgHeight,
+      (x + width) * A4_LANDSCAPE_PT_W / imgWidth,
+      (imgHeight - y) * A4_LANDSCAPE_PT_H / imgHeight,
+    ].map((value) => value.toFixed(2)).join(' ');
+    offsets.push(bytePos);
+    pushStr(`6 0 obj
+<< /Type /Annot /Subtype /Link /Rect [${rect}] /Border [0 0 0] /A << /S /URI /URI (${escapePdfText(url)}) >> >>
+endobj
+`);
+  }
+
   const xrefPos = bytePos;
   pushStr(`xref\n0 ${offsets.length}\n0000000000 65535 f \n`);
   for (let i = 1; i < offsets.length; i++) {
@@ -70,223 +86,180 @@ function buildPdfFromJpegBytes(jpegBytes, imgWidth, imgHeight) {
   return new Blob(chunks, { type: 'application/pdf' });
 }
 
-function buildVectorFallbackPdf(cert, tpl) {
-  const certNum = cert.certificate_number || cert.verificationId || 'CGN-CERT';
-  const studentName = cert.student_name || cert.studentName || 'Student';
-  const courseName = cert.course_name || cert.courseTitle || 'Course';
-  const instructorName = cert.instructor_name || cert.teacherSignature || 'Course Instructor';
-  const dateStr = new Date(cert.completion_date || cert.issued_at || Date.now()).toLocaleDateString();
-  const fields = tpl?.enabledFields || {};
-
-  const lines = [
+function buildVectorFallbackPdf(design) {
+  const { copy } = design;
+  const line = (size, x, y, value) => value ? `/F1 ${size} Tf 1 0 0 1 ${x} ${y} Tm (${escapePdfText(value)}) Tj` : '';
+  const content = [
+    '0.9 0.83 0.74 RG 1 w 25 25 792 545 re S',
     'BT',
-    '/F1 14 Tf 300 500 Td (CERTIFICATE OF COMPLETION) Tj',
-    `/F1 26 Tf -80 -60 Td (${escapePdfText(studentName)}) Tj`,
-    `/F1 18 Tf 0 -45 Td (${escapePdfText(courseName)}) Tj`,
+    line(13, 52, 530, copy.issuer),
+    line(29, 190, 420, design.title),
+    line(13, 190, 385, copy.introduction),
+    line(30, 190, 340, design.recipient),
+    line(13, 190, 300, copy.completion),
+    line(21, 190, 266, design.course),
+    line(11, 190, 230, design.skills.join(' / ')),
+    line(11, 190, 205, design.courseDetails.join(' / ')),
+    line(11, 52, 109, design.completionDate && `Completed ${design.completionDate}`),
+    line(11, 52, 92, design.signoffDate && `Signed off ${design.signoffDate}`),
+    line(9, 52, 73, design.showId && design.code),
+    line(9, 310, 48, design.verifyUrl),
+    line(13, 605, 92, design.showSigner && design.signer),
+    line(11, 605, 73, design.showSigner && design.signerRole),
+    'ET',
+  ].filter(Boolean).join('\n');
+  const objects = [
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${A4_LANDSCAPE_PT_W} ${A4_LANDSCAPE_PT_H}] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R${design.verifyUrl ? ' /Annots [6 0 R]' : ''} >>`,
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+    `<< /Length ${content.length} >>
+stream
+${content}
+endstream`,
   ];
-  if (fields.completionDate !== false) {
-    lines.push(`/F1 11 Tf 0 -35 Td (Completed: ${escapePdfText(dateStr)}) Tj`);
-  }
-  if (fields.gradeScore && cert.grade) {
-    lines.push(`/F1 11 Tf 0 -22 Td (Grade: ${escapePdfText(cert.grade)}) Tj`);
-  }
-  if (fields.courseDuration && cert.course_duration) {
-    lines.push(`/F1 11 Tf 0 -22 Td (Duration: ${escapePdfText(cert.course_duration)}) Tj`);
-  }
-  if (fields.instructorName !== false) {
-    lines.push(`/F1 11 Tf -150 -80 Td (Instructor: ${escapePdfText(instructorName)}) Tj`);
-  }
-  if (fields.certificateId !== false) {
-    lines.push(`/F1 10 Tf 360 0 Td (Certificate ID: ${escapePdfText(certNum)}) Tj`);
-  }
-  lines.push('ET');
-
-  const stream = lines.join('\n');
-  const encoder = new TextEncoder();
-  const pdfText = [
-    '%PDF-1.4',
-    '1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj',
-    '2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj',
-    `3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 ${A4_LANDSCAPE_PT_W} ${A4_LANDSCAPE_PT_H}] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >> endobj`,
-    '4 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj',
-    `5 0 obj << /Length ${stream.length} >> stream\n${stream}\nendstream endobj`,
-    'trailer << /Root 1 0 R >>',
-    '%%EOF',
-  ].join('\n');
-
-  return new Blob([encoder.encode(pdfText)], { type: 'application/pdf' });
+  if (design.verifyUrl) objects.push(
+    `<< /Type /Annot /Subtype /Link /Rect [310 36 780 58] /Border [0 0 0] /A << /S /URI /URI (${escapePdfText(design.verifyUrl)}) >> >>`
+  );
+  let pdf = '%PDF-1.4\n';
+  const offsets = objects.map((object, index) => {
+    const offset = pdf.length;
+    pdf += `${index + 1} 0 obj
+${object}
+endobj
+`;
+    return offset;
+  });
+  const xref = pdf.length;
+  pdf += `xref\n0 ${offsets.length + 1}\n0000000000 65535 f \n`;
+  for (const offset of offsets) pdf += `${String(offset).padStart(10, '0')} 00000 n \n`;
+  pdf += `trailer\n<< /Root 1 0 R /Size ${offsets.length + 1} >>\nstartxref\n${xref}\n%%EOF`;
+  return new Blob([pdf], { type: 'application/pdf' });
 }
 
-function drawDeterministicQrOnCanvas(ctx, value, x, y, size) {
-  const cells = 15;
-  const cellSize = size / cells;
-  let hash = 2166136261;
-  for (let i = 0; i < value.length; i++) {
-    hash ^= value.charCodeAt(i);
-    hash = Math.imul(hash, 16777619);
-  }
-  ctx.fillStyle = '#ffffff';
-  ctx.fillRect(x, y, size, size);
-  ctx.fillStyle = '#0f172a';
-
-  for (let r = 0; r < cells; r++) {
-    for (let c = 0; c < cells; c++) {
-      const inFinder =
-        (r < 4 && c < 4) || (r < 4 && c >= cells - 4) || (r >= cells - 4 && c < 4);
-      const bit = inFinder
-        ? r === 0 || r === 3 || c === 0 || c === 3 || r === cells - 1 || c === cells - 1 || (r === 1 && c === 1)
-        : ((hash ^ (r * 31 + c * 17)) & 1) === 1;
-      if (bit) {
-        ctx.fillRect(x + c * cellSize, y + r * cellSize, cellSize, cellSize);
-      }
-    }
+async function drawCertificateAsset(ctx, src, x, y, maxWidth, maxHeight) {
+  if (!src) return;
+  const image = new Image();
+  image.src = src;
+  try {
+    await image.decode();
+    const scale = Math.min(maxWidth / image.naturalWidth, maxHeight / image.naturalHeight);
+    const width = image.naturalWidth * scale;
+    const height = image.naturalHeight * scale;
+    ctx.drawImage(image, x + (maxWidth - width) / 2, y + (maxHeight - height) / 2, width, height);
+  } catch {
+    // An invalid legacy image should not prevent the certificate from downloading.
   }
 }
 
 export async function generateCertificatePdfBlob(certificate, templateOverride = null) {
-  const tpl =
-    templateOverride || getCertificateTemplateConfig(certificate?.course_id || certificate?.courseId);
-  const fields = tpl?.enabledFields || {};
-  const isPurple = tpl?.accentTheme === 'purple';
-  const accentPrimary = isPurple ? '#6d28d9' : '#b45309';
-  const accentSecondary = isPurple ? '#a78bfa' : '#f59e0b';
+  const design = getCertificatePresentation(certificate || {}, templateOverride);
+  if (typeof document === 'undefined') return buildVectorFallbackPdf(design);
 
-  const certNum = certificate?.certificate_number || certificate?.verificationId || 'CGN-2026-00001';
-  const studentName = certificate?.student_name || certificate?.studentName || 'Student';
-  const courseName = certificate?.course_name || certificate?.courseTitle || 'Course';
-  const instructorName =
-    certificate?.instructor_name || certificate?.teacherSignature || 'Course Instructor';
-  const dateStr = new Date(
-    certificate?.completion_date || certificate?.issued_at || Date.now()
-  ).toLocaleDateString();
-  const origin =
-    typeof window !== 'undefined' && window.location?.origin
-      ? window.location.origin
-      : 'https://cognira.ai';
-  const verifyUrl = `${origin}/verify/${encodeURIComponent(certNum)}`;
+  const canvas = document.createElement('canvas');
+  const W = 2244;
+  const H = 1588;
+  canvas.width = W;
+  canvas.height = H;
+  const ctx = canvas.getContext?.('2d');
+  if (!ctx) return buildVectorFallbackPdf(design);
+  const left = 156;
+  const right = W - left;
+  const center = W / 2;
+  const { accent, paper, copy } = design;
+  const label = (value, x, y, font, color, align = 'center', maxWidth = W - 2 * left) => {
+    if (!value) return;
+    ctx.font = font;
+    ctx.fillStyle = color;
+    ctx.textAlign = align;
+    ctx.fillText(value, x, y, maxWidth);
+  };
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, W, H);
+  ctx.fillStyle = paper;
+  ctx.beginPath();
+  ctx.moveTo(W - 650, 0);
+  ctx.lineTo(W, 0);
+  ctx.lineTo(W, 520);
+  ctx.closePath();
+  ctx.fill();
+  ctx.fillStyle = accent;
+  ctx.fillRect(0, 0, 27, H);
+  ctx.strokeStyle = accent;
+  ctx.globalAlpha = 0.28;
+  ctx.lineWidth = 2;
+  ctx.strokeRect(60, 60, W - 120, H - 120);
+  ctx.globalAlpha = 1;
+  label(design.watermark, center, 840, 'bold 145px Georgia, serif', '#f4f1ee');
 
-  if (typeof document !== 'undefined') {
-    const canvas = document.createElement('canvas');
-    // 2x DPI A4 Landscape (1122x794 logical -> 2244x1588 physical)
-    const W = 2244;
-    const H = 1588;
-    canvas.width = W;
-    canvas.height = H;
-    const ctx = canvas.getContext?.('2d');
+  const issuerX = left + design.logos.length * 295;
+  const detailCount = Number(Boolean(design.completionDate || design.signoffDate || design.showId));
+  const footerCount = detailCount + Number(Boolean(design.verifyUrl)) + Number(design.showSigner);
+  const columnWidth = (right - left) / Math.max(1, footerCount);
+  const verifyX = left + columnWidth * (detailCount + 0.5);
+  await Promise.all([
+    ...design.logos.map((logo, index) => drawCertificateAsset(ctx, logo, left + index * 295, 112, 260, 118)),
+    drawCertificateAsset(ctx, design.stamp, right - 230, 100, 230, 230),
+    drawCertificateAsset(ctx, design.showSigner ? design.signature : '', right - 410, 1305, 410, 94),
+  ]);
+  label(copy.issuer, issuerX, 187, 'bold 37px sans-serif', accent, 'left', 535);
+  const shift = design.skills.length ? 0 : 44;
+  label(design.title, center, 470 + shift, 'bold 106px Georgia, serif', '#142138');
+  label(copy.introduction, center, 573 + shift, '39px sans-serif', '#475569');
+  label(design.recipient, center, 735 + shift, 'bold 122px Georgia, serif', accent);
 
-    if (ctx) {
-      // Crisp white print surface
-      ctx.fillStyle = '#ffffff';
-      ctx.fillRect(0, 0, W, H);
-
-      // Double border accent lines
-      ctx.strokeStyle = accentPrimary;
-      ctx.lineWidth = 10;
-      ctx.strokeRect(48, 48, W - 96, H - 96);
-      ctx.strokeStyle = accentSecondary;
-      ctx.lineWidth = 3;
-      ctx.strokeRect(72, 72, W - 144, H - 144);
-
-      const branding = getCourseBrandingConfig(certificate?.course_id || certificate?.courseId || '');
-      if (branding.apply_to_certificate && branding.watermarkText) {
-        ctx.save();
-        ctx.globalAlpha = branding.opacity;
-        ctx.fillStyle = '#0f172a';
-        ctx.font = 'bold 64px monospace';
-        ctx.textAlign = 'center';
-        ctx.fillText(branding.watermarkText, W / 2, H / 2);
-        ctx.restore();
-      }
-
-      // Header
-      ctx.textAlign = 'center';
-      ctx.fillStyle = accentPrimary;
-      ctx.font = 'bold 34px sans-serif';
-      ctx.fillText('COGNIRAAI LEARNING PLATFORM', W / 2, 210);
-
-      ctx.fillStyle = '#0f172a';
-      ctx.font = 'bold 58px sans-serif';
-      ctx.fillText('CERTIFICATE OF COMPLETION', W / 2, 310);
-
-      ctx.fillStyle = '#64748b';
-      ctx.font = '28px sans-serif';
-      ctx.fillText('This certifies that', W / 2, 420);
-
-      // Student Name (elegant serif)
-      ctx.fillStyle = '#0f172a';
-      ctx.font = 'bold 92px Georgia, serif';
-      ctx.fillText(studentName, W / 2, 555);
-
-      ctx.fillStyle = '#64748b';
-      ctx.font = '28px sans-serif';
-      ctx.fillText('has successfully completed the course', W / 2, 650);
-
-      // Course Name (bold sans)
-      ctx.fillStyle = accentPrimary;
-      ctx.font = 'bold 54px sans-serif';
-      ctx.fillText(courseName, W / 2, 755);
-
-      // Completion Date & optional Grade / Duration badges
-      const metaParts = [];
-      if (fields.completionDate !== false) metaParts.push(`Completed on ${dateStr}`);
-      if (fields.gradeScore && certificate?.grade) metaParts.push(`Grade: ${certificate.grade}`);
-      if (fields.courseDuration && certificate?.course_duration) {
-        metaParts.push(`Duration: ${certificate.course_duration}`);
-      }
-      if (metaParts.length > 0) {
-        ctx.fillStyle = '#475569';
-        ctx.font = 'bold 28px sans-serif';
-        ctx.fillText(metaParts.join('   •   '), W / 2, 855);
-      }
-
-      // Bottom-left Instructor Signature
-      if (fields.instructorName !== false) {
-        ctx.textAlign = 'left';
-        ctx.fillStyle = '#0f172a';
-        ctx.font = 'italic 42px Georgia, serif';
-        ctx.fillText(instructorName, 160, 1300);
-        ctx.strokeStyle = '#94a3b8';
-        ctx.lineWidth = 2;
-        ctx.beginPath();
-        ctx.moveTo(160, 1320);
-        ctx.lineTo(620, 1320);
-        ctx.stroke();
-        ctx.fillStyle = '#64748b';
-        ctx.font = 'bold 24px sans-serif';
-        ctx.fillText('Instructor Signature', 160, 1365);
-      }
-
-      // Bottom-right Certificate ID + QR Code
-      if (fields.qrCode !== false) {
-        drawDeterministicQrOnCanvas(ctx, verifyUrl, W - 380, 1140, 210);
-      }
-      if (fields.certificateId !== false) {
-        ctx.textAlign = 'right';
-        ctx.fillStyle = '#0f172a';
-        ctx.font = 'bold 24px monospace';
-        ctx.fillText(`Certificate ID: ${certNum}`, W - 170, 1410);
-      }
-
-      try {
-        const dataUrl = canvas.toDataURL('image/jpeg', 0.94);
-        const base64 = dataUrl.split(',')[1];
-        if (base64) {
-          const bin = atob(base64);
-          const bytes = new Uint8Array(bin.length);
-          for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-          return buildPdfFromJpegBytes(bytes, W, H);
-        }
-      } catch {
-        // Fall back to vector PDF stream in headless/tainted environments
-      }
-    }
+  ctx.strokeStyle = accent;
+  ctx.globalAlpha = 0.4;
+  ctx.beginPath();
+  ctx.moveTo(center - 610, 780 + shift);
+  ctx.lineTo(center + 610, 780 + shift);
+  ctx.stroke();
+  ctx.globalAlpha = 1;
+  label(copy.completion, center, 870 + shift, '38px sans-serif', '#475569');
+  label(design.course, center, 965 + shift, 'bold 69px sans-serif', '#142138');
+  label(design.courseDetails.join('   /   '), center, 1040 + shift, '32px sans-serif', '#475569');
+  if (design.skills.length) {
+    ctx.fillStyle = paper;
+    ctx.fillRect(center - 760, 1081, 1520, 72);
+    label(design.skills.join('   /   '), center, 1129, 'bold 32px sans-serif', accent, 'center', 1460);
   }
 
-  return buildVectorFallbackPdf(certificate || {}, tpl);
+  if (footerCount) {
+    ctx.strokeStyle = '#e2e8f0';
+    ctx.beginPath();
+    ctx.moveTo(left, 1270);
+    ctx.lineTo(right, 1270);
+    ctx.stroke();
+  }
+  label(design.completionDate && `Completed ${design.completionDate}`, left, 1393, 'bold 31px sans-serif', '#142138', 'left', columnWidth - 30);
+  label(design.signoffDate && `Signed off ${design.signoffDate}`, left, 1434, 'bold 31px sans-serif', '#142138', 'left', columnWidth - 30);
+  label(design.showId && design.code, left, 1480, '26px monospace', '#475569', 'left', columnWidth - 30);
+  label(design.verifyUrl && 'Verify certificate', verifyX, 1434, 'bold 33px sans-serif', accent, 'center', columnWidth - 30);
+  label(design.verifyUrl.replace(/^https?:\/\//, ''), verifyX, 1478, '23px sans-serif', '#475569', 'center', columnWidth - 30);
+  if (design.showSigner) {
+    label(design.signer, right, 1434, 'bold 35px sans-serif', '#142138', 'right', columnWidth - 30);
+    label(design.signerRole, right, 1480, '30px sans-serif', '#475569', 'right', columnWidth - 30);
+  }
+
+  try {
+    const base64 = canvas.toDataURL('image/jpeg', 0.94).split(',')[1];
+    if (base64) {
+      const bytes = Uint8Array.from(atob(base64), (byte) => byte.charCodeAt(0));
+      const link = design.verifyUrl ? {
+        url: design.verifyUrl, x: verifyX - columnWidth / 2, y: 1397, width: columnWidth, height: 95,
+      } : null;
+      return buildPdfFromJpegBytes(bytes, W, H, link);
+    }
+  } catch {
+    // A legacy external image can prevent canvas export.
+  }
+  return buildVectorFallbackPdf(design);
 }
 
 export async function downloadCertificatePdf(certificate, templateOverride = null, userId = '') {
-  const blob = await generateCertificatePdfBlob(certificate, templateOverride);
+  if (!isCertificateSigned(certificate)) return null;
+  const template = templateOverride || await hydrateCertificateTemplates(certificate?.course_id || certificate?.courseId);
+  const blob = await generateCertificatePdfBlob(certificate, template);
   const certNum = certificate?.certificate_number || certificate?.verificationId || 'certificate';
   logCertificateShare({
     certificateId: certificate?.id,

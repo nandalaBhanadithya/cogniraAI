@@ -7,7 +7,9 @@ import { getCachedPdfPageProgress } from './theaterSync';
 import { listPracticalAssignments, listAssignmentSubmissions } from './practicalAssignmentService';
 import { getCourseExamProgress } from './courseExamSampler';
 import { sendEmail } from './emailService';
-import { evaluateCourseCertificateEligibility } from './gatingEngine';
+import { getStoredToken } from './authService';
+import { cacheReviewCertificates, learningReviewRequest } from './learningReviewService';
+import { evaluateCourseCertificateEligibility, isCertificateSigned } from './gatingEngine';
 import {
   listAllCertificates as govListAllCertificates,
   findCertificateByIdOrCode as govFindCertificateByIdOrCode,
@@ -38,13 +40,29 @@ function writeJson(key, val) {
   }
 }
 
+export const CERTIFICATE_COPY = {
+  issuer: 'cogniraAI Learning Platform',
+  title: 'Certificate of Completion',
+  introduction: 'This certifies that',
+  completion: 'has successfully completed',
+  signatureLabel: 'Course Instructor',
+  signerName: '',
+  signerRole: '',
+};
+
 export function getDefaultCertificateTemplate(courseId = DEFAULT_TEMPLATE_ID) {
   return {
     id: `tpl-${courseId || 'default'}`,
     courseId: courseId || DEFAULT_TEMPLATE_ID,
     name: 'cogniraAI Official Credential',
+    layoutVersion: 2,
+    skills: [],
+    secondaryLogoUrl: '',
     accentTheme: 'gold', // 'gold' | 'purple'
     stampUrl: '',
+    logoUrl: '',
+    signatureUrl: '',
+    copy: { ...CERTIFICATE_COPY },
     approvalMode: 'universal', // 'universal' | 'cohort'
     enabledFields: {
       studentName: true,
@@ -74,6 +92,11 @@ export function getCertificateTemplateConfig(courseId = DEFAULT_TEMPLATE_ID) {
     ...base,
     ...(globalDefault || {}),
     ...(specific || {}),
+    id: specific?.id || base.id,
+    courseId: base.courseId,
+    stampUrl: specific?.stampUrl ?? specific?.stampDataUrl ?? globalDefault?.stampUrl ?? globalDefault?.stampDataUrl ?? '',
+    approvalMode: specific?.approvalMode || specific?.mode || globalDefault?.approvalMode || globalDefault?.mode || base.approvalMode,
+    copy: { ...CERTIFICATE_COPY, ...globalDefault?.copy, ...specific?.copy },
     enabledFields: {
       ...base.enabledFields,
       ...(globalDefault?.enabledFields || {}),
@@ -96,6 +119,7 @@ export function saveCertificateTemplateConfig(courseId = DEFAULT_TEMPLATE_ID, up
   const next = {
     ...current,
     ...updates,
+    copy: { ...current.copy, ...updates.copy },
     mode: updates.approvalMode || updates.mode || current.approvalMode || 'universal',
     approvalMode: updates.approvalMode || updates.mode || current.approvalMode || 'universal',
     stampDataUrl: updates.stampUrl !== undefined ? updates.stampUrl : current.stampUrl || '',
@@ -113,11 +137,58 @@ export function saveCertificateTemplateConfig(courseId = DEFAULT_TEMPLATE_ID, up
     updated_at: new Date().toISOString(),
   };
   map[courseId || DEFAULT_TEMPLATE_ID] = next;
-  writeJson(TEMPLATES_KEY, map);
+  localStorage.setItem(TEMPLATES_KEY, JSON.stringify(map));
   if (typeof window !== 'undefined') {
     window.dispatchEvent(new CustomEvent('cognira-cert-template-updated', { detail: next }));
   }
   return next;
+}
+
+async function certificateTemplateRequest(action, courseId, template) {
+  const token = getStoredToken();
+  if (!token) return null;
+  try {
+    const res = await fetch('/api/db-gateway', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ action, courseId, template }),
+      signal: AbortSignal.timeout(8000),
+    });
+    return await res.json();
+  } catch {
+    return null;
+  }
+}
+
+function cacheRemoteCertificateTemplates(templates) {
+  const map = readJson(TEMPLATES_KEY, {});
+  const accepted = [];
+  for (const template of templates) {
+    if (!template?.courseId || !template.updated_at) continue;
+    const existing = map[template.courseId];
+    if ((existing?.updated_at || existing?.updatedAt || '') >= template.updated_at) continue;
+    map[template.courseId] = template;
+    accepted.push(template);
+  }
+  if (!accepted.length) return;
+  writeJson(TEMPLATES_KEY, map);
+  if (typeof window !== 'undefined') {
+    for (const template of accepted) {
+      window.dispatchEvent(new CustomEvent('cognira-cert-template-updated', { detail: template }));
+    }
+  }
+}
+
+export async function hydrateCertificateTemplates(courseId = DEFAULT_TEMPLATE_ID) {
+  const data = await certificateTemplateRequest('get_certificate_templates', courseId || DEFAULT_TEMPLATE_ID);
+  if (data?.ok && Array.isArray(data.templates)) cacheRemoteCertificateTemplates(data.templates);
+  return getCertificateTemplateConfig(courseId);
+}
+
+export async function syncCertificateTemplate(template) {
+  const result = await certificateTemplateRequest('save_certificate_template', template.courseId, template);
+  if (result?.ok && result.template) cacheRemoteCertificateTemplates([result.template]);
+  return result;
 }
 
 export function generateCertificateNumber(courseName = 'Course') {
@@ -421,7 +492,7 @@ function normalizeCertificateRecord(c) {
     course_duration: c.course_duration || '4 hrs',
     template_id: c.template_id || `tpl-${c.course_id || c.courseId || 'default'}`,
     pdf_url: c.pdf_url || '',
-    status: c.status || 'issued',
+    status: c.status === 'revoked' ? 'revoked' : isCertificateSigned(c) ? c.status : 'pending_teacher_signoff',
     created_at: c.created_at || c.issued_at || c.issuedAt || new Date().toISOString(),
     updated_at: c.updated_at || new Date().toISOString(),
   };
@@ -458,12 +529,6 @@ export async function issueCertificateIfEligible({
     return { ok: false, reason: 'module_quiz_only', certificate: null };
   }
   const sid = userId || DEFAULT_STUDENT_ID;
-  const tpl = getCertificateTemplateConfig(courseId);
-
-  if (!forceManual && !tpl.automation.autoGenerateOnComplete) {
-    return { ok: false, reason: 'auto_generate_disabled', certificate: null };
-  }
-
   const eligibility = evaluateCertificateEligibility(sid, courseId);
   const store = listTeacherPlaylists();
   const playlist = (store.playlists || []).find((p) => (p.id || p._id) === courseId) || null;
@@ -480,11 +545,23 @@ export async function issueCertificateIfEligible({
     return { ok: false, reason: 'ineligible', eligibility, certificate: null };
   }
 
+  const tpl = await hydrateCertificateTemplates(courseId);
+  if (!forceManual && !tpl.automation.autoGenerateOnComplete) {
+    return { ok: false, reason: 'auto_generate_disabled', certificate: null };
+  }
+
   const all = readJson(CERTIFICATES_KEY, []);
   const existing = all.find(
     (c) => (c.user_id === sid || c.studentId === sid) && (c.course_id === courseId || c.courseId === courseId) && c.status !== 'revoked'
   );
   if (existing && !forceManual) {
+    if (!isCertificateSigned(existing) && !/^cert-[a-f0-9]{64}$/.test(existing.id)) {
+      const sync = await learningReviewRequest('request_certificate_signoff', { courseId, certificate: existing });
+      if (sync?.ok && sync.certificate) {
+        cacheReviewCertificates([sync.certificate]);
+        return { ok: true, alreadyIssued: true, certificate: normalizeCertificateRecord(sync.certificate) };
+      }
+    }
     return { ok: true, alreadyIssued: true, certificate: normalizeCertificateRecord(existing) };
   }
 
@@ -497,8 +574,7 @@ export async function issueCertificateIfEligible({
   });
   const certNumber = issuance.certificate_id;
   const now = issuance.issued_at || new Date().toISOString();
-  const status =
-    !forceManual && tpl.approvalMode === 'cohort' ? 'pending_teacher_signature' : 'issued';
+  const status = 'pending_teacher_signoff';
 
   const record = {
     id: `cert-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -516,12 +592,13 @@ export async function issueCertificateIfEligible({
     course_name: String(resolvedCourseName),
     courseTitle: String(resolvedCourseName),
     instructor_name: String(instructorName || 'Course Instructor'),
-    teacherSignature: status === 'issued' ? String(instructorName || 'Course Instructor') : '',
+    teacherSignature: '',
+    signed_at: null,
     issuerName: 'cogniraAI Academic Board',
     completion_date: now,
     issued_at: now,
     issuedAt: now,
-    publishedAt: status === 'issued' ? now : null,
+    publishedAt: null,
     grade: gradeOverride || `${eligibility.activeScorePct || 90}%`,
     activeLearningPct: eligibility.activeScorePct || 90,
     course_duration: durationOverride || eligibility.courseDuration || '4 hrs',
@@ -542,28 +619,49 @@ export async function issueCertificateIfEligible({
     window.dispatchEvent(new CustomEvent('cognira-certificates-updated', { detail: record }));
   }
 
-  if (status === 'issued' && tpl.automation.autoEmailStudent && studentEmail) {
-    const verifyUrl =
-      typeof window !== 'undefined'
-        ? `${window.location.origin}/verify/${certNumber}`
-        : `https://cognira.ai/verify/${certNumber}`;
-    await sendEmail({
-      to: studentEmail,
-      template: 'certificate_ready',
-      templateData: {
-        subject: `Certificate Ready: ${resolvedCourseName}`,
-        body: `Congratulations ${studentName}! You have completed ${resolvedCourseName}. Your Certificate ID is ${certNumber}.`,
-        ctaUrl: verifyUrl,
-        ctaLabel: 'View & Verify Certificate',
-      },
-      category: 'certificate',
-    });
-  }
+  const sync = await learningReviewRequest('request_certificate_signoff', { courseId, certificate: record });
+  if (sync?.ok && sync.certificate) cacheReviewCertificates([sync.certificate]);
+  return { ok: true, certificate: normalizeCertificateRecord(sync?.certificate || record), eligibility };
 
-  return { ok: true, certificate: normalizeCertificateRecord(record), eligibility };
 }
 
-export function revokeCertificate(certId) {
+export async function signOffCertificate(certificate) {
+  const result = await learningReviewRequest('sign_certificate', { certificateId: certificate.id });
+  let signed;
+  if (result?.ok && result.certificate) {
+    signed = result.certificate;
+  } else {
+    if (result?.managedReview || /^cert-[a-f0-9]{64}$/.test(certificate.id)) {
+      return { ok: false, error: result?.error || 'Certificate sign-off service unavailable.' };
+    }
+    signed = teacherSignCertificate({ certId: certificate.id });
+  }
+  if (!isCertificateSigned(signed)) return { ok: false, error: 'A teacher or administrator must sign off.' };
+  cacheReviewCertificates([signed]);
+  const credential = normalizeCertificateRecord(signed);
+  const template = getCertificateTemplateConfig(credential.courseId);
+  if (template.automation.autoEmailStudent && signed.studentEmail && typeof window !== 'undefined') {
+    void sendEmail({
+      to: signed.studentEmail,
+      template: 'certificate_ready',
+      templateData: {
+        subject: `Certificate Ready: ${credential.courseTitle}`,
+        body: `Your certificate for ${credential.courseTitle} has been signed off and is now available in the LMS.`,
+        ctaUrl: `${window.location.origin}/student`, ctaLabel: 'Open the LMS',
+      },
+      category: 'certificate',
+    }).catch(() => {});
+  }
+  return { ok: true, certificate: credential };
+}
+
+export async function revokeCertificate(certId) {
+  const result = await learningReviewRequest('revoke_signed_certificate', { certificateId: certId });
+  if (result?.ok && result.certificate) {
+    cacheReviewCertificates([result.certificate]);
+    return { ok: true };
+  }
+  if (result?.managedReview || /^cert-[a-f0-9]{64}$/.test(certId)) return { ok: false, error: result?.error || 'Revocation unavailable.' };
   const all = readJson(CERTIFICATES_KEY, []);
   const now = new Date().toISOString();
   const next = all.map((c) =>
@@ -576,49 +674,24 @@ export function revokeCertificate(certId) {
   return normalizeCertificateRecord(next.find((c) => c.id === certId));
 }
 
-export async function reissueCertificate(certId, overrideEmail = '') {
-  const all = readJson(CERTIFICATES_KEY, []);
-  const target = all.find((c) => c.id === certId);
+export async function reissueCertificate(certId) {
+  const target = listCertificates().find((entry) => entry.id === certId);
   if (!target) return { ok: false, error: 'Certificate not found.' };
-
-  const newNumber = generateCertificateNumber(target.course_name || target.courseTitle);
-  const now = new Date().toISOString();
-  const next = all.map((c) =>
-    c.id === certId
-      ? {
-          ...c,
-          certificate_number: newNumber,
-          verification_code: newNumber,
-          verificationId: newNumber,
-          status: 'issued',
-          issued_at: now,
-          issuedAt: now,
-          publishedAt: now,
-          updated_at: now,
-        }
-      : c
-  );
-  writeJson(CERTIFICATES_KEY, next);
-  const updated = normalizeCertificateRecord(next.find((c) => c.id === certId));
-
-  const to = overrideEmail || target.studentEmail;
-  if (to) {
-    await sendEmail({
-      to,
-      template: 'certificate_ready',
-      templateData: {
-        subject: `Certificate Re-issued: ${updated.course_name}`,
-        body: `Hello ${updated.student_name}, your certificate for ${updated.course_name} has been re-issued with ID ${updated.certificate_number}.`,
-        ctaLabel: 'Verify Certificate',
-      },
-      category: 'certificate',
+  if (/^cert-[a-f0-9]{64}$/.test(certId)) {
+    const revoked = await revokeCertificate(certId);
+    if (!revoked?.ok) return revoked;
+    const result = await learningReviewRequest('request_certificate_signoff', {
+      courseId: target.courseId, certificate: target,
     });
+    if (result?.ok && result.certificate) cacheReviewCertificates([result.certificate]);
+    return result || { ok: false, error: 'Could not request another sign-off.' };
   }
-
-  if (typeof window !== 'undefined') {
-    window.dispatchEvent(new CustomEvent('cognira-certificates-updated'));
-  }
-  return { ok: true, certificate: updated };
+  const now = new Date().toISOString();
+  const number = `CERT-${now.slice(0, 4)}-${Math.floor(100000 + Math.random() * 900000)}`;
+  const pending = { ...target, status: 'pending_teacher_signoff', signed_at: null, teacherSignature: '',
+    certificate_id: number, verificationId: number, publishedAt: null, updated_at: now };
+  cacheReviewCertificates([pending]);
+  return { ok: true, certificate: normalizeCertificateRecord(pending) };
 }
 
 export function logCertificateShare({

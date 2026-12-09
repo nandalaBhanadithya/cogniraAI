@@ -1,7 +1,7 @@
 // src/components/__tests__/Step4ModuleGatingAssignmentsRadar.test.jsx
 import React from 'react';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, fireEvent, cleanup } from '@testing-library/react';
+import { render, screen, fireEvent, cleanup, within } from '@testing-library/react';
 import '@testing-library/jest-dom/vitest';
 
 import * as playlistClient from '../../services/playlistClient';
@@ -18,6 +18,7 @@ import {
   sendInactivityNudge,
 } from '../../services/cohortInsightsService';
 import { resetGovernanceStoreForTests } from '../../services/governanceService';
+import TeacherStudio from '../TeacherStudio';
 import PlaylistTheater from '../PlaylistTheater';
 
 let nudgeFetchCalls = [];
@@ -38,6 +39,53 @@ afterEach(() => {
 });
 
 describe('Step 4: Module Prerequisite/Drip Gating, Practical Assignments & Cohort Radar', () => {
+  it('opens the queue and shows real learner telemetry in Cohort Radar', async () => {
+    const student = 'radar-test-learner';
+    playlistClient.recordLearnerActivity({ studentId: student, courseId: 'course', lessonId: 'lesson', eventType: 'quiz_submitted',
+      durationSeconds: 40, metadata: { attemptId: 'radar-test-attempt', switches: 5, score: 60 } });
+    render(<TeacherStudio userRole="teacher" />);
+    fireEvent.click(screen.getByRole('button', { name: 'Assignments Queue' }));
+    expect(screen.getByTestId('teacher-assignments-queue')).toBeInTheDocument();
+    await screen.findByText(/No published assignments|No courses yet/);
+    fireEvent.click(screen.getByRole('button', { name: 'Cohort Radar' }));
+    const radar = within(await screen.findByTestId('teacher-cohort-radar'));
+    expect(radar.getByRole('button', { name: student })).toBeInTheDocument();
+    expect(radar.getByText('40s')).toBeInTheDocument();
+    fireEvent.click(radar.getByRole('button', { name: student }));
+    expect(radar.getByText(/5 switches/)).toBeInTheDocument();
+  });
+
+  it('blocks a direct reader launch through a locked parent module', async () => {
+    const { playlist } = await playlistClient.createPlaylist({ title: 'Gated Notes' });
+    const { module } = await playlistClient.createMainModule({ playlistId: playlist.id, title: 'Later unit' });
+    await playlistClient.updateModuleUnlockRule({
+      moduleId: module.id, unlockRule: { type: 'date', unlockAt: '2099-01-01T00:00:00Z' }, userRole: 'teacher',
+    });
+    const { item } = await playlistClient.addPlaylistItem({
+      playlistId: playlist.id, moduleId: module.id, title: 'Locked notes', lock_mode: 'unlocked',
+      content_type: 'document', primary_document: { id: 'gated-notes', type: 'notes', text: 'Restricted notes.' },
+    });
+    await playlistClient.assignPlaylistToStudents({ playlistId: playlist.id, studentIds: ['gated-notes-learner'] });
+    render(<PlaylistTheater playlistId={playlist.id} studentId="gated-notes-learner"
+      initialItemId={item.id} initialActionType="reading" />);
+    expect((await screen.findAllByText(/Drip-locked until/)).length).toBeGreaterThan(0);
+    expect(screen.queryByTestId('theater-fullview-pdf')).not.toBeInTheDocument();
+  });
+
+  it('opens the requested unlocked lecture instead of the first course item', async () => {
+    const { playlist } = await playlistClient.createPlaylist({ title: 'Launch Targets', userRole: 'teacher' });
+    const { module } = await playlistClient.createMainModule({ playlistId: playlist.id, title: 'Unit', userRole: 'teacher' });
+    await playlistClient.addPlaylistItem({ playlistId: playlist.id, moduleId: module.id, title: 'First lesson' });
+    const { item } = await playlistClient.addPlaylistItem({
+      playlistId: playlist.id, moduleId: module.id, title: 'Requested lesson', lock_mode: 'unlocked',
+      videoUrl: 'https://example.com/lesson.mp4',
+    });
+    await playlistClient.assignPlaylistToStudents({ playlistId: playlist.id, studentIds: ['target-learner'] });
+    render(<PlaylistTheater playlistId={playlist.id} studentId="target-learner" initialItemId={item.id} initialActionType="video" />);
+    const heading = await screen.findByRole('heading', { name: /Requested lesson/ });
+    expect(heading).toBeInTheDocument();
+  });
+
   it('blocks student entry until >60% prior module mastery or drip date passes, while allowing Teacher preview', async () => {
     const { playlist } = await playlistClient.createPlaylist({
       title: 'Systems Engineering',

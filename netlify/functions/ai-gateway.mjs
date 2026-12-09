@@ -405,18 +405,6 @@ export default async (req, context) => {
     );
   }
 
-  const expiresAtRaw = process.env.GEMINI_KEY_EXPIRES_AT;
-  const expiresAtMs = expiresAtRaw ? Date.parse(expiresAtRaw) : NaN;
-  if (!expiresAtRaw || Number.isNaN(expiresAtMs) || Date.now() > expiresAtMs) {
-    return Response.json(
-      {
-        fallbackRecommended: true,
-        error: 'Gemini API access window (6 hours) has expired. Key disabled to prevent billing.',
-      },
-      { status: 503 }
-    );
-  }
-
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) {
     return Response.json(

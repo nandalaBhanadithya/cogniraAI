@@ -1,3 +1,4 @@
+import { getStoredToken } from './authService.js';
 // src/services/offlineSyncQueue.js
 // Offline-first FIFO write-through sync buffer with deduplication & exponential backoff
 
@@ -156,15 +157,17 @@ export function enqueueOfflineMutation({
 }
 
 async function defaultExecutor(item) {
+  const isQuizAttempt = item.payload?.action === 'save_attempt';
+  const token = isQuizAttempt ? getStoredToken() : '';
   const res = await fetch(item.endpoint || '/api/db-gateway', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
     body: JSON.stringify(item.payload),
   });
-  if (!res.ok) {
-    throw new Error(`Sync HTTP ${res.status}`);
-  }
-  return res.json().catch(() => ({ ok: true }));
+  if (!res.ok) throw new Error(`Sync HTTP ${res.status}`);
+  const result = await res.json().catch(() => null);
+  if (isQuizAttempt && !result?.ok) throw new Error('Quiz attempt sync unavailable.');
+  return result || { ok: true };
 }
 
 function sleep(ms) {

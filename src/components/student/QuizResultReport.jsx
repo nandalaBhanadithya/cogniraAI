@@ -37,6 +37,7 @@ export default function QuizResultReport({
   lockAnswers = false,
   isTeacherOrAdmin = false,
   onRetake,
+  retryNotice = '',
   onContinue,
 }) {
   // 100% unconditional top-level hooks
@@ -150,9 +151,21 @@ export default function QuizResultReport({
             </p>
           </div>
           {isPreviewMode && (
-            <span className="text-[11px] font-bold px-2.5 py-1 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30">
-              Preview Mode (Not Recorded)
-            </span>
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-[11px] font-bold px-2.5 py-1 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30">
+                Preview Mode (Not Recorded)
+              </span>
+              {onContinue && (
+                <button
+                  type="button"
+                  onClick={onContinue}
+                  data-testid="quiz-result-back-to-preview"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold shadow-xs cursor-pointer transition-colors"
+                >
+                  <span>← Back to Preview</span>
+                </button>
+              )}
+            </div>
           )}
         </div>
 
@@ -194,6 +207,16 @@ export default function QuizResultReport({
               <span>Time: {formatDuration(timeSpent)}</span>
             </span>
           </div>
+
+          {result.completionTags?.length > 0 && (
+            <ul aria-label="Completion tags" className="flex flex-wrap justify-center gap-2">
+              {result.completionTags.map((tag) => (
+                <li key={tag} className="rounded-full border border-emerald-500/30 bg-emerald-500/10 px-3 py-1 text-xs font-semibold text-emerald-800 dark:text-emerald-200">
+                  {tag}
+                </li>
+              ))}
+            </ul>
+          )}
 
           {/* Full-width score progress bar */}
           <div className="w-full h-3 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
@@ -279,7 +302,7 @@ export default function QuizResultReport({
               </p>
             )}
             <p className="text-slate-600 dark:text-slate-400">
-              Explore <strong>View Detailed Solutions</strong> below, then click <strong>Retake Quiz</strong> to master this module.
+              Review the weak topics and available solutions below before your next attempt.
             </p>
           </div>
         )}
@@ -534,11 +557,13 @@ export default function QuizResultReport({
         </div>
         )}
 
+        {retryNotice && <p role="status" className="text-sm text-slate-600 dark:text-slate-300">{retryNotice} Use this time to revise the weak topics above.</p>}
         {/* 6. Two Clean Primary Footer Actions */}
         <div className="pt-3 border-t border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row items-center gap-3">
           <button
             type="button"
-            disabled={attemptsCapped}
+            title={retryNotice || undefined}
+            disabled={attemptsCapped || Boolean(retryNotice)}
             onClick={onRetake}
             className="w-full sm:flex-1 inline-flex items-center justify-center gap-2 px-5 py-3 rounded-2xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 disabled:opacity-50 text-slate-900 dark:text-slate-100 text-xs sm:text-sm font-bold border border-slate-200 dark:border-slate-700 cursor-pointer transition-colors"
           >
@@ -553,7 +578,7 @@ export default function QuizResultReport({
             onClick={onContinue}
             className="w-full sm:flex-1 inline-flex items-center justify-center gap-2 px-5 py-3 rounded-2xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs sm:text-sm font-bold shadow-sm shadow-indigo-500/20 cursor-pointer transition-colors"
           >
-            <span>Continue Learning →</span>
+            <span>{isPreviewMode ? '← Back to Preview' : 'Continue Learning →'}</span>
           </button>
         </div>
       </div>

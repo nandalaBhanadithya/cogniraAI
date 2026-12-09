@@ -1,3 +1,6 @@
+import { stripDocumentReferences } from '../../src/utils/documentReferences.js';
+import { enrollmentPlaybackEnabled, staffRoles, verifiedAccount } from './lib/access.mjs';
+import { handleCourseEnrollmentAction, replaceCourseEnrollment } from './lib/course-enrollment.mjs';
 // netlify/functions/playlists.mjs
 import { MongoClient } from 'mongodb';
 import { GoogleGenAI, Type } from '@google/genai';
@@ -53,7 +56,7 @@ export default async (req) => {
       headers: {
         'Access-Control-Allow-Origin': '*',
         'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
-        'Access-Control-Allow-Headers': 'Content-Type, x-user-role',
+        'Access-Control-Allow-Headers': 'Content-Type, x-user-role, Authorization',
       },
     });
   }
@@ -71,7 +74,7 @@ export default async (req) => {
       body = {};
     }
     const role = getRequesterRole(req, body);
-    if (role !== 'teacher' && role !== 'admin' && role !== 'co_admin') {
+    if (!enrollmentPlaybackEnabled() && !staffRoles.includes(role)) {
       return Response.json(
         { error: 'Forbidden: Teacher role required.' },
         { status: 403 }
@@ -91,6 +94,16 @@ export default async (req) => {
     return Response.json({ configured: false, fallback: true }, { status: 200 });
   }
 
+  let actor = null;
+  if (enrollmentPlaybackEnabled() && req.method !== 'GET') {
+    const result = await handleCourseEnrollmentAction(req, db, body);
+    if (result) return result;
+    actor = await verifiedAccount(req, db);
+    if (!actor || !staffRoles.includes(actor.role)) {
+      return Response.json({ error: 'An authenticated teacher or administrator is required.' }, { status: 403 });
+    }
+  }
+
   const playlistsCol = db.collection('playlists');
   const modulesCol = db.collection('playlist_modules');
   const itemsCol = db.collection('playlist_items');
@@ -98,6 +111,8 @@ export default async (req) => {
   const assignmentsCol = db.collection('playlist_assignments');
   const enrollmentsCol = db.collection('enrollments');
   const docChunksCol = db.collection('document_chunks');
+
+  const readDeletedDocumentIds = () => db.collection('deleted_documents').distinct('_id');
 
   // GET /api/playlists
   if (req.method === 'GET') {
@@ -214,6 +229,16 @@ export default async (req) => {
           { upsert: true }
         );
       }
+      const syncedItemIds = items.map((it) => String(it.id || it._id || '')).filter(Boolean);
+      const syncedChunkIds = itemChunks
+        .map((ch) => String(ch.id || ch._id || `${ch.playlist_item_id}_${ch.chunk_id || ch.chunk_index}`))
+        .filter(Boolean);
+      if (syncedItemIds.length > 0) {
+        await itemChunksCol.deleteMany({
+          playlist_item_id: { $in: syncedItemIds },
+          ...(syncedChunkIds.length > 0 ? { _id: { $nin: syncedChunkIds } } : {}),
+        });
+      }
       for (const ch of itemChunks) {
         const cid = String(ch.id || ch._id || `${ch.playlist_item_id}_${ch.chunk_id || ch.chunk_index}`);
         if (!cid) continue;
@@ -288,6 +313,7 @@ export default async (req) => {
         itemChunksCol.deleteMany({ playlist_item_id: { $in: itemIds } }),
         assignmentsCol.deleteMany({ playlist_id: playlistId }),
         enrollmentsCol.deleteMany({ courseId: playlistId }),
+        db.collection('private_course_rosters').deleteOne({ _id: playlistId }),
       ]);
       return Response.json({ configured: true, deletedPlaylistId: playlistId });
     }
@@ -365,6 +391,10 @@ export default async (req) => {
         subtitlesVtt: body.subtitlesVtt || '',
         transcriptSegments: Array.isArray(body.transcriptSegments) ? body.transcriptSegments : [],
         transcriptionStatus: body.transcriptionStatus || 'idle',
+        kind: body.kind || null,
+        content_type: body.content_type || body.contentType || (body.kind === 'quiz' ? 'quiz' : 'video'),
+        primary_document: body.primary_document || body.primaryDocument || null,
+        assets: Array.isArray(body.assets) ? body.assets : [],
         cached_mcqs: Array.isArray(body.cached_mcqs) ? body.cached_mcqs : [],
         created_at: body.created_at || new Date().toISOString(),
       };
@@ -440,6 +470,13 @@ export default async (req) => {
       const playlistId = subParts[0];
       const studentIds = Array.isArray(body.student_ids) ? body.student_ids : [];
       const playlistDoc = await playlistsCol.findOne({ _id: playlistId });
+      if (actor) {
+        if (!playlistDoc || !Array.isArray(body.student_ids)) {
+          return Response.json({ error: 'Course and student IDs required.' }, { status: 400 });
+        }
+        const assignments = await replaceCourseEnrollment(db, playlistDoc, studentIds, actor);
+        return Response.json({ configured: true, assigned: assignments.map((entry) => entry.studentId) });
+      }
       await assignmentsCol.deleteMany({ playlist_id: playlistId });
       if (studentIds.length > 0) {
         const now = new Date().toISOString();
@@ -483,18 +520,6 @@ export default async (req) => {
 
       if (item.cached_mcqs?.length > 0 && !body.regenerate) {
         return Response.json({ configured: true, cached: true, mcqs: item.cached_mcqs });
-      }
-
-      const expiresAtRaw = process.env.GEMINI_KEY_EXPIRES_AT;
-      const expiresAtMs = expiresAtRaw ? Date.parse(expiresAtRaw) : NaN;
-      if (!expiresAtRaw || Number.isNaN(expiresAtMs) || Date.now() > expiresAtMs) {
-        return Response.json(
-          {
-            fallbackRecommended: true,
-            error: 'Gemini API access window (6 hours) has expired. Key disabled to prevent billing.',
-          },
-          { status: 503 }
-        );
       }
 
       const apiKey = process.env.GEMINI_API_KEY;

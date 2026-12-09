@@ -132,7 +132,24 @@ function signServerJwt(user) {
   return `${header}.${payload}.${sig}`;
 }
 
-export function handleAuthRequest(body) {
+function authenticatedAdmin(authorization, users) {
+  const token = authorization?.match(/^Bearer ([^.]+\.[^.]+\.[^.]+)$/i)?.[1];
+  if (!token) return null;
+  const [header, payload, signature] = token.split('.');
+  if (!/^[A-Za-z0-9_-]{43}$/.test(signature)) return null;
+  const expected = crypto.createHmac('sha256', JWT_SECRET).update(`${header}.${payload}`).digest();
+  if (!crypto.timingSafeEqual(expected, Buffer.from(signature, 'base64url'))) return null;
+  try {
+    const claims = JSON.parse(Buffer.from(payload, 'base64url').toString());
+    if (!Number.isSafeInteger(claims.exp) || claims.exp <= Date.now() / 1000) return null;
+    return users.find((user) => user.id === claims.sub && user.email === claims.email &&
+      user.status === 'active' && !user.mustChangePassword && ['admin', 'co_admin'].includes(user.role)) || null;
+  } catch {
+    return null;
+  }
+}
+
+export function handleAuthRequest(body, authorization = '') {
   const db = readDb();
   const { action } = body || {};
 
@@ -230,8 +247,23 @@ export function handleAuthRequest(body) {
     return { status: 200, data: { ok: true, users: db.users.map(sanitizeUser) } };
   }
 
+  if (action === 'delete_user') {
+    const admin = authenticatedAdmin(authorization, db.users);
+    if (!admin) return { status: 403, data: { ok: false, error: 'Sign in as an administrator on this local server.' } };
+    const target = db.users.find((user) => user.id === body.userId)
+      || (typeof body.email === 'string' && db.users.find((user) => user.email.toLowerCase() === body.email.trim().toLowerCase()));
+    if (!target) return { status: 404, data: { ok: false, error: 'Account not found in the local database.' } };
+    if (target.id === admin.id || getSeededUsers().some((user) => user.id === target.id) ||
+        (admin.role === 'co_admin' && ['admin', 'co_admin'].includes(target.role))) {
+      return { status: 403, data: { ok: false, error: 'This account cannot be deleted.' } };
+    }
+    db.users = db.users.filter((user) => user.id !== target.id);
+    writeDb(db);
+    return { status: 200, data: { ok: true, deletedUserId: body.userId, canonicalUserId: target.id } };
+  }
+
   if (action === 'reject_user') {
-    db.users = db.users.filter((u) => u.id !== body.userId);
+    db.users = db.users.filter((u) => u.id !== body.userId || u.status !== 'pending');
     writeDb(db);
     return { status: 200, data: { ok: true, users: db.users.map(sanitizeUser) } };
   }

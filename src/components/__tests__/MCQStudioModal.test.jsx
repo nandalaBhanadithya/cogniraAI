@@ -68,6 +68,7 @@ describe('MCQStudioModal, Hook Safety & Manual Quiz Builder', () => {
     expect(screen.queryByTestId('mcq-studio-modal')).not.toBeInTheDocument();
 
     // 2. Switch to Uploaded PDFs tab -> Preview MCQ & Generate / Review MCQs
+    fireEvent.click(screen.getByRole('button', { name: 'Materials' }));
     fireEvent.click(screen.getByRole('button', { name: /Uploaded PDFs/i }));
     fireEvent.click(screen.getAllByRole('button', { name: /^Preview MCQ$/i })[0]);
     expect(await screen.findByTestId('mcq-studio-preview')).toBeInTheDocument();

@@ -1,5 +1,5 @@
-// src/services/quizEngine.js
-import { sanitizeStudyText } from '../utils/sanitizeStudyText';
+﻿// src/services/quizEngine.js
+import { sanitizeStudyText } from '../utils/sanitizeStudyText.js';
 
 export const MAX_PDF_BANK_CHARS = 36000;
 export const DEFAULT_CHUNK_SIZE = 9500;
@@ -42,7 +42,7 @@ export function recursiveChunkPages(
   const flushBuffer = (nextStartPage) => {
     const trimmed = buffer.trim();
     if (!trimmed) return;
-    const pageRef = startPage === endPage ? `Page ${startPage}` : `Pages ${startPage}–${endPage}`;
+    const pageRef = startPage === endPage ? `Page ${startPage}` : `Pages ${startPage}â€“${endPage}`;
     const headingMatch = trimmed
       .replace(/\[Page\s+\d+\]\s*/gi, '')
       .match(/^(?:Chapter\s+\d+[:\s-]*[^\n.]{3,60}|Section\s+\d+(?:\.\d+)*[:\s-]*[^\n.]{3,60}|\d+\.\d+\s+[A-Z][^\n.]{3,60})/i);
@@ -199,7 +199,7 @@ export function chunkPdfPages(pages = [], maxTotalChars = MAX_PDF_BANK_CHARS) {
     const slice = cleanPages.slice(i, i + pagesPerChunk);
     const firstPage = slice[0].pageNumber;
     const lastPage = slice[slice.length - 1].pageNumber;
-    const pageRef = firstPage === lastPage ? `Page ${firstPage}` : `Pages ${firstPage}–${lastPage}`;
+    const pageRef = firstPage === lastPage ? `Page ${firstPage}` : `Pages ${firstPage}â€“${lastPage}`;
     const text = slice.map((p) => `[Page ${p.pageNumber}] ${p.text}`).join('\n\n');
     chunks.push({
       chunkIndex: chunks.length,
@@ -236,7 +236,7 @@ export function deduplicateQuestionBank(questions = [], materialId = null) {
     const correctIndex = Number(q.correctIndex ?? q.correct_index ?? 0);
     const distractorDiagnosis = q.distractorDiagnosis || meta.distractor_diagnosis || {};
     const remediationHint = q.remediationHint || meta.remediation_hint || '';
-    const pageRef = q.pageRef || 'Pages 1–3';
+    const pageRef = q.pageRef || 'Pages 1â€“3';
     const id = q._id || q.id || `${materialId || 'mat'}_${questionHash}`;
 
     result.push({
@@ -403,7 +403,7 @@ export function evaluateQuizTelemetry({ questions = [], answers = {}, telemetry 
         questionNum: idx + 1,
         conceptTag: q.conceptTag || q.metadata?.concept_tag || 'Core Concept',
         subtopic: q.subtopic || q.metadata?.subtopic || '',
-        pageRef: q.pageRef || 'Pages 1–3',
+        pageRef: q.pageRef || 'Pages 1â€“3',
         classification,
         diagnosis: diagMsg,
         remediationHint: q.remediationHint || q.metadata?.remediation_hint || '',

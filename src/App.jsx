@@ -21,8 +21,6 @@ const TeacherStudio = lazy(() => import('./components/TeacherStudio'));
 const AdminOps = lazy(() => import('./components/AdminOps'));
 import { 
   initialTestScorecard, 
-  initialScheduledClasses, 
-  initialTeacherUploads, 
   initialAdminKpis, 
   initialAdminSeminars, 
   initialHistoricalRecords 
@@ -39,6 +37,7 @@ import {
   listAssignedPlaylistsForStudent,
   listTeacherPlaylists,
   getStudentLessonProgress,
+  listLearnerActivityLogs,
 } from './services/playlistClient';
 import {
   calculateStreakStats,
@@ -50,6 +49,7 @@ import {
   markNotificationsRead,
   deleteNotifications,
 } from './services/assignmentService';
+import { LEARNING_REVIEW_CHANGED } from './services/learningReviewService';
 import { getBroadcastBanner } from './services/governanceService';
 import { initOfflineSyncListeners } from './services/offlineSyncQueue';
 
@@ -153,15 +153,9 @@ export default function App() {
       return [];
     }
   });
-  const [selectedCourseId, setSelectedCourseId] = useState(() => {
-    try {
-      const res = listAssignedPlaylistsForStudent(session?.sub || DEFAULT_STUDENT_ID);
-      return res?.playlists?.[0]?.id || res?.playlists?.[0]?._id || null;
-    } catch {
-      return null;
-    }
-  });
+  const [selectedCourseId, setSelectedCourseId] = useState('');
   const [theaterPlaylistId, setTheaterPlaylistId] = useState(null);
+  const [theaterLaunchOptions, setTheaterLaunchOptions] = useState(null);
   const [serverNotifications, setServerNotifications] = useState([]);
   const [requestedView, setRequestedView] = useState(null);
   const [navToast, setNavToast] = useState('');
@@ -177,6 +171,17 @@ export default function App() {
     if (!session?.sub || !session?.role) return;
     let active = true;
 
+    const refreshEnrolledCourses = () => {
+      if (!active || session.role !== 'student') return;
+      const next = listAssignedPlaylistsForStudent(session.sub)?.playlists || [];
+      setCourseOptions((previous) => previous.length === next.length &&
+        previous.every((course, index) => (course.id || course._id) === (next[index].id || next[index]._id) &&
+          course.title === next[index].title) ? previous : next);
+      setSelectedCourseId((previous) =>
+        previous && next.some((course) => (course.id || course._id) === previous) ? previous : '');
+    };
+    window.addEventListener('cognira-playlist-updated', refreshEnrolledCourses);
+
     if (session.role === 'student') {
       listCourseAssignments({ studentId: session.sub })
         .then((asgs) => {
@@ -189,7 +194,7 @@ export default function App() {
             setSelectedCourseId((prev) =>
               syncedCourses.some((c) => (c?.id || c?._id) === prev)
                 ? prev
-                : syncedCourses[0]?.id || syncedCourses[0]?._id || null
+                : ''
             );
           }
         })
@@ -204,6 +209,7 @@ export default function App() {
 
     return () => {
       active = false;
+      window.removeEventListener('cognira-playlist-updated', refreshEnrolledCourses);
     };
   }, [session?.sub, session?.role]);
 
@@ -332,25 +338,30 @@ export default function App() {
         quizAttempts: getCachedQuizAttempts(sid),
         videoProgress: getStudentLessonProgress(sid),
         flashcardReviews: getCachedFlashcards(sid),
-        activityTimestamps: getStoredActivityTimestamps(sid),
+        activityTimestamps: [
+          ...getStoredActivityTimestamps(sid),
+          ...listLearnerActivityLogs({ studentId: sid })
+            .filter((entry) => ['video_watch', 'pdf_read', 'quiz_submitted', 'assignment_submit'].includes(entry.event_type))
+            .map((entry) => entry.created_at || entry.createdAt),
+        ],
       });
       setStudentProgress((prev) => ({
         ...prev,
         streakDays: stats.currentStreak,
         longestStreak: stats.longestStreak,
+        streakActiveDates: stats.activeDates,
         consistency30dPct: stats.consistency30dPct,
       }));
     };
     recomputeStreak();
-    window.addEventListener('cognira-activity-updated', recomputeStreak);
-    return () => window.removeEventListener('cognira-activity-updated', recomputeStreak);
+    const events = ['cognira-activity-updated', LEARNING_REVIEW_CHANGED, 'cognira-playlist-updated', 'storage', 'focus'];
+    events.forEach((event) => window.addEventListener(event, recomputeStreak));
+    return () => events.forEach((event) => window.removeEventListener(event, recomputeStreak));
   }, [session?.sub, session?.role]);
   const [diagnosticScorecard, setDiagnosticScorecard] = useState(initialTestScorecard);
   const [aiRecommendations, setAiRecommendations] = useState([]);
 
   // Teacher Studio State
-  const [scheduledClasses, setScheduledClasses] = useState(initialScheduledClasses);
-  const [teacherUploads, setTeacherUploads] = useState(initialTeacherUploads);
 
   // Admin Ops State
   const [adminKpis, setAdminKpis] = useState(initialAdminKpis);
@@ -436,38 +447,8 @@ export default function App() {
   };
 
   // Teacher Schedule New Class
-  const handleScheduleClass = (newClass) => {
-    setScheduledClasses((prev) => [newClass, ...prev]);
-  };
-
   // Teacher Notification Trigger
-  const handleTriggerClassNotification = (classId) => {
-    setScheduledClasses((prev) =>
-      prev.map((c) =>
-        c.id === classId ? { ...c, autoReminders: true, status: 'Notified & Confirmed' } : c
-      )
-    );
-  };
-
   // Teacher Upload Lecture
-  const handleUploadLecture = (newLecture) => {
-    setTeacherUploads((prev) => [
-      {
-        id: newLecture.id,
-        filename: newLecture.filename,
-        size: newLecture.size,
-        duration: newLecture.duration,
-        status: newLecture.status,
-        dateUploaded: newLecture.dateUploaded,
-        aiGeneratedChapters: newLecture.chapters?.length || 4,
-        aiGeneratedQuizzes: newLecture.quizzes?.length || 2,
-        transcriptSnippets: 'AI parsed lecture transcript ready for student semantic search...',
-        tags: ['New Lecture', 'AI Processed']
-      },
-      ...prev
-    ]);
-  };
-
   // Public Unauthenticated Certificate Verification Route (/verify/:certificateId, ?verify=, #verify=)
   const publicVerifyId = (() => {
     if (currentPath === '/verify' || currentPath.startsWith('/verify/')) {
@@ -518,9 +499,16 @@ export default function App() {
         <ProtectedRoute allowedRoles={['student']} token={token} onRedirect={navigate}>
           <PlaylistTheater
             playlistId={theaterPlaylistId || selectedCourseId}
+            initialItemId={theaterLaunchOptions?.itemId || null}
+            initialActionType={theaterLaunchOptions?.actionType || null}
+            initialPdfPage={theaterLaunchOptions?.pageNumber || 1}
+            initialAssignmentId={theaterLaunchOptions?.assignmentId || null}
             studentId={session.sub}
             theme={theme}
-            onBackToDashboard={() => navigate('/student')}
+            onBackToDashboard={() => {
+              setTheaterLaunchOptions(null);
+              navigate('/student');
+            }}
           />
         </ProtectedRoute>
       </PaperCrushProvider>
@@ -550,6 +538,9 @@ export default function App() {
           searchQuery={globalSearchQuery}
           onSearchChange={setGlobalSearchQuery}
           streakDays={studentProgress?.streakDays ?? 0}
+          streakActiveDates={studentProgress?.streakActiveDates}
+          longestStreak={studentProgress?.longestStreak}
+          streakConsistency={studentProgress?.consistency30dPct}
           theme={theme}
           onToggleTheme={toggleTheme}
           serverNotifications={serverNotifications}
@@ -589,8 +580,8 @@ export default function App() {
         />
       )}
 
-      {/* Main Workspace Body (pt-14 clears fixed top-0 Navbar) */}
-      <main className="flex-1 w-full pt-14">
+      {/* Main workspace */}
+      <main className="w-full min-w-0 flex-1">
         {(() => {
           const banner = getBroadcastBanner();
           if (!banner?.active || !banner?.message) return null;
@@ -609,7 +600,7 @@ export default function App() {
         {navToast && (
           <div
             role="status"
-            className="fixed bottom-5 right-5 z-[100] max-w-sm w-auto break-words bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-indigo-500/40 px-4 py-2.5 rounded-xl text-xs font-semibold shadow-xl"
+            className="fixed bottom-5 right-5 z-[100] max-w-[min(24rem,calc(100vw-2.5rem))] w-auto break-words bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-indigo-500/40 px-4 py-2.5 rounded-xl text-xs font-semibold shadow-xl"
           >
             {navToast}
           </div>
@@ -637,8 +628,11 @@ export default function App() {
               studentName={session.name}
               studentEmail={session.email}
               requestedView={requestedView}
-              onLaunchTheater={(plId) => {
-                if (plId) setTheaterPlaylistId(plId);
+              onLaunchTheater={(plId, launchOpts = null) => {
+                if (plId) {
+                  setTheaterPlaylistId(plId);
+                }
+                setTheaterLaunchOptions(launchOpts || null);
                 navigate('/student/theater');
               }}
               onAiStateUpdate={handleAiStateUpdate}
@@ -661,11 +655,6 @@ export default function App() {
               <Suspense fallback={<div className="p-6 text-slate-400">Loading workspace...</div>}>
                 <TeacherStudio
                   userRole={activeRole}
-                  scheduledClasses={scheduledClasses}
-                  onScheduleClass={handleScheduleClass}
-                  onTriggerNotification={handleTriggerClassNotification}
-                  teacherUploads={teacherUploads}
-                  onUploadLecture={handleUploadLecture}
                   onAiStateUpdate={handleAiStateUpdate}
                 />
               </Suspense>

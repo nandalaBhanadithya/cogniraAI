@@ -1,3 +1,4 @@
+import AssessmentActivityReview from './AssessmentActivityReview';
 // src/components/AdminOps.jsx
 import React, { useState, useEffect } from 'react';
 import {
@@ -25,6 +26,8 @@ import {
   listAllUsers,
   approveUser,
   rejectUser,
+  canDeleteUserAccount,
+  deleteUserAccount,
   createUserWithTempPassword,
   syncTempPasswordForResend,
   promoteUserRole,
@@ -48,9 +51,6 @@ import { parseSpreadsheetFile } from '../utils/spreadsheetParser';
 import {
   listCertificateTemplates,
   saveCertificateTemplate,
-  listAllCertificates,
-  adminPublishCertificate,
-  adminBulkPublishCertificates,
   listAllDoubtPolicies,
   adminApprovePermanentDoubtDisable,
   getCourseTeacherAssignments,
@@ -60,7 +60,6 @@ import {
   listAdminAlerts,
 } from '../services/governanceService';
 import CrushDeleteButton from './CrushDeleteButton';
-import CertificateQrCode from './CertificateQrCode';
 import AdminCertificateSettings from './AdminCertificateSettings';
 
 function generateTempPassword() {
@@ -125,8 +124,6 @@ export default function AdminOps() {
     }
   });
   const [certTemplates, setCertTemplates] = useState(() => listCertificateTemplates());
-  const [certificates, setCertificates] = useState(() => listAllCertificates());
-  const [selectedCertIds, setSelectedCertIds] = useState([]);
   const [doubtPolicies, setDoubtPolicies] = useState(() => listAllDoubtPolicies());
   const [adminAlerts] = useState(() => listAdminAlerts());
   const [teacherMatrix, setTeacherMatrix] = useState(() => getCourseTeacherAssignments());
@@ -147,7 +144,6 @@ export default function AdminOps() {
       // ignore if non-admin in isolated render
     }
     setCertTemplates(listCertificateTemplates());
-    setCertificates(listAllCertificates());
     setDoubtPolicies(listAllDoubtPolicies());
     setTeacherMatrix(getCourseTeacherAssignments());
     setBroadcastState(getBroadcastBanner());
@@ -162,9 +158,15 @@ export default function AdminOps() {
   const [createdCredentials, setCreatedCredentials] = useState(null);
   const [emailDeliveryAlert, setEmailDeliveryAlert] = useState(null); // { message, retryFn }
   const [copiedCreds, setCopiedCreds] = useState(false);
+  const [provisioning, setProvisioning] = useState(false);
+  const [credentialDelivery, setCredentialDelivery] = useState('idle');
+  const [credentialDeliveryError, setCredentialDeliveryError] = useState('');
   const [formError, setFormError] = useState('');
 
   // Suspension Modal State
+  const [deleteTarget, setDeleteTarget] = useState(null);
+  const [deleteError, setDeleteError] = useState('');
+  const [deletingUser, setDeletingUser] = useState(false);
   const [suspendTarget, setSuspendTarget] = useState(null);
   const [suspendReason, setSuspendReason] = useState('');
   const [suspendError, setSuspendError] = useState('');
@@ -208,48 +210,65 @@ export default function AdminOps() {
     showToast(`Rejected access request for ${name}.`);
   };
 
+  const closeCreateModal = () => {
+    setShowCreateModal(false);
+    setCreatedCredentials(null);
+    setTempPassword('');
+    setCopiedCreds(false);
+    setCredentialDelivery('idle');
+    setCredentialDeliveryError('');
+  };
+
   const handleCreateUser = async (e) => {
     e.preventDefault();
+    if (provisioning) return;
     setFormError('');
-    const res = await createUserWithTempPassword({
-      name: newName,
-      email: newEmail,
-      role: newRole,
-      tempPassword,
-    });
-    if (!res.ok) {
-      setFormError(res.error || 'Could not create user.');
-      return;
-    }
-    setUsers(res.users);
-    setCreatedCredentials({
-      name: res.user.name,
-      email: res.user.email,
-      role: res.user.role,
-      tempPassword: res.tempPassword || tempPassword,
-      emailResult: res.emailResult,
-    });
-    if (res.emailResult && !res.emailResult.ok) {
-      const retryPayload = {
-        to: res.user.email,
-        template: 'welcome_credentials',
-        templateData: {
-          name: res.user.name,
-          email: res.user.email,
-          role: res.user.role,
-          tempPassword: res.tempPassword || tempPassword,
-        },
-        category: 'onboarding',
-      };
-      setEmailDeliveryAlert({
-        message: `Email delivery failed: ${res.emailResult.error || 'Unknown error'}`,
-        retryFn: () => sendEmail(retryPayload),
+    setProvisioning(true);
+    try {
+      const res = await createUserWithTempPassword({
+        name: newName, email: newEmail, role: newRole, tempPassword, emailCredentials: false,
       });
-    } else {
-      setEmailDeliveryAlert(null);
+      if (!res.ok) {
+        setFormError(res.error || 'Could not create user.');
+        return;
+      }
+      setUsers(res.users);
+      setCreatedCredentials({
+        name: res.user.name, email: res.user.email, role: res.user.role, tempPassword: res.tempPassword || tempPassword,
+      });
+      setNewName('');
+      setNewEmail('');
+    } catch {
+      setFormError('Could not create user.');
+    } finally {
+      setProvisioning(false);
     }
-    setNewName('');
-    setNewEmail('');
+  };
+
+  const handleEmailCredentials = async () => {
+    if (!createdCredentials || !['idle', 'failed'].includes(credentialDelivery)) return;
+    setCredentialDelivery('sending');
+    setCredentialDeliveryError('');
+    const result = await sendEmail({
+      to: createdCredentials.email,
+      template: 'welcome_credentials',
+      templateData: createdCredentials,
+      category: 'onboarding',
+    }).catch(() => null);
+    setCredentialDelivery(result?.ok ? 'sent' : 'failed');
+    if (result?.ok) return;
+    const providerError = String(result?.error || '');
+    if (/only send testing emails|testing emails to your own/i.test(providerError)) {
+      setCredentialDeliveryError("Resend's test sender can only email your Resend account address. Verify your own sending domain to email other recipients.");
+    } else if (/domain.*not verified|verify.*(?:sending|sender) domain/i.test(providerError)) {
+      setCredentialDeliveryError('Resend requires a verified sending domain for this sender. Check the sender in your mail settings.');
+    } else if (/api key.*(?:invalid|expired)|(?:invalid|expired).*api key/i.test(providerError)) {
+      setCredentialDeliveryError('Resend rejected the API key. Check RESEND_API_KEY and restart the local server.');
+    } else if (result?.status === 503) {
+      setCredentialDeliveryError('Email delivery is unavailable. Check the server mail provider settings.');
+    } else {
+      setCredentialDeliveryError('Email could not be sent. Retry below or copy the credentials.');
+    }
   };
 
   const handleCopyCredentials = () => {
@@ -258,6 +277,28 @@ export default function AdminOps() {
     navigator.clipboard?.writeText(text).catch(() => {});
     setCopiedCreds(true);
     setTimeout(() => setCopiedCreds(false), 2000);
+  };
+
+  const handleDeleteUser = async (event) => {
+    event.preventDefault();
+    if (!deleteTarget || deletingUser) return;
+    setDeletingUser(true);
+    setDeleteError('');
+    try {
+      const result = await deleteUserAccount(deleteTarget);
+      if (!result.ok) {
+        setDeleteError(result.error);
+        return;
+      }
+      setUsers((current) => current.filter((user) => !result.deletedUserIds.includes(user.id)));
+      refreshGovernance();
+      showToast(`Deleted ${deleteTarget.name} from the database.`);
+      setDeleteTarget(null);
+    } catch {
+      setDeleteError('Could not confirm deletion from the database.');
+    } finally {
+      setDeletingUser(false);
+    }
   };
 
   const handleConfirmSuspend = async (e) => {
@@ -825,6 +866,13 @@ export default function AdminOps() {
                     ) : (
                       <span className="text-[11px] text-slate-400 dark:text-slate-500">—</span>
                     )}
+                    {canDeleteUserAccount(u) && (
+                      <button type="button" aria-label={`Delete ${u.name}`}
+                        onClick={() => { setDeleteError(''); setDeleteTarget(u); }}
+                        className="ml-2 rounded-lg px-2 py-1.5 text-xs font-bold text-rose-700 hover:bg-rose-50 dark:text-rose-300 dark:hover:bg-rose-950">
+                        Delete
+                      </button>
+                    )}
                   </td>
                 </tr>
               ))}
@@ -1137,96 +1185,7 @@ export default function AdminOps() {
             </div>
           </section>
 
-          <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-6 space-y-4 shadow-sm">
-            <div className="flex items-center justify-between gap-3">
-              <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">
-                Certificate Issuance Queue ({certificates.length})
-              </h3>
-              {selectedCertIds.length > 0 && (
-                <button
-                  type="button"
-                  onClick={async () => {
-                    const targetCerts = certificates.filter((c) => selectedCertIds.includes(c.id));
-                    adminBulkPublishCertificates(selectedCertIds);
-                    setSelectedCertIds([]);
-                    refreshGovernance();
-                    for (const cert of targetCerts) {
-                      const stu = users.find((u) => u.id === cert.studentId || u.name === cert.studentName);
-                      const to = cert.studentEmail || stu?.email;
-                      if (to) {
-                        await sendEmail({
-                          to,
-                          template: 'certificate_ready',
-                          templateData: {
-                            subject: `Certificate Ready: ${cert.courseTitle}`,
-                            body: `Congratulations ${cert.studentName || 'Student'}! Your verified certificate for ${cert.courseTitle} (${cert.verificationId}) is ready.`,
-                            ctaLabel: 'Verify Certificate',
-                          },
-                          category: 'certificate',
-                        });
-                      }
-                    }
-                    showToast('Bulk validated and published selected certificates.');
-                  }}
-                  className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold cursor-pointer"
-                >
-                  Bulk Publish ({selectedCertIds.length})
-                </button>
-              )}
-            </div>
-            {certificates.length === 0 ? (
-              <p className="text-xs text-slate-500 dark:text-slate-400">
-                No certificates unlocked yet. Certificates appear here once students pass course exams or reach ≥80% Active Learning.
-              </p>
-            ) : (
-              <div className="space-y-2.5">
-                {certificates.map((cert) => (
-                  <div
-                    key={cert.id}
-                    className="p-3.5 rounded-2xl bg-slate-50 dark:bg-slate-950/70 border border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs"
-                  >
-                    <div className="flex items-center gap-3">
-                      {cert.status !== 'published' && cert.mode === 'universal' && (
-                        <input
-                          type="checkbox"
-                          checked={selectedCertIds.includes(cert.id)}
-                          onChange={(e) => {
-                            setSelectedCertIds((prev) =>
-                              e.target.checked ? [...prev, cert.id] : prev.filter((id) => id !== cert.id)
-                            );
-                          }}
-                        />
-                      )}
-                      <div>
-                        <p className="font-bold text-slate-900 dark:text-slate-100">
-                          {cert.studentName} • {cert.courseTitle}
-                        </p>
-                        <p className="text-[11px] text-slate-500 dark:text-slate-400 font-mono">
-                          ID: {cert.verificationId} • Mode: {cert.mode} • Status: {cert.status}
-                        </p>
-                      </div>
-                    </div>
-                    <div className="flex items-center gap-2">
-                      <CertificateQrCode certificateId={cert.id} size={44} />
-                      {cert.status !== 'published' && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            adminPublishCertificate(cert.id);
-                            refreshGovernance();
-                            showToast(`Published certificate ${cert.verificationId}.`);
-                          }}
-                          className="px-3 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-bold cursor-pointer"
-                        >
-                          Validate &amp; Publish
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-          </section>
+          <AssessmentActivityReview students={users.filter((user) => user.role === 'student')} courses={courses} />
         </div>
       )}
 
@@ -1413,8 +1372,9 @@ export default function AdminOps() {
               </div>
               <button
                 type="button"
-                onClick={() => setShowCreateModal(false)}
+                onClick={closeCreateModal}
                 aria-label="Close create user modal"
+                disabled={provisioning || credentialDelivery === 'sending'}
                 className="p-1 text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 cursor-pointer"
               >
                 <X className="w-4 h-4" />
@@ -1438,6 +1398,23 @@ export default function AdminOps() {
                   </p>
                 </div>
 
+                {credentialDelivery === 'sent' && (
+                  <p role="status" className="text-xs font-semibold text-emerald-700 dark:text-emerald-300">
+                    Credentials emailed to {createdCredentials.email}.
+                  </p>
+                )}
+                {credentialDelivery === 'failed' && (
+                  <p role="alert" className="text-xs font-semibold text-rose-600 dark:text-rose-400">
+                    {credentialDeliveryError}
+                  </p>
+                )}
+                {credentialDelivery !== 'sent' && (
+                  <button type="button" onClick={handleEmailCredentials} disabled={credentialDelivery === 'sending'}
+                    className="w-full rounded-xl bg-indigo-600 px-4 py-2.5 text-xs font-bold text-white hover:bg-indigo-500 disabled:opacity-60">
+                    {credentialDelivery === 'sending' ? 'Sending...'
+                      : credentialDelivery === 'failed' ? 'Retry Email' : 'Email Temporary Password'}
+                  </button>
+                )}
                 <div className="flex items-center gap-2">
                   <button
                     type="button"
@@ -1449,7 +1426,8 @@ export default function AdminOps() {
                   </button>
                   <button
                     type="button"
-                    onClick={() => setShowCreateModal(false)}
+                    onClick={closeCreateModal}
+                    disabled={credentialDelivery === 'sending'}
                     className="px-4 py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 text-xs font-bold cursor-pointer"
                   >
                     Done
@@ -1519,13 +1497,35 @@ export default function AdminOps() {
                 </div>
                 <button
                   type="submit"
+                  disabled={provisioning}
                   className="w-full py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 dark:bg-indigo-500 dark:hover:bg-indigo-600 text-white text-xs font-bold cursor-pointer"
                 >
-                  Provision Account
+                  {provisioning ? 'Provisioning...' : 'Provision Account'}
                 </button>
               </form>
             )}
           </div>
+        </div>
+      )}
+
+      {deleteTarget && (
+        <div className="fixed inset-0 z-50 grid place-items-center bg-slate-950/80 p-4">
+          <form role="alertdialog" aria-modal="true" aria-labelledby="delete-user-heading" aria-describedby="delete-user-description"
+            onSubmit={handleDeleteUser} className="w-full max-w-md space-y-4 rounded-2xl bg-white p-6 shadow-xl dark:bg-slate-900">
+            <h2 id="delete-user-heading" className="font-bold">Delete {deleteTarget.name}?</h2>
+            <p id="delete-user-description" className="text-sm text-slate-600 dark:text-slate-300">
+              This permanently removes the account for {deleteTarget.email}. Course and activity records are retained.
+            </p>
+            {deleteError && <p role="alert" className="text-xs text-rose-600">{deleteError}</p>}
+            <div className="flex justify-end gap-2">
+              <button type="button" autoFocus disabled={deletingUser} onClick={() => setDeleteTarget(null)}
+                className="rounded-lg border px-3 py-2 text-xs font-bold">Cancel</button>
+              <button type="submit" disabled={deletingUser}
+                className="rounded-lg bg-rose-700 px-3 py-2 text-xs font-bold text-white disabled:opacity-50">
+                {deletingUser ? 'Deleting...' : 'Delete Account'}
+              </button>
+            </div>
+          </form>
         </div>
       )}
 

@@ -60,9 +60,13 @@ export default function PDFReferenceReader({
   assetType = 'pdf',
   slides = [],
   downloadUrl = '',
+  allowStudentDownload = false,
+  previewOnly = false,
+  embedded = false,
   onBack,
 }) {
   const isPrivileged = userRole === 'teacher' || userRole === 'admin';
+  const isNotes = ['notes', 'txt', 'text', 'md'].includes(assetType);
   const courseBranding = getCourseBrandingConfig(courseId);
   const [vaultTotalPages, setVaultTotalPages] = useState(0);
   const [vaultPages, setVaultPages] = useState([]);
@@ -232,6 +236,7 @@ export default function PDFReferenceReader({
   }, [pdfId, propPdfUrl, title, totalPages, courseId, reloadAttempt]);
 
   useEffect(() => {
+    if (previewOnly) return undefined;
     let active = true;
     getPdfPageProgress(pdfId, safeTotal, userId)
       .then((prog) => {
@@ -250,11 +255,12 @@ export default function PDFReferenceReader({
     return () => {
       active = false;
     };
-  }, [pdfId, safeTotal, userId]);
+  }, [pdfId, safeTotal, userId, previewOnly]);
 
   const jumpToPage = async (pageNum) => {
     const clamped = Math.min(safeTotal, Math.max(1, Number(pageNum || 1)));
     setActivePage(clamped);
+    if (previewOnly) return;
     const updated = await markPdfPageRead(pdfId, clamped, safeTotal, userId).catch(
       () => null
     );
@@ -314,7 +320,7 @@ export default function PDFReferenceReader({
       onContextMenu={(e) => {
         if (!isPrivileged) e.preventDefault();
       }}
-      className={`fixed inset-0 z-50 w-screen h-screen bg-slate-50 dark:bg-[#090d16] text-slate-900 dark:text-slate-100 flex flex-col overflow-hidden ${
+      className={`${embedded ? 'relative h-[65vh] rounded-2xl border border-slate-700' : 'fixed inset-0 z-50 w-full h-dvh'} bg-slate-50 dark:bg-[#090d16] text-slate-900 dark:text-slate-100 flex flex-col overflow-hidden ${
         !isPrivileged ? 'select-none' : ''
       }`}
     >
@@ -325,7 +331,7 @@ export default function PDFReferenceReader({
         <div
           aria-hidden="true"
           style={{ opacity: courseBranding.opacity }}
-          className={`pointer-events-none select-none fixed z-[55] flex items-center gap-2 ${
+          className={`pointer-events-none select-none ${embedded ? 'absolute' : 'fixed'} z-[55] flex items-center gap-2 ${
             courseBranding.watermarkPosition === 'top-left'
               ? 'top-16 left-6'
               : courseBranding.watermarkPosition === 'top-right'
@@ -348,25 +354,25 @@ export default function PDFReferenceReader({
       {/* Slim Full-Screen Header */}
       <header className="h-14 px-4 sm:px-6 border-b border-slate-200 dark:border-slate-800/80 bg-white dark:bg-[#090d16] flex items-center justify-between gap-3 shrink-0">
         <div className="flex items-center gap-3 min-w-0">
-          <button
+          {!embedded && <button
             type="button"
             onClick={onBack}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-900 hover:bg-slate-200 dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-800 text-xs font-bold text-slate-800 dark:text-slate-200 cursor-pointer shrink-0"
           >
             <ArrowLeft className="w-3.5 h-3.5" />
             <span>Back</span>
-          </button>
+          </button>}
           <div className="min-w-0">
             <p className="text-[10px] font-bold uppercase tracking-wider text-amber-600 dark:text-amber-400">
               {assetType === 'ppt'
                 ? 'Slide Deck Viewer'
                 : assetType === 'docx'
                 ? 'Document Viewer (Read-Only)'
-                : 'Reference Material Reader'}
+                : isNotes ? 'Lecture Notes' : 'Reference Material Reader'}
             </p>
             <h1 className="text-xs sm:text-sm font-extrabold truncate">{cleanTitle}</h1>
           </div>
-          {isPrivileged && (downloadUrl || pdfUrl) && (
+          {(isPrivileged || allowStudentDownload) && (downloadUrl || pdfUrl) && (
             <a
               href={downloadUrl || pdfUrl}
               download={cleanTitle}
@@ -494,9 +500,20 @@ export default function PDFReferenceReader({
               style={{ fontSize: `${Math.round((zoomPct / 100) * 15)}px` }}
               className="flex-1 min-h-[480px] rounded-3xl border border-amber-500/25 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 p-6 sm:p-8 flex flex-col justify-center space-y-4 overflow-y-auto"
             >
-              <span className="text-xs font-bold uppercase tracking-wider text-amber-600 dark:text-amber-400">
-                {assetType === 'docx' ? 'Section' : 'Slide'} {activePage} of {safeTotal}
-              </span>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-bold uppercase tracking-wider text-amber-600 dark:text-amber-400">
+                  {assetType === 'docx' ? 'Section' : 'Slide'} {activePage} of {safeTotal}
+                </span>
+                {isPrivileged && downloadUrl && (
+                  <a
+                    href={downloadUrl}
+                    download={`${cleanTitle}.${assetType === 'docx' ? 'docx' : 'pptx'}`}
+                    className="inline-flex items-center gap-1.5 px-3 py-1 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold"
+                  >
+                    Open Original {assetType.toUpperCase()}
+                  </a>
+                )}
+              </div>
               <h2 className="text-xl sm:text-2xl font-extrabold text-slate-900 dark:text-amber-200">
                 {slides[activePage - 1]?.title || `${cleanTitle} — ${assetType === 'docx' ? 'Section' : 'Slide'} ${activePage}`}
               </h2>
@@ -519,7 +536,7 @@ export default function PDFReferenceReader({
                 className="w-full h-full min-h-[520px] border-0"
               />
             </div>
-          ) : (
+          ) : assetType === 'notes' ? (
             <div
               data-testid="pdf-curated-summary"
               style={{ fontSize: `${Math.round((zoomPct / 100) * 14)}px` }}
@@ -560,6 +577,20 @@ export default function PDFReferenceReader({
                   </div>
                 )}
               </div>
+            </div>
+          ) : (
+            <div
+              data-testid="pdf-original-unavailable"
+              className="flex-1 min-h-[420px] bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-8 flex flex-col items-center justify-center text-center space-y-3"
+            >
+              <p className="text-sm font-bold text-slate-800 dark:text-slate-200">
+                Original PDF file is unavailable for inline preview.
+              </p>
+              <p className="text-xs text-slate-500 dark:text-slate-400 max-w-md">
+                {isPrivileged
+                  ? 'Re-upload this PDF to restore its original binary view. Extracted text is reserved for MCQ generation.'
+                  : 'Please ask your instructor to re-upload the original PDF file.'}
+              </p>
             </div>
           )}
         </div>

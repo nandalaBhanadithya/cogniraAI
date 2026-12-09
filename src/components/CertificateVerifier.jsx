@@ -1,3 +1,4 @@
+import { isCertificateSigned } from '../services/gatingEngine';
 // src/components/CertificateVerifier.jsx
 import React, { useState, useEffect } from 'react';
 import {
@@ -27,9 +28,7 @@ export default function CertificateVerifier({
   }, [certificateId]);
 
   const cert = activeQueryId ? findCertificateByIdOrCode(activeQueryId.trim()) : null;
-  const isAuthentic = Boolean(
-    cert && (cert.status === 'published' || cert.status === 'issued')
-  );
+  const isAuthentic = isCertificateSigned(cert);
 
   const handleLookupSubmit = (e) => {
     e.preventDefault();

@@ -1,200 +1,76 @@
+import { isCertificateSigned } from '../services/gatingEngine';
 // src/components/CourseCompletionModal.jsx
 import React, { useState } from 'react';
 import { X, Download, Eye, Award, CheckCircle2, ArrowLeft } from 'lucide-react';
 import { LinkedInIcon } from './BrandIcons';
-import CertificateQrCode from './CertificateQrCode';
 import {
+  hydrateCertificateTemplates,
   getCertificateTemplateConfig,
   logCertificateShare,
 } from '../services/certificateService';
 import { downloadCertificatePdf } from '../utils/certificatePdfGenerator';
-import { getCourseBrandingConfig } from '../services/playlistClient';
+import { getCertificatePresentation } from '../utils/certificatePresentation';
 
 export function A4CertificatePreview({ certificate, template = null, compact = false }) {
   if (!certificate) return null;
-  const tpl =
-    template ||
-    getCertificateTemplateConfig(certificate.course_id || certificate.courseId);
-  const fields = tpl?.enabledFields || {};
-  const isPurple = (tpl?.accentTheme || certificate.accentTheme) === 'purple';
-
-  const certNum =
-    certificate.certificate_id || certificate.certificate_number || certificate.verificationId || 'CERT-2026-000001';
-  const branding = getCourseBrandingConfig(certificate.course_id || certificate.courseId || '');
-  const studentName = certificate.student_name || certificate.studentName || 'Student';
-  const courseName = certificate.course_name || certificate.courseTitle || 'Course';
-  const instructorName =
-    certificate.instructor_name || certificate.teacherSignature || 'Course Instructor';
-  const dateStr = new Date(
-    certificate.completion_date || certificate.issued_at || Date.now()
-  ).toLocaleDateString();
-  const origin =
-    typeof window !== 'undefined' && window.location?.origin
-      ? window.location.origin
-      : 'https://cognira.ai';
-  const verifyUrl = `${origin}/verify/${encodeURIComponent(certNum)}`;
-
-  const borderOuter = isPurple ? 'border-purple-700' : 'border-amber-600';
-  const borderInner = isPurple ? 'border-purple-300' : 'border-amber-300';
-  const accentText = isPurple ? 'text-purple-700' : 'text-amber-700';
-
+  const design = getCertificatePresentation(certificate, template);
+  const hasIssueDetails = design.completionDate || design.signoffDate || design.showId;
+  const footerColumns = Number(Boolean(hasIssueDetails)) + Number(Boolean(design.verifyUrl)) + Number(design.showSigner);
   return (
-    <div
-      data-testid="a4-certificate-surface"
-      className={`relative w-full aspect-[1122/794] bg-white text-slate-900 rounded-xl shadow-lg border-4 ${borderOuter} ${
-        compact ? 'p-3' : 'p-6 sm:p-8'
-      } flex flex-col justify-between select-none print:shadow-none overflow-hidden`}
-    >
-      {branding.apply_to_certificate && (branding.logoDataUrl || branding.watermarkText) && (
-        <div
-          aria-hidden="true"
-          style={{ opacity: branding.opacity }}
-          className={`pointer-events-none select-none absolute flex items-center gap-2 ${
-            branding.watermarkPosition === 'top-left'
-              ? 'top-6 left-6'
-              : branding.watermarkPosition === 'top-right'
-              ? 'top-6 right-6'
-              : branding.watermarkPosition === 'bottom-right'
-              ? 'bottom-6 right-6'
-              : 'inset-0 justify-center'
-          }`}
-        >
-          {branding.logoDataUrl && (
-            <img src={branding.logoDataUrl} alt="" className={compact ? 'h-6 object-contain' : 'h-16 object-contain'} />
-          )}
-          {branding.watermarkText && (
-            <span className={`${compact ? 'text-xs' : 'text-2xl'} font-mono font-extrabold text-slate-800`}>
-              {branding.watermarkText}
-            </span>
-          )}
-        </div>
-      )}
-      <div
-        className={`w-full h-full border ${borderInner} ${
-          compact ? 'p-3' : 'p-5 sm:p-7'
-        } flex flex-col justify-between`}
-      >
-        {/* Top Header */}
-        <div className="text-center space-y-1">
-          {branding.apply_to_certificate && branding.logoDataUrl && (
-            <img
-              src={branding.logoDataUrl}
-              alt="Brand Logo"
-              className={`${compact ? 'h-5' : 'h-10'} mx-auto object-contain mb-1`}
-            />
-          )}
-          <p
-            className={`${
-              compact ? 'text-[8px]' : 'text-[11px] sm:text-xs'
-            } font-extrabold uppercase tracking-[0.22em] ${accentText}`}
-          >
-            cogniraAI Learning Platform
-          </p>
-          <h3
-            className={`${
-              compact ? 'text-xs' : 'text-lg sm:text-2xl'
-            } font-extrabold tracking-wider text-slate-900`}
-          >
-            CERTIFICATE OF COMPLETION
-          </h3>
-        </div>
-
-        {/* Center Recipient & Course */}
-        <div className="text-center space-y-1.5 my-auto">
-          <p className={`${compact ? 'text-[8px]' : 'text-xs sm:text-sm'} text-slate-500`}>
-            This certifies that
-          </p>
-          {fields.studentName !== false && (
-            <p
-              className={`${
-                compact ? 'text-sm' : 'text-2xl sm:text-4xl'
-              } font-bold text-slate-900`}
-              style={{ fontFamily: 'Georgia, serif' }}
-            >
-              {studentName}
-            </p>
-          )}
-          <p className={`${compact ? 'text-[8px]' : 'text-xs sm:text-sm'} text-slate-500`}>
-            has successfully completed
-          </p>
-          {fields.courseName !== false && (
-            <p
-              className={`${
-                compact ? 'text-[10px]' : 'text-base sm:text-xl'
-              } font-extrabold ${accentText}`}
-            >
-              {courseName}
-            </p>
-          )}
-          <div
-            className={`flex flex-wrap items-center justify-center gap-2 pt-1 ${
-              compact ? 'text-[7px]' : 'text-[11px] sm:text-xs'
-            } font-semibold text-slate-600`}
-          >
-            {fields.completionDate !== false && <span>Completed: {dateStr}</span>}
-            {fields.gradeScore && certificate.grade && (
-              <span className="px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">
-                Grade: {certificate.grade}
-              </span>
-            )}
-            {fields.courseDuration && certificate.course_duration && (
-              <span className="px-2 py-0.5 rounded-full bg-slate-100 text-slate-700 border border-slate-200">
-                Duration: {certificate.course_duration}
-              </span>
-            )}
+    <div data-testid="a4-certificate-surface"
+      className={`relative isolate mx-auto aspect-[297/210] w-full overflow-hidden rounded-lg border border-slate-200 bg-white text-slate-900 ${compact ? '' : 'shadow-lg'} [container-type:inline-size]`}
+      style={{ '--certificate-accent': design.accent, '--certificate-paper': design.paper }}>
+      <div aria-hidden="true" className="absolute inset-y-0 left-0 w-[1.2%] bg-[var(--certificate-accent)]" />
+      <div aria-hidden="true" className="absolute inset-[2.7%] border border-[var(--certificate-accent)]/30" />
+      <div aria-hidden="true" className="absolute right-0 top-0 h-[33%] w-[29%] bg-[var(--certificate-paper)] [clip-path:polygon(0_0,100%_0,100%_100%)]" />
+      {design.watermark && <p aria-hidden="true"
+        className="pointer-events-none absolute inset-x-[9%] top-[42%] select-none text-center font-serif text-[8cqw] font-bold text-slate-900/[0.045]">
+        {design.watermark}
+      </p>}
+      <div className="absolute inset-x-[7%] inset-y-[6%] grid grid-rows-[auto_1fr_auto] gap-[2cqw]">
+        <header className="flex min-h-[6cqw] items-start justify-between gap-[3cqw]">
+          <div className="flex min-w-0 items-center gap-[1.3cqw]">
+            {design.logos.map((logo, index) => <img key={index} src={logo} alt={index ? 'Secondary issuer logo' : 'Issuer logo'}
+              className="h-[5.5cqw] max-w-[13cqw] object-contain" />)}
+            {design.copy.issuer && <p className="max-w-[24cqw] break-words text-[1.65cqw] font-bold leading-tight text-[var(--certificate-accent)]">{design.copy.issuer}</p>}
           </div>
-        </div>
-
-        {/* Bottom Signature & QR */}
-        <div className="flex items-end justify-between gap-3 pt-2">
-          <div className="text-left">
-            {fields.instructorName !== false && (
-              <div>
-                {(tpl?.stampUrl || certificate.stampDataUrl) && !compact && (
-                  <img
-                    src={tpl?.stampUrl || certificate.stampDataUrl}
-                    alt="Institutional Stamp"
-                    className="h-8 object-contain mb-1"
-                  />
-                )}
-                <p
-                  className={`${
-                    compact ? 'text-[9px]' : 'text-sm sm:text-base'
-                  } italic text-slate-900`}
-                  style={{ fontFamily: 'Georgia, serif' }}
-                >
-                  {instructorName}
-                </p>
-                <div className="border-t border-slate-400 pt-0.5 mt-0.5">
-                  <p
-                    className={`${
-                      compact ? 'text-[7px]' : 'text-[10px]'
-                    } font-bold uppercase tracking-wider text-slate-500`}
-                  >
-                    Instructor Signature
-                  </p>
-                </div>
+          {design.stamp && <img src={design.stamp} alt="Institutional stamp" className="h-[11cqw] w-[11cqw] shrink-0 object-contain" />}
+        </header>
+        <section aria-label="Certificate achievement" className="flex min-h-0 flex-col items-center justify-center gap-[1.15cqw] text-center">
+          <h3 className="max-w-full break-words font-serif text-[4.7cqw] font-bold leading-none tracking-tight">{design.title}</h3>
+          {design.copy.introduction && <p className="text-[1.8cqw] leading-tight text-slate-600">{design.copy.introduction}</p>}
+          <p className="max-w-full break-words font-serif text-[5.5cqw] font-bold leading-none text-[var(--certificate-accent)]">{design.recipient}</p>
+          <div aria-hidden="true" className="w-3/5 border-t border-[var(--certificate-accent)]/40" />
+          {design.copy.completion && <p className="text-[1.7cqw] leading-tight text-slate-600">{design.copy.completion}</p>}
+          <p className="max-w-full break-words text-[3cqw] font-extrabold leading-tight">{design.course}</p>
+          {design.courseDetails.length > 0 && <p className="text-[1.5cqw] text-slate-600">{design.courseDetails.join(' / ')}</p>}
+          {design.skills.length > 0 && (
+            <ul aria-label="Certificate skills" className="flex flex-wrap justify-center gap-[0.6cqw] text-[1.4cqw] font-semibold text-[var(--certificate-accent)]">
+              {design.skills.map((skill) => <li key={skill} className="rounded-full bg-[var(--certificate-paper)] px-[1.1cqw] py-[0.35cqw]">{skill}</li>)}
+            </ul>
+          )}
+        </section>
+        {footerColumns > 0 && (
+          <footer className="grid items-end gap-[2cqw] border-t border-slate-200 pt-[1.1cqw] text-[1.45cqw] leading-snug"
+            style={{ gridTemplateColumns: `repeat(${footerColumns}, minmax(0, 1fr))` }}>
+            {hasIssueDetails && (
+              <div className="min-w-0 break-words">
+                {design.completionDate && <p><span className="text-slate-600">Completed </span><strong>{design.completionDate}</strong></p>}
+                {design.signoffDate && <p><span className="text-slate-600">Signed off </span><strong>{design.signoffDate}</strong></p>}
+                {design.showId && <p className="font-mono text-slate-600">{design.code}</p>}
               </div>
             )}
-          </div>
-
-          <div className="flex items-end gap-2.5 text-right">
-            {fields.certificateId !== false && (
-              <div>
-                <p
-                  className={`${
-                    compact ? 'text-[7px]' : 'text-[10px] sm:text-[11px]'
-                  } font-mono font-bold text-slate-700`}
-                >
-                  Certificate ID: {certNum}
-                </p>
+            {design.verifyUrl && <a href={design.verifyUrl}
+              className="justify-self-center text-center font-bold text-[var(--certificate-accent)] underline underline-offset-2">Verify certificate</a>}
+            {design.showSigner && (
+              <div className="min-w-0 justify-self-end break-words text-right">
+                {design.signature && <img src={design.signature} alt="Signature" className="ml-auto h-[4.2cqw] max-w-full object-contain" />}
+                <p className="font-bold">{design.signer}</p>
+                {design.signerRole && <p className="text-slate-600">{design.signerRole}</p>}
               </div>
             )}
-            {fields.qrCode !== false && !compact && (
-              <CertificateQrCode value={verifyUrl} size={64} />
-            )}
-          </div>
-        </div>
+          </footer>
+        )}
       </div>
     </div>
   );
@@ -209,16 +85,26 @@ export default function CourseCompletionModal({
 }) {
   const [view, setView] = useState(initialView);
   const [downloading, setDownloading] = useState(false);
+  const [remoteTemplate, setRemoteTemplate] = useState(null);
+  const courseId = certificate?.course_id || certificate?.courseId;
+  React.useEffect(() => {
+    if (!isOpen || !courseId) return undefined;
+    let active = true;
+    hydrateCertificateTemplates(courseId).then((value) => {
+      if (active) setRemoteTemplate({ courseId, value });
+    });
+    return () => { active = false; };
+  }, [isOpen, courseId]);
 
   React.useEffect(() => {
     if (isOpen) setView(initialView);
   }, [isOpen, initialView]);
 
-  if (!isOpen || !certificate) return null;
+  if (!isOpen || !isCertificateSigned(certificate)) return null;
 
-  const tpl = getCertificateTemplateConfig(
-    certificate.course_id || certificate.courseId
-  );
+  const tpl = remoteTemplate?.courseId === courseId
+    ? remoteTemplate?.value || getCertificateTemplateConfig(courseId)
+    : getCertificateTemplateConfig(courseId);
   const certNum =
     certificate.certificate_number || certificate.verificationId || '';
   const courseName = certificate.course_name || certificate.courseTitle || 'Course';

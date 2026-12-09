@@ -109,10 +109,13 @@ export function saveCertificateTemplate({
 }) {
   const all = { ...listCertificateTemplates() };
   const tpl = {
+    ...all[courseId],
     courseId,
     courseTitle: courseTitle || all[courseId]?.courseTitle || courseId,
     mode: mode === 'universal' ? 'universal' : 'cohort',
+    approvalMode: mode === 'universal' ? 'universal' : 'cohort',
     stampDataUrl: stampDataUrl || all[courseId]?.stampDataUrl || '',
+    stampUrl: stampDataUrl || all[courseId]?.stampUrl || all[courseId]?.stampDataUrl || '',
     issuerName: issuerName || 'cogniraAI Academic Board',
     updatedAt: new Date().toISOString(),
   };
@@ -200,14 +203,11 @@ export function issueOrEvaluateCourseCertificate({
   if (existing) return existing;
 
   const tpl = getCertificateTemplate(courseId);
-  const status =
-    tpl.mode === 'cohort' ? 'pending_teacher_signature' : 'pending_admin_validation';
+  const status = 'pending_teacher_signoff';
 
   const cert = {
     id: `cert-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-    verificationId: `CGN-${Math.random().toString(36).slice(2, 6).toUpperCase()}-${Date.now()
-      .toString()
-      .slice(-4)}`,
+    verificationId: `CERT-${new Date().getFullYear()}-${String(Math.floor(100000 + Math.random() * 900000))}`,
     studentId,
     studentName: studentName || 'Student',
     courseId,
@@ -216,7 +216,9 @@ export function issueOrEvaluateCourseCertificate({
     stampDataUrl: tpl.stampDataUrl || '',
     issuerName: tpl.issuerName || 'cogniraAI Academic Board',
     activeLearningPct: Math.round(Number(activeLearningPct) || 0),
-    status, // 'pending_teacher_signature' | 'pending_admin_validation' | 'published'
+    status,
+    signed_at: null,
+    completion_date: new Date().toISOString(),
     teacherSignature: '',
     signedByTeacherId: '',
     issuedAt: new Date().toISOString(),
@@ -229,16 +231,21 @@ export function issueOrEvaluateCourseCertificate({
   return cert;
 }
 
-export function teacherSignCertificate({ certId, teacherId, teacherName, signatureText }) {
+export function teacherSignCertificate({ certId }) {
+  const session = getCurrentSession();
+  if (!session || !['teacher', 'admin', 'co_admin'].includes(session.role)) return null;
   const all = listAllCertificates();
+  const now = new Date().toISOString();
+  const target = all.find((certificate) => certificate.id === certId);
+  if (!target || target.status === 'revoked') return null;
+  const oldCode = target.certificate_id || target.verificationId;
+  const code = /^CERT-\d{4}-\d{6}$/.test(oldCode || '') ? oldCode
+    : `CERT-${now.slice(0, 4)}-${Math.floor(100000 + Math.random() * 900000)}`;
   const next = all.map((c) =>
-    c.id === certId
+    c.id === certId && c.status !== 'revoked' && !c.signed_at
       ? {
-          ...c,
-          status: 'published',
-          teacherSignature: signatureText || teacherName || 'Course Instructor',
-          signedByTeacherId: teacherId || 'teacher',
-          publishedAt: new Date().toISOString(),
+          ...c, certificate_id: code, certificate_number: code, verificationId: code, status: 'published', signed_at: now, issued_at: now, publishedAt: now, updated_at: now,
+          teacherSignature: session.name || 'Course Instructor', signedByTeacherId: session.sub,
         }
       : c
   );
@@ -248,34 +255,8 @@ export function teacherSignCertificate({ certId, teacherId, teacherName, signatu
 }
 
 export function adminPublishCertificate(certId) {
-  const session = getCurrentSession();
-  const all = listAllCertificates();
-  const target = all.find((c) => c.id === certId);
-  const next = all.map((c) =>
-    c.id === certId
-      ? {
-          ...c,
-          status: 'published',
-          publishedAt: new Date().toISOString(),
-          validatedByAdmin: session?.name || 'Admin',
-        }
-      : c
-  );
-  mem.certificates = next;
-  writeStore(CERTIFICATES_KEY, next);
-
-  if (target) {
-    appendAdminAuditLog({
-      actorId: session?.sub,
-      actorName: session?.name,
-      actorRole: session?.role,
-      action: 'PUBLISH_CERTIFICATE',
-      targetType: 'certificate',
-      targetId: certId,
-      details: `Published certificate ${target.verificationId} for ${target.studentName} (${target.courseTitle}).`,
-    });
-  }
-  return next.find((c) => c.id === certId) || null;
+  const role = getCurrentSession()?.role;
+  return role === 'admin' || role === 'co_admin' ? teacherSignCertificate({ certId }) : null;
 }
 
 export function adminBulkPublishCertificates(certIds = []) {

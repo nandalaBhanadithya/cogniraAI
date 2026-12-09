@@ -29,8 +29,8 @@ export default function DoubtInbox({
   playlists = [],
   activeCourseId,
   onSelectCourseId,
-  teacherName = 'Dr. Aris Thorne',
-  teacherId = 'usr-teacher-aris',
+  teacherName = 'Instructor',
+  teacherId = '',
   onNotify,
 }) {
   // Unconditional top-level hooks
@@ -289,7 +289,7 @@ export default function DoubtInbox({
           })}
         </div>
 
-        <div className="relative flex-1 min-w-[220px] max-w-sm">
+        <div className="relative min-w-0 basis-full flex-1 sm:basis-56 sm:max-w-sm">
           <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
           <input
             type="text"

@@ -155,14 +155,14 @@ async function callDbGateway(payload) {
     if (!contentType.includes('application/json')) return null;
     const data = await res.json();
     if (data && data.fallback) return null;
-    if (!res.ok && data?.ok !== true) return null;
+    if (!res.ok && !data?.managedEnrollment && data?.ok !== true) return null;
     return data;
   } catch {
     return null;
   }
 }
 
-export async function listActiveStudents() {
+export async function listActiveStudents({ includeDemo = true } = {}) {
   try {
     const res = await fetch('/api/auth', {
       method: 'POST',
@@ -184,7 +184,7 @@ export async function listActiveStudents() {
   }
   const localUsers = typeof loadUsersStore === 'function' ? loadUsersStore() : getSeededUsers();
   return localUsers
-    .filter((u) => u.role === 'student' && u.status === 'active')
+    .filter((u) => u.role === 'student' && u.status === 'active' && (includeDemo || u.id !== 'usr-student-alex'))
     .map(({ password: _pw, passwordHash: _ph, ...safe }) => safe);
 }
 
@@ -240,6 +240,8 @@ export async function assignCourseToStudents({
     assignedBy,
     dueDate,
   });
+  if (res?.managedEnrollment && !res.ok) return res;
+
 
   const existingAll = getCurrentAssignmentsList();
   const now = new Date().toISOString();
@@ -306,6 +308,8 @@ export async function unassignCourseStudent({ courseId, studentId }) {
     courseId,
     studentId,
   });
+  if (res?.managedEnrollment && !res.ok) return res;
+
   const existingAll = getCurrentAssignmentsList();
   const filteredLocal = existingAll.filter(
     (a) => !(a.courseId === courseId && matchesStudentFilter(a.studentId, studentId))
@@ -404,6 +408,8 @@ export async function requestCourseEnrollment({
     studentEmail,
     courses,
   });
+  if (res?.managedEnrollment && !res.ok) return res;
+
 
   const existingAll = [...getCurrentRequestsList()];
   const now = new Date().toISOString();
@@ -493,6 +499,8 @@ export async function approveEnrollmentRequest({ requestId, approvedBy = 'Instru
     status: 'approved',
     approvedBy,
   });
+  if (res?.managedEnrollment && !res.ok) return res;
+
 
   const now = new Date().toISOString();
   let targetReq = null;
@@ -567,6 +575,8 @@ export async function rejectEnrollmentRequest({ requestId }) {
     requestId,
     status: 'rejected',
   });
+  if (res?.managedEnrollment && !res.ok) return res;
+
   const nextReqs = getCurrentRequestsList().map((r) =>
     r.id === requestId ? { ...r, status: 'rejected' } : r
   );

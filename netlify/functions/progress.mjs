@@ -198,6 +198,11 @@ export default async (req) => {
         const safeDur = Math.max(1, Number(body.duration_seconds ?? existing?.duration_seconds ?? 1));
         const safePos = Math.max(0, Math.min(safeDur, Number(body.last_position_seconds ?? 0)));
         const totalBuckets = Math.max(1, Math.ceil(safeDur / 5));
+        const positionTime = typeof body.position_updated_at === 'string' && Number.isFinite(Date.parse(body.position_updated_at))
+          ? new Date(Math.min(Date.parse(body.position_updated_at), Date.parse(now))).toISOString()
+          : now;
+        const savedPositionTime = existing?.position_updated_at || existing?.updated_at || '';
+        const updatePosition = positionTime >= savedPositionTime || existing?.last_position_seconds == null;
 
         const prevBuckets = Array.isArray(existing?.watched_buckets) ? existing.watched_buckets : [];
         const inBuckets = Array.isArray(body.watched_buckets) ? body.watched_buckets : [];
@@ -206,7 +211,7 @@ export default async (req) => {
             .map((b) => Math.floor(Number(b)))
             .filter((b) => Number.isFinite(b) && b >= 0 && b < totalBuckets)
         );
-        if (safePos > 0) {
+        if (safePos > 0 && !Array.isArray(body.watched_buckets)) {
           bucketSet.add(Math.min(totalBuckets - 1, Math.floor(safePos / 5)));
         }
         const mergedBuckets = Array.from(bucketSet).sort((a, b) => a - b);
@@ -224,7 +229,10 @@ export default async (req) => {
               playlist_item_id: itemId,
               watched_pct: watchPct,
               watch_percentage: watchPct,
-              last_position_seconds: safePos,
+              ...(updatePosition ? {
+                last_position_seconds: safePos,
+                position_updated_at: positionTime,
+              } : {}),
               duration_seconds: safeDur,
               watched_buckets: mergedBuckets,
               video_completed: completed,

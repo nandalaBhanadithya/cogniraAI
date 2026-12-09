@@ -1,5 +1,10 @@
+import { documentIds } from '../utils/documentReferences.js';
+import AssessmentActivityReview, { CertificateSignoffReview } from './AssessmentActivityReview';
+import { getLessonDocument, isCertificatePendingSignoff } from '../services/gatingEngine';
+import { getCurrentSession } from '../services/authService';
+import { hydrateLearningReview } from '../services/learningReviewService';
 // src/components/TeacherStudio.jsx
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
   UploadCloud,
   FileVideo,
@@ -23,6 +28,7 @@ import {
   FolderPlus,
   ArrowLeft,
   Search,
+  Activity, Award, ClipboardCheck, FileText, Inbox, Radar, Library,
 } from 'lucide-react';
 import {
   validateCourseworkFile,
@@ -40,12 +46,13 @@ import {
   saveFlashcards,
   getQuestionBankCount,
   deleteDocumentCascade,
+  retryDocumentDeletions,
   listQuizzesWithMaterials,
   getCachedQuizzesWithMaterials,
   getCachedMaterials,
   getPublishedQuizAnalytics,
   renameUploadedPdf,
-  getCachedQuizAttempts,
+
 } from '../services/dbClient';
 import {
   chunkPdfPages,
@@ -64,20 +71,18 @@ import {
   deletePlaylist,
   normalizeCourseModules,
   updateModuleUnlockRule,
-  listLearnerActivityLogs,
-  computeTimeSpentRollups,
 } from '../services/playlistClient';
 import {
   listPracticalAssignments,
+  hydratePracticalAssignments,
+  PRACTICAL_ASSIGNMENTS_CHANGED,
   listAssignmentSubmissions,
-  gradeAssignmentSubmission,
+  assignmentDueAt,
+  fetchPracticalAssignmentDetail,
+  isPracticalAssignmentSynced,
 } from '../services/practicalAssignmentService';
-import {
-  aggregateCohortWeakSpots,
-  detectInactiveStudents,
-  sendInactivityNudge,
-} from '../services/cohortInsightsService';
 import AssignmentBuilderModal from './AssignmentBuilderModal';
+import TeacherAssignmentsQueue from './TeacherAssignmentsQueue';
 import {
   listCourseAssignments,
   listActiveStudents,
@@ -85,10 +90,8 @@ import {
 import {
   listAllCertificates,
   listDoubtThreads,
-  teacherSignCertificate,
 } from '../services/governanceService';
 import DoubtInbox from './DoubtInbox';
-import InstructorCourseCard from './InstructorCourseCard';
 import CourseManagementDrawer from './CourseManagementDrawer';
 import PublishedContentEditor from './PublishedContentEditor';
 import LectureEditorModal from './LectureEditorModal';
@@ -96,6 +99,7 @@ import LecturePreviewModal from './LecturePreviewModal';
 import VideoUploadModal from './VideoUploadModal';
 import CourseStructureTree from './CourseStructureTree';
 import EditLessonDrawer from './EditLessonDrawer';
+import PublishLessonDrawer from './PublishLessonDrawer';
 import MCQStudioModal from './MCQStudioModal';
 import CourseExamModal from './CourseExamModal';
 import CrushDeleteButton from './CrushDeleteButton';
@@ -105,33 +109,64 @@ const getEntityId = (obj) => String(obj?.id || obj?._id || '');
 const getPlaylistRefId = (obj) =>
   String(obj?.playlist_id || obj?.playlistId || obj?.courseId || '');
 
+const demoEnrollments = new Set(['asg-alex-py', 'asg-alex-dsa', 'asg-demo-py', 'asg-demo-dsa']);
+const realMaterials = (rows) => rows.filter((row) => getEntityId(row) !== 'mat-btree-adamw-001');
+const realQuizzes = (rows) => rows.filter((row) => getEntityId(row) !== 'quiz-btree-adamw-001');
+function teacherCatalog() {
+  const store = listTeacherPlaylists();
+  const items = (store.items || []).filter((item) => !item._isSeed);
+  const populated = new Set([...items.map(getPlaylistRefId), ...(store.modules || []).map(getPlaylistRefId)]);
+  return { ...store, items, playlists: (store.playlists || []).filter((course) => !course._isSeed || populated.has(getEntityId(course))) };
+}
+
+function TeacherEmpty({ icon: Icon, title, action, onAction }) {
+  return <div className="col-span-full flex flex-wrap items-center gap-3 rounded-xl border border-dashed border-slate-300 p-4 text-sm dark:border-slate-700">
+    <Icon className="h-4 w-4 shrink-0 text-slate-500" aria-hidden="true" />
+    <p className="flex-1 text-slate-600 dark:text-slate-300">{title}</p>
+    {onAction && <button type="button" onClick={onAction} className="rounded-lg px-2 py-1 text-xs font-semibold text-indigo-700 hover:bg-indigo-50 dark:text-indigo-300 dark:hover:bg-slate-800">{action}</button>}
+  </div>;
+}
+
 export default function TeacherStudio({
   userRole = 'teacher',
-  onUploadLecture,
   onAiStateUpdate,
 }) {
-  const isTeacher = userRole === 'teacher';
+  const isTeacher = userRole === 'teacher' || userRole === 'admin';
   const { commitPreparedCrush } = usePaperCrushDelete();
   const [doubtCourseId, setDoubtCourseId] = useState('');
-  const [doubtReplyDraft, setDoubtReplyDraft] = useState('');
-  const [doubtVersion, setDoubtVersion] = useState(0);
+  const session = getCurrentSession();
+  const teacherName = session?.name || 'Instructor';
   const [faqPromoteDraft, setFaqPromoteDraft] = useState(null);
   const [assignmentModalTarget, setAssignmentModalTarget] = useState(null);
-  const [rubricScoreDrafts, setRubricScoreDrafts] = useState({});
-  const [rubricFeedbackDrafts, setRubricFeedbackDrafts] = useState({});
-  const [submissionVersion, setSubmissionVersion] = useState(0);
+  const [, refreshPracticalAssignments] = useState(0);
+  useEffect(() => {
+    const refresh = () => refreshPracticalAssignments((version) => version + 1);
+    window.addEventListener(PRACTICAL_ASSIGNMENTS_CHANGED, refresh);
+    window.addEventListener('cognira:doubts-updated', refresh);
+    window.addEventListener('storage', refresh);
+    const sync = () => { void hydratePracticalAssignments({ publishLocal: true }); };
+    window.addEventListener('focus', sync);
+    window.addEventListener('online', sync);
+    sync();
+    return () => {
+      window.removeEventListener('focus', sync);
+      window.removeEventListener('online', sync);
+      window.removeEventListener(PRACTICAL_ASSIGNMENTS_CHANGED, refresh);
+      window.removeEventListener('cognira:doubts-updated', refresh);
+      window.removeEventListener('storage', refresh);
+    };
+  }, []);
   const [nudgedIds, setNudgedIds] = useState([]);
   const [teacherCerts, setTeacherCerts] = useState(() => listAllCertificates());
-  const [sigDrafts, setSigDrafts] = useState({});
 
   const [activeTab, setActiveTab] = useState('courses');
-  const [directScoreDrafts, setDirectScoreDrafts] = useState({});
-  const [activityStudentFilter, setActivityStudentFilter] = useState('');
-  const [activityCourseFilter, setActivityCourseFilter] = useState('');
-  const [activityEventFilter, setActivityEventFilter] = useState('');
+  const [coursePanel, setCoursePanel] = useState('content');
+  const [queueCourseId, setQueueCourseId] = useState('');
+  const [menuOpen, setMenuOpen] = useState(false);
   const [selectedCourseId, setSelectedCourseId] = useState(null);
   const [courseSearch, setCourseSearch] = useState('');
   const [uploadModalOpen, setUploadModalOpen] = useState(false);
+  const [publishTarget, setPublishTarget] = useState(null);
   const [createCourseModalOpen, setCreateCourseModalOpen] = useState(false);
   const [newCourseTitle, setNewCourseTitle] = useState('');
   const [newCourseDesc, setNewCourseDesc] = useState('');
@@ -148,10 +183,10 @@ export default function TeacherStudio({
   const [pdfStats, setPdfStats] = useState(null);
   const [bankProgress, setBankProgress] = useState(null);
   const [batchStatuses, setBatchStatuses] = useState([]);
-  const [persistedQuizzes, setPersistedQuizzes] = useState(() => getCachedQuizzesWithMaterials());
-  const [materials, setMaterials] = useState(() => getCachedMaterials());
+  const [persistedQuizzes, setPersistedQuizzes] = useState(() => realQuizzes(getCachedQuizzesWithMaterials()));
+  const [materials, setMaterials] = useState(() => realMaterials(getCachedMaterials()));
 
-  const [playlistStore, setPlaylistStore] = useState(() => listTeacherPlaylists());
+  const [playlistStore, setPlaylistStore] = useState(teacherCatalog);
   const [assignments, setAssignments] = useState([]);
   const [activeStudents, setActiveStudents] = useState([]);
 
@@ -230,6 +265,10 @@ export default function TeacherStudio({
   const [deleteConfirmChecked, setDeleteConfirmChecked] = useState(false);
   const [deleteConfirmText, setDeleteConfirmText] = useState('');
   const [isDeleting, setIsDeleting] = useState(false);
+  const deletingRef = useRef(false);
+  const [documentDeleteError, setDocumentDeleteError] = useState('');
+  const [documentSyncWarning, setDocumentSyncWarning] = useState('');
+  const [retryingDocumentSync, setRetryingDocumentSync] = useState(false);
 
   const [toastMessage, setToastMessage] = useState(null);
 
@@ -237,7 +276,7 @@ export default function TeacherStudio({
     let active = true;
     auditAndPurgeInvalidPdfs().then((res) => {
       if (!active || !res || res.purged.length === 0) return;
-      setMaterials(getCachedMaterials());
+      setMaterials(realMaterials(getCachedMaterials()));
       setToastMessage('Cleaned up incomplete PDF entries. Re-upload to store all pages.');
       setTimeout(() => setToastMessage(null), 4000);
     });
@@ -247,24 +286,28 @@ export default function TeacherStudio({
   }, []);
 
   const refreshWorkspaceData = async () => {
+    setPlaylistStore(teacherCatalog());
+    setMaterials(realMaterials(getCachedMaterials()));
     await hydratePlaylistsFromCloud().catch(() => null);
-    setPlaylistStore(listTeacherPlaylists());
-    setMaterials(getCachedMaterials());
+    setPlaylistStore(teacherCatalog());
+    setMaterials(realMaterials(getCachedMaterials()));
     const [qzRes, asgList, stuList] = await Promise.all([
       listQuizzesWithMaterials().catch(() => null),
       listCourseAssignments().catch(() => []),
-      listActiveStudents().catch(() => []),
+      listActiveStudents({ includeDemo: false }).catch(() => []),
     ]);
-    if (qzRes?.data) setPersistedQuizzes(qzRes.data);
-    if (Array.isArray(asgList)) setAssignments(asgList);
+    if (qzRes?.data) setPersistedQuizzes(realQuizzes(qzRes.data));
+    setMaterials(realMaterials(getCachedMaterials()));
+    if (Array.isArray(asgList)) setAssignments(asgList.filter((entry) => !demoEnrollments.has(getEntityId(entry))));
     if (Array.isArray(stuList)) setActiveStudents(stuList);
   };
 
   useEffect(() => {
     refreshWorkspaceData();
     const onStoreUpdated = () => {
-      setPlaylistStore(listTeacherPlaylists());
-      setMaterials(getCachedMaterials());
+      setPlaylistStore(teacherCatalog());
+      setMaterials(realMaterials(getCachedMaterials()));
+      setPersistedQuizzes(realQuizzes(getCachedQuizzesWithMaterials()));
     };
     window.addEventListener('cognira-playlist-updated', onStoreUpdated);
     return () => window.removeEventListener('cognira-playlist-updated', onStoreUpdated);
@@ -352,39 +395,61 @@ export default function TeacherStudio({
     }
   };
 
-  const handleConfirmPermanentDelete = async () => {
-    if (!deleteTarget || !isTeacher || !deleteConfirmChecked) return;
-    if (deleteConfirmText.trim() !== deleteTarget.title.trim()) return;
+  const normalizeDeleteConfirm = (value) => String(value ?? '').normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase();
+  const confirmationLabel = deleteTarget?.fileName || deleteTarget?.title || deleteTarget?.documentId || '';
+  const enteredIdentifier = normalizeDeleteConfirm(deleteConfirmText);
+  const isDeleteTextMatch = Boolean(enteredIdentifier) &&
+    [confirmationLabel, deleteTarget?.title, deleteTarget?.documentId].some((value) =>
+      normalizeDeleteConfirm(value) === enteredIdentifier);
 
-    setIsDeleting(true);
-    const res = await deleteDocumentCascade({
-      documentId: deleteTarget.documentId,
-      userRole,
-    });
-    setIsDeleting(false);
-
-    if (res?.status === 'deleted') {
-      if (deleteTarget.preparedCrush) {
-        commitPreparedCrush(deleteTarget.preparedCrush);
-      }
-      setPersistedQuizzes((prev) =>
-        prev.filter((q) => (q.materialId || q.material_id) !== deleteTarget.documentId)
-      );
-      setMaterials((prev) =>
-        prev.filter((m) => getEntityId(m) !== String(deleteTarget.documentId))
-      );
-      refreshWorkspaceData();
-      setToastMessage(
-        `Deleted "${deleteTarget.title}" and ${res.chunks_removed} indexed chunk(s).`
-      );
-      setTimeout(() => setToastMessage(null), 4000);
-    } else {
-      setGuardrailAlert(res?.error || 'Failed to delete document.');
+  const retryDocumentSync = async () => {
+    setRetryingDocumentSync(true);
+    try {
+      const results = await retryDocumentDeletions(userRole);
+      setDocumentSyncWarning(results.find((result) => result.syncError)?.syncError || '');
+    } finally {
+      setRetryingDocumentSync(false);
     }
+  };
 
-    setDeleteTarget(null);
+  useEffect(() => {
+    if (!isTeacher) return;
+    retryDocumentSync();
+    window.addEventListener('online', retryDocumentSync);
+    return () => window.removeEventListener('online', retryDocumentSync);
+  }, [isTeacher, userRole]);
+
+  const openDocumentDelete = (target) => {
+    setDocumentDeleteError('');
     setDeleteConfirmChecked(false);
     setDeleteConfirmText('');
+    setDeleteTarget(target);
+  };
+
+  const handleConfirmPermanentDelete = async () => {
+    if (deletingRef.current || !deleteTarget || !isTeacher || !deleteConfirmChecked || !isDeleteTextMatch) return;
+    deletingRef.current = true;
+    setIsDeleting(true);
+    setDocumentDeleteError('');
+    try {
+      const deletion = deleteDocumentCascade({ documentId: deleteTarget.documentId, userRole });
+      setPlaylistStore(teacherCatalog());
+      setMaterials(realMaterials(getCachedMaterials()));
+      setPersistedQuizzes(realQuizzes(getCachedQuizzesWithMaterials()));
+      const result = await deletion;
+      if (result.status !== 'deleted') throw new Error(result.error || 'Could not delete the document.');
+
+      if (deleteTarget.preparedCrush) commitPreparedCrush(deleteTarget.preparedCrush);
+      setDeleteTarget(null);
+      if (result.syncError) setDocumentSyncWarning(result.syncError);
+      setToastMessage(result.remoteSynced ? 'Document deleted and synced.' : 'Document removed on this device.');
+      setTimeout(() => setToastMessage(null), 4000);
+    } catch (error) {
+      setDocumentDeleteError(error.message || 'Could not delete the document.');
+    } finally {
+      deletingRef.current = false;
+      setIsDeleting(false);
+    }
   };
 
   const simulateUpload = async (fileOrName, onChunkProgress = null) => {
@@ -544,7 +609,7 @@ export default function TeacherStudio({
             : 'application/pdf')
         : 'application/pdf',
       fileSize: isFileObj ? fileOrName.size || 0 : 0,
-      uploadedBy: 'Dr. Aris Thorne',
+      uploadedBy: teacherName,
       pages,
       chunks,
       userRole,
@@ -554,7 +619,7 @@ export default function TeacherStudio({
       lectureId: uploadLectureId || null,
     });
     if (matRes?.data) {
-      setMaterials(getCachedMaterials());
+      setMaterials(realMaterials(getCachedMaterials()));
       if (uploadLectureId) {
         await attachExistingPdfToLecture({
           itemId: uploadLectureId,
@@ -645,8 +710,7 @@ export default function TeacherStudio({
     setBankProgress(null);
     setGeneratedAiResult(result);
     setUploadStage('done');
-    onUploadLecture?.(result);
-    setMaterials(getCachedMaterials());
+    setMaterials(realMaterials(getCachedMaterials()));
     setToastMessage(
       `${dedupedBank.length} Unique MCQs Stored • Supports ${Math.max(
         1,
@@ -663,7 +727,7 @@ export default function TeacherStudio({
   const handleCreateCourseSubmit = async (e) => {
     e.preventDefault();
     if (!newCourseTitle.trim()) return;
-    await createPlaylist({
+    const result = await createPlaylist({
       title: newCourseTitle.trim(),
       description: newCourseDesc.trim(),
       courseCode: newCourseCode.trim(),
@@ -675,8 +739,8 @@ export default function TeacherStudio({
     setNewCourseCode('');
     setNewCourseCoverUrl('');
     setCreateCourseModalOpen(false);
-    setPlaylistStore(listTeacherPlaylists());
-    setToastMessage(`Created course "${newCourseTitle.trim()}".`);
+    setPlaylistStore(teacherCatalog());
+    setToastMessage(result.playlist ? `${result.syncStatus === 'synced' ? 'Created course' : 'Saved course locally'} "${result.playlist.title}".` : result.error);
     setTimeout(() => setToastMessage(null), 3500);
   };
 
@@ -685,13 +749,22 @@ export default function TeacherStudio({
     if (!cid || !isTeacher) return;
     await deletePlaylist({ playlistId: cid, userRole });
     if (selectedCourseId === cid) setSelectedCourseId(null);
-    setPlaylistStore(listTeacherPlaylists());
+    setPlaylistStore(teacherCatalog());
     setToastMessage(`Deleted course "${course.title}".`);
     setTimeout(() => setToastMessage(null), 3500);
   };
 
   const playlists = Array.isArray(playlistStore?.playlists) ? playlistStore.playlists : [];
   const allItems = Array.isArray(playlistStore?.items) ? playlistStore.items : [];
+  const standaloneBanks = allItems.filter((lesson) => (lesson.kind === 'quiz' || lesson.content_type === 'quiz') &&
+    (lesson.cached_mcqs?.length || lesson.mcqBank?.length));
+  const materialIds = new Set(materials.flatMap(documentIds));
+  const lessonDocuments = allItems.flatMap((lesson) => {
+    const document = getLessonDocument(lesson);
+    if (document?.id === `notes-${getEntityId(lesson)}` && !lesson.primary_document && !lesson.primaryDocument) return [];
+    return document && !documentIds(document).some((id) => materialIds.has(id)) ? [{ lesson, document }] : [];
+  });
+  const documentCount = materials.length + lessonDocuments.length;
   const activeStudentById = new Map(activeStudents.map((s) => [s.id, s]));
 
   const selectedCourse = useMemo(
@@ -714,6 +787,76 @@ export default function TeacherStudio({
   const effectiveUploadCourseId =
     uploadCourseId || getEntityId(playlists[0]) || '';
 
+  const renderAssignmentList = (records) => records.length > 0 && (
+    <section aria-label="Published assignments" className="space-y-2">
+      <h3 className="font-bold">Published assignments</h3>
+      {records.map((assignment) => {
+        const due = assignmentDueAt(assignment);
+        const course = playlists.find((entry) => String(entry.id || entry._id) === String(assignment.courseId));
+        return (
+          <article key={assignment.id} className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 p-3 dark:border-slate-700">
+            <div className="min-w-0">
+              <h4 className="break-words font-semibold">{assignment.title}</h4>
+              <p className="text-xs text-slate-500">
+                {course?.title || assignment.courseId} ? {assignment.moduleId ? 'Module assignment' : 'Course assignment'} ? {due ? 'Due ' + new Date(due).toLocaleString() : 'No deadline'}
+              </p>
+              <p className="mt-1 inline-flex items-center gap-1 rounded-full bg-slate-100 px-2 py-0.5 text-xs dark:bg-slate-800">
+                {isPracticalAssignmentSynced(assignment) ? 'Synced' : 'Saved locally (sync pending)'}
+              </p>
+              {[24, 72].includes(assignment.dueInHours) && <span className="ml-2 text-xs font-semibold">+{assignment.dueInHours}h</span>}
+            </div>
+            <button type="button" className="rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-bold"
+              onClick={async () => {
+                const { detail } = await fetchPracticalAssignmentDetail('assignment', assignment.id);
+                if (detail) setAssignmentModalTarget({ courseId: detail.courseId, moduleId: detail.moduleId, moduleTitle: course?.title, assignment: detail });
+              }}>
+              Edit assignment
+            </button>
+          </article>
+        );
+      })}
+    </section>
+  );
+
+  const materialsActive = activeTab === 'pdfs' || activeTab === 'quizzes';
+  const reviewCounts = playlists.reduce((totals, course) => {
+    const courseId = getEntityId(course);
+    const pending = listAssignmentSubmissions({ courseId }).filter((entry) => entry.status !== 'graded');
+    totals.doubts += listDoubtThreads({ courseId }).filter((thread) => (thread.status || 'open') === 'open').length;
+    totals.assignments += listPracticalAssignments(courseId).reduce((count, assignment) =>
+      count + (assignment.needsReviewCount ?? pending.filter((entry) => entry.assignmentId === assignment.id).length), 0);
+    return totals;
+  }, { doubts: 0, assignments: 0 });
+  const navigation = [
+    { label: 'Teach', entries: [
+      { id: 'courses', label: 'Courses', icon: Library },
+      { id: 'pdfs', label: 'Materials', icon: FileText, active: materialsActive },
+    ] },
+    { label: 'Review', entries: [
+      { id: 'assignments', label: 'Assignments Queue', icon: ClipboardCheck, count: reviewCounts.assignments },
+      { id: 'doubts', label: 'Doubt Inbox', icon: Inbox, count: reviewCounts.doubts },
+      { id: 'certificates', label: 'Certificates', icon: Award, count: teacherCerts.filter(isCertificatePendingSignoff).length },
+    ] },
+    { label: 'Monitor', entries: [
+      { id: 'radar', label: 'Cohort Radar', icon: Radar },
+      { id: 'activity', label: 'Activity Log', icon: Activity },
+    ] },
+  ];
+  const viewTitle = materialsActive ? 'Materials' :
+    navigation.flatMap((group) => group.entries).find((entry) => entry.id === activeTab)?.label;
+  const primaryAction = 'inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-2 text-xs font-bold text-white hover:bg-indigo-700';
+  const secondaryAction = 'inline-flex items-center gap-1.5 rounded-lg border border-slate-200 px-3 py-2 text-xs font-semibold hover:bg-slate-50 dark:border-slate-700 dark:hover:bg-slate-800';
+
+  function openStudioView(view) {
+    setMenuOpen(false);
+    setQueueCourseId('');
+    if (view === 'certificates') {
+      setTeacherCerts(listAllCertificates());
+      void hydrateLearningReview().then(() => setTeacherCerts(listAllCertificates()));
+    }
+    setActiveTab(view);
+  }
+
   return (
     <div className="space-y-6 animate-in fade-in duration-200">
       {toastMessage && (
@@ -726,271 +869,89 @@ export default function TeacherStudio({
         </div>
       )}
 
-      {/* Unified Teacher Studio Header */}
-      <div className="bg-white dark:bg-slate-900 rounded-3xl p-6 border border-slate-200 dark:border-slate-800 flex flex-col md:flex-row md:items-center justify-between gap-4">
-        <div>
-          <p className="text-xs font-semibold text-indigo-600 dark:text-indigo-400 mb-1">
-            Instructor Workspace
-          </p>
-          <h1 className="text-xl sm:text-2xl font-extrabold text-slate-900 dark:text-slate-100 tracking-tight">
-            Teacher Studio
-          </h1>
-          <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 mt-1">
-            Unified course builder, student enrollment drawer, and published quiz &amp; PDF editor.
-          </p>
-        </div>
-
-        {isTeacher && (
-          <div className="flex flex-wrap items-center gap-2.5 shrink-0">
-            <button
-              type="button"
-              onClick={() => setCreateCourseModalOpen(true)}
-              className="inline-flex items-center gap-2 px-4 py-2.5 rounded-2xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-100 font-bold text-xs sm:text-sm border border-slate-200 dark:border-slate-700 transition-colors cursor-pointer"
-            >
-              <Plus className="w-4 h-4" />
-              <span>New Course</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setUploadModalOpen(true)}
-              className="inline-flex items-center gap-2 px-4 py-2.5 rounded-2xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs sm:text-sm shadow-lg shadow-indigo-500/20 transition-colors cursor-pointer"
-            >
-              <UploadCloud className="w-4 h-4" />
-              <span>+ Upload PDF / Notes</span>
+      <div className="grid min-w-0 items-start gap-4 lg:grid-cols-[11.5rem_minmax(0,1fr)] xl:grid-cols-[13rem_minmax(0,1fr)]">
+        <aside className="min-w-0 rounded-2xl border border-slate-200 bg-white p-3 dark:border-slate-800 dark:bg-slate-900 lg:sticky lg:top-20 lg:max-h-[calc(100dvh-6rem)] lg:overflow-y-auto">
+          <div className="flex items-center justify-between gap-2 px-2 py-1 lg:mb-4">
+            <span className="flex items-center gap-2 font-bold"><Library className="h-4 w-4 shrink-0 text-indigo-600" aria-hidden="true" />Teacher Studio</span>
+            <button type="button" aria-expanded={menuOpen} aria-controls="teacher-studio-nav"
+              onClick={() => setMenuOpen((open) => !open)} className={`${secondaryAction} lg:hidden`}>
+              {menuOpen ? 'Close menu' : 'Menu'}
             </button>
           </div>
-        )}
-      </div>
-
-      {/* Unified Course & Material Manager */}
-      <div className="bg-white dark:bg-slate-900 rounded-3xl p-6 border border-slate-200 dark:border-slate-800 space-y-5">
-        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 pb-4 border-b border-slate-200 dark:border-slate-800">
-          <div className="min-w-0">
-            <h2 className="text-base sm:text-lg font-extrabold text-slate-900 dark:text-slate-100">
-              Course &amp; Material Manager
-            </h2>
-            <p className="text-xs text-slate-500 dark:text-slate-400">
-              Manage courses, nested lectures, live student enrollment, and published quiz banks in one place.
-            </p>
-          </div>
-
-          <div className="inline-flex items-center gap-1 p-1 rounded-2xl bg-slate-100 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 overflow-x-auto max-w-full shrink-0">
-            <button
-              type="button"
-              onClick={() => setActiveTab('courses')}
-              className={`px-3 py-1.5 rounded-xl text-xs font-bold whitespace-nowrap transition-colors cursor-pointer ${
-                activeTab === 'courses'
-                  ? 'bg-indigo-600 text-white shadow-sm'
-                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
-              }`}
-            >
-              Courses ({playlists.length})
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab('quizzes')}
-              className={`px-3 py-1.5 rounded-xl text-xs font-bold whitespace-nowrap transition-colors cursor-pointer ${
-                activeTab === 'quizzes'
-                  ? 'bg-indigo-600 text-white shadow-sm'
-                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
-              }`}
-            >
-              Published Quiz Banks ({persistedQuizzes.length})
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab('pdfs')}
-              className={`px-3 py-1.5 rounded-xl text-xs font-bold whitespace-nowrap transition-colors cursor-pointer ${
-                activeTab === 'pdfs'
-                  ? 'bg-indigo-600 text-white shadow-sm'
-                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
-              }`}
-            >
-              Uploaded PDFs ({materials.length})
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setDoubtVersion((v) => v + 1);
-                setActiveTab('doubts');
-              }}
-              className={`px-3 py-1.5 rounded-xl text-xs font-bold whitespace-nowrap transition-colors cursor-pointer ${
-                activeTab === 'doubts'
-                  ? 'bg-indigo-600 text-white shadow-sm'
-                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
-              }`}
-            >
-              Doubt Inbox
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setTeacherCerts(listAllCertificates());
-                setActiveTab('certificates');
-              }}
-              className={`px-3 py-1.5 rounded-xl text-xs font-bold whitespace-nowrap transition-colors cursor-pointer ${
-                activeTab === 'certificates'
-                  ? 'bg-indigo-600 text-white shadow-sm'
-                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
-              }`}
-            >
-              Certificates ({teacherCerts.filter((c) => c.status === 'pending_teacher_signature').length})
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setSubmissionVersion((v) => v + 1);
-                setActiveTab('assignments');
-              }}
-              className={`px-3 py-1.5 rounded-xl text-xs font-bold whitespace-nowrap transition-colors cursor-pointer ${
-                activeTab === 'assignments'
-                  ? 'bg-indigo-600 text-white shadow-sm'
-                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
-              }`}
-            >
-              Assignments Queue
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab('radar')}
-              className={`px-3 py-1.5 rounded-xl text-xs font-bold whitespace-nowrap transition-colors cursor-pointer ${
-                activeTab === 'radar'
-                  ? 'bg-indigo-600 text-white shadow-sm'
-                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
-              }`}
-            >
-              Cohort Radar
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab('activity')}
-              className={`px-3 py-1.5 rounded-xl text-xs font-bold whitespace-nowrap transition-colors cursor-pointer ${
-                activeTab === 'activity'
-                  ? 'bg-indigo-600 text-white shadow-sm'
-                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
-              }`}
-            >
-              Activity Log
-            </button>
-          </div>
-        </div>
-
-        {/* TAB 1: Layer 1 (My Courses Cover Cards) */}
-        {activeTab === 'courses' && !selectedCourse && (
-          <div data-testid="teacher-my-courses-layer1" className="space-y-5">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <div className="flex flex-wrap items-center gap-2.5">
-                <h3 className="text-base font-extrabold text-slate-900 dark:text-slate-100">
-                  My Courses
-                </h3>
-                <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-indigo-50 dark:bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-500/30">
-                  {playlists.length} {playlists.length === 1 ? 'Course' : 'Courses'}
-                </span>
-                <div className="relative min-w-[210px]">
-                  <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-                  <input
-                    type="text"
-                    value={courseSearch}
-                    onChange={(e) => setCourseSearch(e.target.value)}
-                    placeholder="Search courses..."
-                    aria-label="Search courses"
-                    className="w-full pl-8 pr-3 py-1.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/40"
-                  />
-                </div>
+          <nav id="teacher-studio-nav" aria-label="Teacher workspace views"
+            className={`${menuOpen ? 'grid' : 'hidden'} gap-4 pt-3 sm:grid-cols-3 lg:grid lg:grid-cols-1 lg:pt-0`}>
+            {navigation.map((group) => (
+              <div key={group.label} className="min-w-0 space-y-0.5">
+                <p className="px-2 pb-1 text-[11px] font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">{group.label}</p>
+                {group.entries.map(({ id, label, icon: Icon, active = id === activeTab, count }) => (
+                  <button key={id} type="button" aria-current={active ? 'page' : undefined} aria-label={label}
+                    onClick={() => openStudioView(id)}
+                    className={`flex w-full min-w-0 items-center gap-2 rounded-lg px-2 py-2 text-left text-xs font-semibold focus-visible:outline-2 focus-visible:outline-indigo-600 ${active
+                      ? 'bg-indigo-50 text-indigo-800 dark:bg-indigo-950 dark:text-indigo-200'
+                      : 'text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800'}`}>
+                    <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
+                    <span className="min-w-0 flex-1">{label}</span>
+                    {count > 0 && <span title={`${count} need attention`} className="shrink-0 rounded-md bg-slate-100 px-1.5 py-0.5 tabular-nums dark:bg-slate-800">{count}</span>}
+                  </button>
+                ))}
               </div>
+            ))}
+          </nav>
+        </aside>
 
-              {isTeacher && (
-                <button
-                  type="button"
-                  onClick={() => setCreateCourseModalOpen(true)}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold shadow-sm shadow-indigo-500/20 transition-colors cursor-pointer self-start sm:self-auto"
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                  <span>Create New Course</span>
-                </button>
-              )}
-            </div>
-
-            {filteredCourses.length === 0 ? (
-              <div className="p-10 rounded-2xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-center space-y-2">
-                <p className="text-sm font-bold text-slate-700 dark:text-slate-200">
-                  {playlists.length === 0 ? 'No courses created yet.' : 'No courses match your search.'}
-                </p>
-                <p className="text-xs text-slate-500 dark:text-slate-400">
-                  {playlists.length === 0
-                    ? 'Click "Create New Course" to build your first course.'
-                    : 'Try clearing the search filter.'}
-                </p>
-              </div>
-            ) : (
-              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-                {filteredCourses.map((course) => {
-                  const cid = getEntityId(course);
-                  const courseItems = allItems.filter(
-                    (it) => getPlaylistRefId(it) === cid
-                  );
-                  const courseModules = normalizeCourseModules(cid, playlistStore);
-                  const enrolledCount = assignments.filter((a) => String(a.courseId) === cid).length;
-                  const openDoubtsCount = listDoubtThreads({ courseId: cid }).filter(
-                    (t) => (t.status || 'open') === 'open'
-                  ).length;
-                  const courseAsgnIds = new Set(
-                    listPracticalAssignments()
-                      .filter((a) => String(a.courseId) === cid)
-                      .map((a) => a.id)
-                  );
-                  const pendingAssignmentsCount = listAssignmentSubmissions().filter(
-                    (s) => courseAsgnIds.has(s.assignmentId) && s.status !== 'graded'
-                  ).length;
-
-                  return (
-                    <InstructorCourseCard
-                      key={cid}
-                      course={course}
-                      moduleCount={courseModules.length}
-                      lectureCount={courseItems.length}
-                      enrolledCount={enrolledCount}
-                      openDoubtsCount={openDoubtsCount}
-                      pendingAssignmentsCount={pendingAssignmentsCount}
-                      onManageCourse={(c) => {
-                        const targetId = getEntityId(c);
-                        setSelectedCourseId(targetId);
-                        setDoubtCourseId(targetId);
-                      }}
-                      onEditCourse={(c) =>
-                        setEditorState({
-                          isOpen: true,
-                          mode: 'course',
-                          course: c,
-                          courseItems,
-                          quiz: null,
-                        })
-                      }
-                      onManageStudents={(c) =>
-                        setDrawerState({
-                          isOpen: true,
-                          course: c,
-                          initialTab: 'enrollment',
-                        })
-                      }
-                      onOpenAnalytics={(c) =>
-                        setDrawerState({
-                          isOpen: true,
-                          course: c,
-                          initialTab: 'progress',
-                        })
-                      }
-                      onDeleteCourse={handleDeleteCourse}
-                    />
-                  );
-                })}
-              </div>
+        <section aria-label={viewTitle} className="min-w-0 rounded-2xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
+          <header className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-4 py-4 dark:border-slate-800 sm:px-5">
+            <h1 className="text-xl font-extrabold tracking-tight">{viewTitle}</h1>
+            {isTeacher && (activeTab === 'courses' || materialsActive) && (
+              <button type="button" className={primaryAction}
+                onClick={() => activeTab === 'courses' || !playlists.length
+                  ? setCreateCourseModalOpen(true) : setPublishTarget({ type: activeTab === 'quizzes' ? 'quiz' : 'document' })}>
+                <Plus className="h-4 w-4" aria-hidden="true" />
+                {activeTab === 'courses' || !playlists.length ? 'New Course' : activeTab === 'quizzes' ? 'Create Quiz' : 'Upload PDF / Notes'}
+              </button>
             )}
-          </div>
-        )}
-
-        {/* TAB 1: Layer 2 (Scoped Course Tree) */}
+          </header>
+          {materialsActive && (
+            <nav aria-label="Material types" className="flex flex-wrap gap-x-4 border-b border-slate-200 px-4 dark:border-slate-800 sm:px-5">
+              {[
+                { id: 'pdfs', label: 'Uploaded PDFs', count: documentCount },
+                { id: 'quizzes', label: 'Published Quiz Banks', count: persistedQuizzes.length + standaloneBanks.length },
+              ].map(({ id, label, count }) => (
+                <button key={id} type="button" aria-pressed={activeTab === id} onClick={() => setActiveTab(id)}
+                  className={`border-b-2 px-1 py-3 text-sm font-semibold ${activeTab === id ? 'border-indigo-600 text-indigo-700 dark:text-indigo-300' : 'border-transparent text-slate-600 dark:text-slate-400'}`}>
+                  {label} ({count})
+                </button>
+              ))}
+            </nav>
+          )}
+          {activeTab === 'courses' && (
+            <div className="grid min-w-0 md:grid-cols-[12rem_minmax(0,1fr)] 2xl:grid-cols-[15rem_minmax(0,1fr)]">
+              <div data-testid="teacher-my-courses-layer1"
+                className={`min-w-0 space-y-3 border-slate-200 p-3 dark:border-slate-800 md:block md:border-r ${selectedCourse ? 'hidden' : ''}`}>
+                <div className="relative">
+                  <Search className="pointer-events-none absolute left-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" aria-hidden="true" />
+                  <input type="search" value={courseSearch} onChange={(event) => setCourseSearch(event.target.value)}
+                    aria-label="Search courses" placeholder="Search courses"
+                    className="w-full rounded-lg border border-slate-200 bg-slate-50 py-2 pl-8 pr-2 text-sm dark:border-slate-700 dark:bg-slate-950" />
+                </div>
+                {filteredCourses.length ? <ul className="space-y-1 md:max-h-[65dvh] md:overflow-y-auto md:overscroll-contain">
+                  {filteredCourses.map((course) => {
+                    const id = getEntityId(course);
+                    const isSelected = selectedCourseId === id;
+                    return <li key={id} data-testid={`instructor-course-card-${id}`}>
+                      <button type="button" aria-pressed={isSelected} aria-label={`Manage Course: ${course.title}`}
+                        onClick={() => { setSelectedCourseId(id); setDoubtCourseId(id); setCoursePanel('content'); }}
+                        className={`flex w-full min-w-0 items-center gap-2 rounded-lg px-2.5 py-2 text-left text-sm font-semibold [overflow-wrap:anywhere] ${isSelected
+                          ? 'bg-indigo-50 text-indigo-800 dark:bg-indigo-950 dark:text-indigo-200'
+                          : 'text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800'}`}>
+                        <Library className="h-4 w-4 shrink-0" aria-hidden="true" />{course.title}
+                      </button>
+                    </li>;
+                  })}
+                </ul> : <p className="px-2 py-3 text-sm text-slate-500 dark:text-slate-400">{playlists.length ? 'No courses match your search.' : 'No courses yet.'}</p>}
+              </div>
+              <div className={`min-w-0 p-4 sm:p-5 ${selectedCourse ? '' : 'hidden md:block'}`}>
+                {!selectedCourse && <TeacherEmpty icon={Library} title={playlists.length ? 'Select a course to manage its content, students, and assignments.' : 'Create a course to start publishing lessons.'} />}
         {activeTab === 'courses' && selectedCourse && (() => {
           const course = selectedCourse;
           const cid = getEntityId(course);
@@ -999,47 +960,63 @@ export default function TeacherStudio({
             .sort((a, b) => (a.order_index ?? 0) - (b.order_index ?? 0));
           const courseAsgs = assignments.filter((a) => String(a.courseId) === cid);
           const enrolledCount = courseAsgs.length;
-          const avatarStudents = courseAsgs.slice(0, 4).map((a) => {
-            const stu = activeStudentById.get(a.studentId);
-            const name = stu?.name || a.studentId || 'S';
-            const initials = name
-              .split(' ')
-              .filter(Boolean)
-              .slice(0, 2)
-              .map((p) => p[0]?.toUpperCase())
-              .join('');
-            return { id: a.studentId, name, initials: initials || 'S' };
-          });
-          const courseModules = normalizeCourseModules(cid, playlistStore);
+          const courseModules = normalizeCourseModules(cid, playlistStore).filter((module) => !module.synthetic || module.lectures.length);
 
           return (
             <div data-testid="teacher-course-manager-layer2" className="space-y-4">
-              <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 rounded-2xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
-                <div className="flex flex-wrap items-center gap-3">
-                  <button
-                    type="button"
-                    onClick={() => setSelectedCourseId(null)}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs font-bold text-slate-800 dark:text-slate-100 transition-colors cursor-pointer"
-                  >
-                    <ArrowLeft className="w-3.5 h-3.5" />
-                    <span>Back to My Courses</span>
-                  </button>
-                  <nav aria-label="Course breadcrumb" className="flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400">
-                    <button
-                      type="button"
-                      onClick={() => setSelectedCourseId(null)}
-                      className="hover:text-indigo-600 dark:hover:text-indigo-400 font-semibold cursor-pointer"
-                    >
-                      My Courses
-                    </button>
-                    <span>/</span>
-                    <span className="font-bold text-slate-900 dark:text-slate-100">
-                      {course.title}
-                    </span>
-                  </nav>
+              <button type="button" onClick={() => setSelectedCourseId(null)}
+                className="inline-flex items-center gap-1.5 text-sm font-semibold text-indigo-700 dark:text-indigo-300 md:hidden">
+                <ArrowLeft className="h-4 w-4" aria-hidden="true" />Back to My Courses
+              </button>
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div className="flex min-w-0 items-start gap-3 [overflow-wrap:anywhere]">
+                  {course.coverImageUrl && <img key={course.coverImageUrl} src={course.coverImageUrl} alt="" decoding="async"
+                    onError={(event) => { event.currentTarget.hidden = true; }}
+                    className="h-12 w-12 shrink-0 rounded-lg object-cover" />}
+                  <div className="min-w-0">
+                    <h2 className="text-xl font-bold">{course.title}</h2>
+                    <p className="mt-1 text-sm text-slate-600 dark:text-slate-400">
+                      {enrolledCount} {enrolledCount === 1 ? 'student' : 'students'} &middot; {courseItems.length} {courseItems.length === 1 ? 'lesson' : 'lessons'}
+                    </p>
+                  </div>
                 </div>
+                {isTeacher && <button type="button" className={secondaryAction}
+                  onClick={() => setEditorState({ isOpen: true, mode: 'course', course, courseItems, quiz: null })}>
+                  <Pencil className="h-3.5 w-3.5" aria-hidden="true" />Edit Course
+                </button>}
               </div>
-
+              <nav aria-label="Selected course views" className="flex flex-wrap gap-x-4 border-b border-slate-200 dark:border-slate-800">
+                {[
+                  { id: 'content', label: 'Content' },
+                  { id: 'students', label: 'Students' },
+                  { id: 'assignments', label: 'Assignments' },
+                ].map(({ id, label }) => (
+                  <button key={id} type="button" aria-pressed={coursePanel === id} onClick={() => setCoursePanel(id)}
+                    className={`border-b-2 px-1 py-2 text-sm font-semibold ${coursePanel === id ? 'border-indigo-600 text-indigo-700 dark:text-indigo-300' : 'border-transparent text-slate-600 dark:text-slate-400'}`}>
+                    {label}
+                  </button>
+                ))}
+              </nav>
+              {coursePanel === 'assignments' && <section className="space-y-3">
+                <div className="flex flex-wrap gap-2">
+                  {isTeacher && <button type="button" className={primaryAction}
+                    onClick={() => setAssignmentModalTarget({ courseId: cid, moduleId: null, moduleTitle: course.title })}>
+                    <ClipboardCheck className="h-4 w-4" aria-hidden="true" />Add Course Assignment
+                  </button>}
+                  <button type="button" className={secondaryAction}
+                    onClick={() => { setQueueCourseId(cid); setActiveTab('assignments'); }}>Open course queue</button>
+                </div>
+                {listPracticalAssignments(cid).length ? renderAssignmentList(listPracticalAssignments(cid)) :
+                  <p className="text-sm text-slate-500 dark:text-slate-400">No assignments published for this course.</p>}
+              </section>}
+              {coursePanel === 'content' && <>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="font-bold">Modules</h3>
+                {isTeacher && <button type="button" className={primaryAction}
+                  onClick={() => setPublishTarget({ courseId: cid, type: 'video' })}>
+                  <Plus className="h-4 w-4" aria-hidden="true" />Add lesson
+                </button>}
+              </div>
               <div
                 key={cid}
                 data-testid={`unified-course-card-${cid}`}
@@ -1052,7 +1029,7 @@ export default function TeacherStudio({
                   isTeacher={isTeacher}
                   onRenameModule={async (moduleId, nextTitle) => {
                     await renameMainModule({ moduleId, title: nextTitle, userRole });
-                    setPlaylistStore(listTeacherPlaylists());
+                    setPlaylistStore(teacherCatalog());
                     setToastMessage(`Renamed module to "${nextTitle}".`);
                     setTimeout(() => setToastMessage(null), 4000);
                   }}
@@ -1062,7 +1039,7 @@ export default function TeacherStudio({
                       requiredCompletionPercentage: pct,
                       userRole,
                     });
-                    setPlaylistStore(listTeacherPlaylists());
+                    setPlaylistStore(teacherCatalog());
                   }}
                   onUpdateUnlockRule={async (moduleId, ruleType, customValue) => {
                     if (ruleType === 'required_pct') {
@@ -1071,7 +1048,7 @@ export default function TeacherStudio({
                         requiredCompletionPercentage: customValue,
                         userRole,
                       });
-                      setPlaylistStore(listTeacherPlaylists());
+                      setPlaylistStore(teacherCatalog());
                       return;
                     }
                     const unlockRule =
@@ -1086,11 +1063,11 @@ export default function TeacherStudio({
                         ? { type: 'date', unlockAt: customValue }
                         : { type: 'none' };
                     await updateModuleUnlockRule({ moduleId, unlockRule, userRole });
-                    setPlaylistStore(listTeacherPlaylists());
+                    setPlaylistStore(teacherCatalog());
                   }}
                   onDeleteModule={async (mod) => {
                     await deleteMainModule({ moduleId: mod.id, userRole });
-                    setPlaylistStore(listTeacherPlaylists());
+                    setPlaylistStore(teacherCatalog());
                     setToastMessage(`Deleted module "${mod.title}".`);
                     setTimeout(() => setToastMessage(null), 4000);
                   }}
@@ -1105,16 +1082,7 @@ export default function TeacherStudio({
                     })
                   }
                   onOpenAddSubLecture={(mod) =>
-                    setEditLessonDrawerState({
-                      isOpen: true,
-                      mode: 'add',
-                      courseId: cid,
-                      moduleId: mod.id,
-                      moduleNumber: mod.number || '1',
-                      existingLectureCount: (mod.lectures || []).length,
-                      lecture: null,
-                      initialVideoMode: 'link',
-                    })
+                    setPublishTarget({ courseId: cid, moduleId: mod.id, type: 'video' })
                   }
                   onOpenAddAssignment={(mod) =>
                     setAssignmentModalTarget({
@@ -1123,12 +1091,9 @@ export default function TeacherStudio({
                       moduleTitle: mod.title,
                     })
                   }
-                  onOpenUploadPdf={(mod) => {
-                    setUploadCourseId(cid);
-                    setUploadModuleId(mod.id);
-                    setUploadLectureId('');
-                    setUploadModalOpen(true);
-                  }}
+                  onOpenUploadPdf={(mod) =>
+                    setPublishTarget({ courseId: cid, moduleId: mod.id, type: 'document' })
+                  }
                   onOpenPreviewLesson={(it) =>
                     setLecturePreviewState({
                       isOpen: true,
@@ -1139,7 +1104,9 @@ export default function TeacherStudio({
                     })
                   }
                   onOpenEditLesson={(it, mod, videoMode = 'link') =>
-                    setEditLessonDrawerState({
+                    it.kind === 'quiz' || it.content_type === 'quiz'
+                      ? setPublishTarget({ courseId: cid, moduleId: mod.id, type: 'quiz', lesson: it })
+                      : setEditLessonDrawerState({
                       isOpen: true,
                       mode: 'edit',
                       courseId: cid,
@@ -1203,7 +1170,7 @@ export default function TeacherStudio({
                   }
                   onDeleteLesson={async (it) => {
                     await deleteLectureItem({ itemId: getEntityId(it), userRole });
-                    setPlaylistStore(listTeacherPlaylists());
+                    setPlaylistStore(teacherCatalog());
                     setToastMessage(`Deleted lesson "${it.title}".`);
                     setTimeout(() => setToastMessage(null), 4000);
                   }}
@@ -1213,99 +1180,68 @@ export default function TeacherStudio({
                       title: titleText,
                       userRole,
                     });
-                    setPlaylistStore(listTeacherPlaylists());
+                    setPlaylistStore(teacherCatalog());
                     setToastMessage(`Added Main Module "${titleText}".`);
                     setTimeout(() => setToastMessage(null), 4000);
                   }}
                 />
 
-                <div className="pt-3 border-t border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
-                  <div className="flex items-center gap-2.5">
-                    {avatarStudents.length > 0 && (
-                      <div className="flex -space-x-2">
-                        {avatarStudents.map((s) => (
-                          <span
-                            key={s.id}
-                            title={s.name}
-                            className="w-6 h-6 rounded-full bg-indigo-600 text-white text-[10px] font-bold flex items-center justify-center ring-2 ring-white dark:ring-slate-950"
-                          >
-                            {s.initials}
-                          </span>
-                        ))}
-                      </div>
-                    )}
-                    <span className="text-xs font-semibold text-slate-600 dark:text-slate-300">
-                      {enrolledCount} {enrolledCount === 1 ? 'Student' : 'Students'} Enrolled
-                    </span>
-                  </div>
-
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setDrawerState({
-                          isOpen: true,
-                          course,
-                          initialTab: 'enrollment',
-                        })
-                      }
-                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-[11px] font-bold cursor-pointer"
-                    >
-                      <Users className="w-3.5 h-3.5" />
-                      <span>Manage Students</span>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setDrawerState({
-                          isOpen: true,
-                          course,
-                          initialTab: 'progress',
-                        })
-                      }
-                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:border-indigo-400 text-[11px] font-bold cursor-pointer"
-                    >
-                      <BarChart3 className="w-3.5 h-3.5 text-emerald-500" />
-                      <span>Completion Analytics</span>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setEditorState({
-                          isOpen: true,
-                          mode: 'course',
-                          course,
-                          courseItems,
-                          quiz: null,
-                        })
-                      }
-                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:border-indigo-400 text-[11px] font-bold cursor-pointer"
-                    >
-                      <Pencil className="w-3.5 h-3.5 text-indigo-400" />
-                      <span>Edit Course</span>
-                    </button>
-                  </div>
-                </div>
               </div>
+              {isTeacher && <button type="button"
+                onClick={() => { if (window.confirm(`Delete "${course.title}" and its course content?`)) void handleDeleteCourse(course); }}
+                className="inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-xs font-semibold text-rose-700 hover:bg-rose-50 dark:text-rose-300 dark:hover:bg-rose-950">
+                <Trash2 className="h-4 w-4" aria-hidden="true" />Delete course
+              </button>}
+              </>}
+              {coursePanel === 'students' && <section className="space-y-3" aria-label="Course enrollment">
+                <div className="flex flex-wrap items-center gap-2">
+                  <button type="button" className={primaryAction} onClick={() => setDrawerState({ isOpen: true, course, initialTab: 'enrollment' })}>
+                    <Users className="h-4 w-4" aria-hidden="true" />Manage Students
+                  </button>
+                  <button type="button" className={secondaryAction} onClick={() => setDrawerState({ isOpen: true, course, initialTab: 'progress' })}>
+                    <BarChart3 className="h-4 w-4" aria-hidden="true" />Completion Analytics
+                  </button>
+                </div>
+                {courseAsgs.length ? (
+                  <ul className="divide-y divide-slate-200 rounded-xl border border-slate-200 dark:divide-slate-800 dark:border-slate-800">
+                    {courseAsgs.map((enrollment) => {
+                      const learner = activeStudentById.get(enrollment.studentId);
+                      return <li key={enrollment.id || enrollment.studentId} className="px-3 py-2.5 text-sm [overflow-wrap:anywhere]">
+                        <p className="font-semibold">{learner?.name || enrollment.studentId}</p>
+                        {learner?.email && <p className="text-xs text-slate-500 dark:text-slate-400">{learner.email}</p>}
+                      </li>;
+                    })}
+                  </ul>
+                ) : <p className="text-sm text-slate-500 dark:text-slate-400">No students enrolled in this course.</p>}
+              </section>}
             </div>
           );
         })()}
+              </div>
+            </div>
+          )}
+          {activeTab !== 'courses' && <div className="min-w-0 p-4 sm:p-5">
 
         {/* TAB 2: Published Quiz Banks */}
         {activeTab === 'quizzes' && (
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            {standaloneBanks.map((lesson) => <article key={getEntityId(lesson)} className="space-y-2 rounded-2xl border border-slate-200 p-4 dark:border-slate-700">
+              <h4 className="font-bold">{lesson.title}</h4>
+              <p className="text-xs text-slate-500">{playlists.find((course) => getEntityId(course) === getPlaylistRefId(lesson))?.title} ? {(lesson.cached_mcqs?.length || lesson.mcqBank?.length)} questions</p>
+              <button type="button" className="inline-flex items-center gap-1.5 text-xs font-semibold text-indigo-700 dark:text-indigo-300"
+                onClick={() => setPublishTarget({ type: 'quiz', courseId: getPlaylistRefId(lesson), moduleId: lesson.moduleId, lesson })}>
+                <Pencil className="h-3.5 w-3.5" aria-hidden="true" />Edit quiz
+              </button>
+            </article>)}
             {persistedQuizzes.length === 0 ? (
-              <p className="text-xs text-slate-500 dark:text-slate-400 py-6">
-                No published quiz banks yet. Click &ldquo;+ Upload PDF / Notes&rdquo; to ingest coursework.
-              </p>
+              standaloneBanks.length === 0 && <TeacherEmpty icon={BrainCircuit} title="No published quiz banks." action={playlists.length ? 'Create quiz' : 'Create course'}
+                onAction={isTeacher ? () => playlists.length ? setPublishTarget({ type: 'quiz' }) : setCreateCourseModalOpen(true) : undefined} />
             ) : (
               persistedQuizzes.map((qz) => {
                 const matId = qz.materialId || qz.material_id;
                 const matTitle = qz.courses_materials?.title || qz.title || 'Course Assessment';
                 const bankCount = getQuestionBankCount(matId) || qz.questions_json?.length || 0;
-                const nonRepeatingTests = Math.max(1, Math.floor(bankCount / 6));
+                const nonRepeatingTests = Math.floor(bankCount / 6);
                 const showStats = analyticsQuizId === qz.id;
                 const stats = showStats
                   ? getPublishedQuizAnalytics({ materialId: matId, quizId: qz.id })
@@ -1364,14 +1300,13 @@ export default function TeacherStudio({
                           prepareOnly
                           previewTitle={matTitle}
                           onPrepare={(prepared) => {
-                            setDeleteTarget({
+                            openDocumentDelete({
                               documentId: matId,
                               title: matTitle,
                               preparedCrush: prepared,
                             });
-                            setDeleteConfirmChecked(false);
-                            setDeleteConfirmText('');
                           }}
+                          aria-label="Delete PDF and indexed chunks"
                           title="Delete PDF & indexed chunks"
                           className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/50 transition-colors cursor-pointer ml-auto"
                         >
@@ -1414,7 +1349,7 @@ export default function TeacherStudio({
           <div className="space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <p className="text-xs font-semibold text-slate-600 dark:text-slate-300">
-                Indexed Course Documents ({materials.length})
+                Course documents ({documentCount})
               </p>
               <button
                 type="button"
@@ -1439,17 +1374,70 @@ export default function TeacherStudio({
               </button>
             </div>
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              {lessonDocuments.map(({ lesson, document }) => {
+                const docId = documentIds(document)[0] || lesson.attached_pdf_id || '';
+                const docTitle = document.title || lesson.title;
+                return (
+                  <article key={getEntityId(lesson)} className="space-y-2 rounded-2xl border border-slate-200 p-4 dark:border-slate-700">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0 flex-1">
+                        <h4 className="break-words font-bold">{docTitle}</h4>
+                        <p className="text-xs text-slate-500">{lesson.title} • {(document.type || 'PDF').toUpperCase()}</p>
+                      </div>
+                      {isTeacher && (
+                        <CrushDeleteButton
+                          prepareOnly
+                          previewTitle={docTitle}
+                          onPrepare={(prepared) => {
+                            openDocumentDelete({
+                              documentId: docId,
+                              title: docTitle,
+                              fileName: document.fileName || document.filename || '',
+                              preparedCrush: prepared,
+                            });
+                          }}
+                          title="Delete document"
+                          aria-label={`Delete ${docTitle}`}
+                          className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/50 transition-colors cursor-pointer shrink-0"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </CrushDeleteButton>
+                      )}
+                    </div>
+                    <div className="flex flex-wrap gap-3 text-xs font-semibold text-indigo-700 dark:text-indigo-300">
+                      <button type="button" className="inline-flex items-center gap-1.5"
+                        onClick={() => setLecturePreviewState({ isOpen: true, lecture: lesson, lectureId: getEntityId(lesson), initialTab: 'pdf' })}>
+                        <Eye className="h-4 w-4" aria-hidden="true" />Preview
+                      </button>
+                      {isTeacher && <>
+                        <button type="button" className="inline-flex items-center gap-1.5"
+                          onClick={() => setEditLessonDrawerState({
+                            isOpen: true, mode: 'edit', lecture: lesson,
+                            courseId: lesson.playlistId || lesson.playlist_id, moduleId: lesson.moduleId || lesson.module_id,
+                          })}>
+                          <UploadCloud className="h-4 w-4" aria-hidden="true" />Replace
+                        </button>
+                        <button type="button" className="inline-flex items-center gap-1.5"
+                          onClick={() => setMcqStudioState({
+                            isOpen: true, initialTab: 'manual',
+                            target: { kind: 'lecture', id: getEntityId(lesson), lecture: lesson, title: docTitle },
+                          })}>
+                          <BrainCircuit className="h-4 w-4" aria-hidden="true" />Generate / Review MCQs
+                        </button>
+                      </>}
+                    </div>
+                  </article>
+                );
+              })}
               {materials.length === 0 ? (
-                <p className="text-xs text-slate-500 dark:text-slate-400 py-6">
-                  No uploaded PDFs yet. Click &ldquo;+ Upload PDF / Notes&rdquo; to ingest coursework.
-                </p>
+                lessonDocuments.length === 0 && <TeacherEmpty icon={FileText} title="No uploaded PDFs or notes." action={playlists.length ? 'Upload PDF / Notes' : 'Create course'}
+                  onAction={isTeacher ? () => playlists.length ? setPublishTarget({ type: 'document' }) : setCreateCourseModalOpen(true) : undefined} />
               ) : (
                 materials.map((mat) => {
                   const mid = getEntityId(mat);
                   const chunkCount =
                     mat.topicIndex?.length ||
-                    (playlistStore?.itemChunks || []).filter((c) => c.document_id === mid).length ||
-                    1;
+                    (playlistStore?.itemChunks || []).filter((c) => c.document_id === mid).length;
                   const linkedLectures = allItems.filter(
                     (it) =>
                       it.attached_pdf_id === mid ||
@@ -1569,6 +1557,20 @@ export default function TeacherStudio({
                         <button
                           type="button"
                           onClick={() => {
+                            setUploadCourseId(linkedLectures[0]?.playlist_id || selectedCourseId || '');
+                            setUploadModuleId(linkedLectures[0]?.moduleId || '');
+                            setUploadLectureId(linkedLectures[0] ? getEntityId(linkedLectures[0]) : '');
+                            setUploadModalOpen(true);
+                          }}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs font-bold text-slate-700 dark:text-slate-200 hover:border-indigo-400 cursor-pointer"
+                        >
+                          <UploadCloud className="w-3 h-3 text-indigo-500" />
+                          <span>Replace PDF</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => {
                             const targetLec = linkedLectures[0] || null;
                             setLecturePreviewState({
                               isOpen: true,
@@ -1582,6 +1584,7 @@ export default function TeacherStudio({
                                     id: mid,
                                     title: mat.title,
                                     fileName: mat.title,
+                                    pdfUrl: mat.pdfUrl || mat.fileUrl || '',
                                     totalPages: mat.pageCount || 1,
                                     chunks: (mat.topicIndex || []).map((s, idx) => ({
                                       chunk_id: `${mid}_c_${idx}`,
@@ -1591,7 +1594,6 @@ export default function TeacherStudio({
                                     })),
                                   },
                                 ],
-                                lectureNotes: mat.rawText || '',
                               },
                               initialTab: 'pdf',
                               courseTitle: 'Uploaded PDF Preview',
@@ -1654,15 +1656,15 @@ export default function TeacherStudio({
                             prepareOnly
                             previewTitle={mat.title}
                             onPrepare={(prepared) => {
-                              setDeleteTarget({
+                              openDocumentDelete({
                                 documentId: mid,
                                 title: mat.title,
+                                fileName: mat.fileName || mat.filename || '',
                                 preparedCrush: prepared,
                               });
-                              setDeleteConfirmChecked(false);
-                              setDeleteConfirmText('');
                             }}
-                            title="Delete PDF & indexed chunks"
+                            aria-label="Delete PDF and indexed chunks"
+                          title="Delete PDF & indexed chunks"
                             className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/50 transition-colors cursor-pointer ml-auto"
                           >
                             <Trash2 className="w-4 h-4" />
@@ -1678,453 +1680,79 @@ export default function TeacherStudio({
         )}
 
         {/* TAB 4: Doubt Inbox */}
-        {activeTab === 'doubts' && (
+        {activeTab === 'doubts' && (playlists.length ? (
           <DoubtInbox
             playlists={playlists}
             activeCourseId={
-              selectedCourseId ||
-              doubtCourseId ||
+              (playlists.some((course) => getEntityId(course) === doubtCourseId) ? doubtCourseId : '') ||
               getEntityId(playlists[0]) ||
               'general'
             }
             onSelectCourseId={setDoubtCourseId}
-            teacherName="Dr. Aris Thorne"
-            teacherId="usr-teacher-aris"
+            teacherName={teacherName}
+            teacherId={session?.sub}
             onNotify={setToastMessage}
           />
-        )}
+        ) : <TeacherEmpty icon={Inbox} title="No course doubt threads yet." action="Create course"
+          onAction={isTeacher ? () => setCreateCourseModalOpen(true) : undefined} />)}
 
-        {/* TAB 5: Certificates */}
         {activeTab === 'certificates' && (
           <div className="space-y-3">
-            {teacherCerts.filter((c) => c.status === 'pending_teacher_signature').length === 0 ? (
-              <p className="text-xs text-slate-500 dark:text-slate-400 py-6">
-                No cohort certificates awaiting your signature.
-              </p>
-            ) : (
-              teacherCerts
-                .filter((c) => c.status === 'pending_teacher_signature')
-                .map((cert) => (
-                  <div
-                    key={cert.id}
-                    className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs"
-                  >
-                    <div>
-                      <p className="font-bold text-slate-900 dark:text-slate-100">
-                        {cert.studentName} • {cert.courseTitle}
-                      </p>
-                      <p className="text-[11px] text-slate-500 dark:text-slate-400 font-mono">
-                        {cert.verificationId} • Active Learning: {cert.activeLearningPct}%
-                      </p>
-                    </div>
-                    <div className="flex items-center gap-2">
-                      <input
-                        type="text"
-                        value={sigDrafts[cert.id] ?? 'Dr. Aris Thorne'}
-                        onChange={(e) =>
-                          setSigDrafts((prev) => ({ ...prev, [cert.id]: e.target.value }))
-                        }
-                        aria-label={`Signature for ${cert.studentName}`}
-                        className="px-3 py-1.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs italic"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => {
-                          teacherSignCertificate({
-                            certId: cert.id,
-                            teacherId: 'usr-teacher-aris',
-                            teacherName: 'Dr. Aris Thorne',
-                            signatureText: sigDrafts[cert.id] || 'Dr. Aris Thorne',
-                          });
-                          setTeacherCerts(listAllCertificates());
-                          setToastMessage(`Signed & released certificate for ${cert.studentName}.`);
-                        }}
-                        className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold cursor-pointer"
-                      >
-                        Sign &amp; Release
-                      </button>
-                    </div>
-                  </div>
-                ))
+            {teacherCerts.filter(isCertificatePendingSignoff).length === 0 && (
+              <TeacherEmpty icon={Award} title="No certificates awaiting sign-off." action="Review learner activity" onAction={() => setActiveTab('activity')} />
             )}
+            {teacherCerts.filter(isCertificatePendingSignoff).map((cert) => (
+              <CertificateSignoffReview key={cert.id} certificate={cert} students={activeStudents} courses={playlists}
+                onSigned={() => {
+                  setTeacherCerts(listAllCertificates());
+                  setToastMessage('Certificate signed and released.');
+                }} />
+            ))}
           </div>
         )}
 
-        {/* TAB 6: Assignments Queue */}
-        {activeTab === 'assignments' && (() => {
-          void submissionVersion;
-          const allAsgns = listPracticalAssignments();
-          const scopedAsgnIds = selectedCourseId
-            ? new Set(allAsgns.filter((a) => String(a.courseId) === String(selectedCourseId)).map((a) => a.id))
-            : null;
-          const subs = listAssignmentSubmissions().filter(
-            (s) => !scopedAsgnIds || scopedAsgnIds.has(s.assignmentId)
-          );
-          return (
-            <div data-testid="teacher-assignments-queue" className="space-y-4">
-              {selectedCourse && (
-                <p className="text-[11px] font-bold text-indigo-600 dark:text-indigo-400">
-                  Scoped to {selectedCourse.title}
-                </p>
-              )}
-              {subs.length === 0 ? (
-                <p className="text-xs text-slate-500 dark:text-slate-400 py-6">
-                  No student assignment submissions yet. Add a Practical Assignment inside any Main Module Folder to get started.
-                </p>
-              ) : (
-                subs.map((sub) => {
-                  const asgn = allAsgns.find((a) => a.id === sub.assignmentId);
-                  const rubric = asgn?.rubric || [];
-                  const scores = rubricScoreDrafts[sub.id] || sub.scoresByCriterion || {};
-                  const liveEarned = rubric.reduce(
-                    (sum, c) => sum + Number(scores[c.id] ?? 0),
-                    0
-                  );
-                  const liveMax = rubric.reduce((sum, c) => sum + Number(c.maxPoints || 10), 0);
-                  const livePct = liveMax > 0 ? Math.round((liveEarned / liveMax) * 100) : 0;
+        {activeTab === 'assignments' && (
+          <>
+          {queueCourseId && <button type="button" onClick={() => openStudioView('courses')}
+            className="mb-4 inline-flex items-center gap-1.5 text-sm font-semibold text-indigo-700 dark:text-indigo-300">
+            <ArrowLeft className="h-4 w-4" aria-hidden="true" />Back to {selectedCourse?.title || 'course'}
+          </button>}
+          <TeacherAssignmentsQueue key={queueCourseId} initialCourseId={queueCourseId} courses={playlists} notify={(message) => {
+              setToastMessage(message);
+              setTimeout(() => setToastMessage((current) => current === message ? null : current), 4000);
+            }}
+            onCreate={(courseId) => {
+              const course = playlists.find((entry) => getEntityId(entry) === String(courseId)) || playlists[0];
+              if (course) setAssignmentModalTarget({ courseId: getEntityId(course), moduleId: null, moduleTitle: course.title });
+            }}
+            onEdit={(assignment) => setAssignmentModalTarget({
+              courseId: assignment.courseId, moduleId: assignment.moduleId,
+              moduleTitle: playlists.find((course) => getEntityId(course) === String(assignment.courseId))?.title,
+              assignment,
+            })} />
+          </>
+        )}
 
-                  return (
-                    <div
-                      key={sub.id}
-                      className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-3 text-xs"
-                    >
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div>
-                          <p className="font-bold text-slate-900 dark:text-slate-100">
-                            {sub.studentName} • {asgn?.title || 'Assignment'}
-                          </p>
-                          <p className="text-[11px] font-mono text-indigo-600 dark:text-indigo-400 break-all">
-                            {sub.content || sub.fileName}
-                          </p>
-                          {(sub.fileDataOrUrl && (sub.fileDataOrUrl.startsWith('data:') || sub.fileDataOrUrl.startsWith('http'))) && (
-                            <a
-                              href={sub.fileDataOrUrl}
-                              download={sub.fileName || 'submission'}
-                              target="_blank"
-                              rel="noreferrer"
-                              className="inline-block mt-1 text-[11px] font-bold text-emerald-600 dark:text-emerald-400 underline"
-                            >
-                              Download Submission ({sub.fileName || 'File'})
-                            </a>
-                          )}
-                        </div>
-                        <div className="flex items-center gap-2">
-                          <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-indigo-500/10 text-indigo-600 dark:text-indigo-300">
-                            {sub.status === 'graded' ? `Graded (${sub.scorePct ?? sub.score ?? 0}%)` : 'Submitted'}
-                          </span>
-                          <span className="font-mono font-bold text-emerald-600 dark:text-emerald-400">
-                            Live Total: {liveEarned}/{liveMax} ({livePct}%)
-                          </span>
-                        </div>
-                      </div>
+        {activeTab === 'radar' && <AssessmentActivityReview cohort students={activeStudents} courses={playlists}
+          enrollments={assignments} initialCourse={selectedCourseId || ''} />}
 
-                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                        {rubric.map((crit) => (
-                          <div key={crit.id} className="p-2.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-1">
-                            <p className="font-semibold truncate">{crit.criterion}</p>
-                            <div className="flex items-center gap-1">
-                              <input
-                                type="number"
-                                min={0}
-                                max={crit.maxPoints}
-                                value={scores[crit.id] ?? ''}
-                                onChange={(e) =>
-                                  setRubricScoreDrafts((prev) => ({
-                                    ...prev,
-                                    [sub.id]: {
-                                      ...(prev[sub.id] || {}),
-                                      [crit.id]: Number(e.target.value || 0),
-                                    },
-                                  }))
-                                }
-                                placeholder="0"
-                                className="w-16 px-2 py-1 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 font-mono text-center"
-                              />
-                              <span className="text-slate-400">/ {crit.maxPoints}</span>
-                            </div>
-                          </div>
-                        ))}
-                      </div>
-
-                      <div className="flex flex-col sm:flex-row gap-2">
-                        <input
-                          type="number"
-                          min={0}
-                          max={100}
-                          placeholder="Score %"
-                          value={directScoreDrafts[sub.id] ?? ''}
-                          onChange={(e) =>
-                            setDirectScoreDrafts((prev) => ({ ...prev, [sub.id]: e.target.value }))
-                          }
-                          className="w-24 px-2.5 py-1.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 font-mono"
-                        />
-                        <input
-                          type="text"
-                          value={rubricFeedbackDrafts[sub.id] ?? sub.feedback ?? ''}
-                          onChange={(e) =>
-                            setRubricFeedbackDrafts((prev) => ({ ...prev, [sub.id]: e.target.value }))
-                          }
-                          placeholder="Instructor feedback..."
-                          className="flex-1 px-3 py-1.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700"
-                        />
-                        <button
-                          type="button"
-                          onClick={() => {
-                            const directRaw = directScoreDrafts[sub.id];
-                            const hasDirect = directRaw !== undefined && directRaw !== '';
-                            gradeAssignmentSubmission({
-                              submissionId: sub.id,
-                              scoresByCriterion: scores,
-                              score: hasDirect ? Number(directRaw) : null,
-                              feedback: rubricFeedbackDrafts[sub.id] ?? sub.feedback ?? '',
-                            });
-                            setSubmissionVersion((v) => v + 1);
-                            setToastMessage(`Graded ${sub.studentName}'s assignment (${hasDirect ? directRaw : livePct}%).`);
-                          }}
-                          className="px-4 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold cursor-pointer"
-                        >
-                          Save Grade
-                        </button>
-                      </div>
-                    </div>
-                  );
-                })
-              )}
-            </div>
-          );
-        })()}
-
-        {/* TAB 8: Learner Activity & Time-Spent Log */}
-        {activeTab === 'activity' && (() => {
-          const filteredLogs = listLearnerActivityLogs({
-            studentId: activityStudentFilter,
-            courseId: activityCourseFilter,
-            eventType: activityEventFilter,
-          });
-          const rollups = computeTimeSpentRollups({
-            studentId: activityStudentFilter,
-            courseId: activityCourseFilter,
-            modules: activityCourseFilter ? normalizeCourseModules(activityCourseFilter, playlistStore) : [],
-          });
-          const formatMins = (secs) => {
-            const m = Math.floor((secs || 0) / 60);
-            const s = (secs || 0) % 60;
-            return m > 0 ? `${m}m ${s}s` : `${s}s`;
-          };
-
-          return (
-            <div data-testid="teacher-activity-log-view" className="space-y-4">
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                <select
-                  aria-label="Filter activity by student"
-                  value={activityStudentFilter}
-                  onChange={(e) => setActivityStudentFilter(e.target.value)}
-                  className="px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs"
-                >
-                  <option value="">All Students</option>
-                  {activeStudents.map((stu) => (
-                    <option key={stu.id} value={stu.id}>
-                      {stu.name}
-                    </option>
-                  ))}
-                </select>
-                <select
-                  aria-label="Filter activity by course"
-                  value={activityCourseFilter}
-                  onChange={(e) => setActivityCourseFilter(e.target.value)}
-                  className="px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs"
-                >
-                  <option value="">All Courses</option>
-                  {playlists.map((pl) => {
-                    const pid = getEntityId(pl);
-                    return (
-                      <option key={pid} value={pid}>
-                        {pl.title}
-                      </option>
-                    );
-                  })}
-                </select>
-                <select
-                  aria-label="Filter activity by event type"
-                  value={activityEventFilter}
-                  onChange={(e) => setActivityEventFilter(e.target.value)}
-                  className="px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs"
-                >
-                  <option value="">All Event Types</option>
-                  <option value="video_watch">Video Watch</option>
-                  <option value="tab_switch">Tab Switch</option>
-                  <option value="quiz_submit">Quiz Submit</option>
-                  <option value="assignment_submit">Assignment Submit</option>
-                  <option value="pdf_read">PDF Read</option>
-                </select>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
-                <div className="p-3.5 rounded-2xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
-                  <p className="text-[11px] font-bold text-slate-500 uppercase">Total Active Time</p>
-                  <p className="text-lg font-black text-indigo-600 dark:text-indigo-400 font-mono">
-                    {formatMins(rollups.courseTotalSeconds)}
-                  </p>
-                </div>
-                <div className="p-3.5 rounded-2xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
-                  <p className="text-[11px] font-bold text-slate-500 uppercase">Tracked Events</p>
-                  <p className="text-lg font-black text-slate-900 dark:text-slate-100 font-mono">
-                    {filteredLogs.length}
-                  </p>
-                </div>
-                <div className="p-3.5 rounded-2xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
-                  <p className="text-[11px] font-bold text-slate-500 uppercase">Active Modules</p>
-                  <p className="text-lg font-black text-emerald-600 dark:text-emerald-400 font-mono">
-                    {Object.keys(rollups.byModule).length}
-                  </p>
-                </div>
-              </div>
-
-              {filteredLogs.length === 0 ? (
-                <p className="text-xs text-slate-500 dark:text-slate-400 py-6 text-center">
-                  No learner activity logs match the selected filters yet.
-                </p>
-              ) : (
-                <div className="space-y-2 max-h-[420px] overflow-y-auto">
-                  {filteredLogs.slice(0, 100).map((log) => (
-                    <div
-                      key={log.id}
-                      className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs"
-                    >
-                      <div className="space-y-0.5">
-                        <p className="font-bold text-slate-900 dark:text-slate-100">
-                          {log.student_id} • <span className="text-indigo-600 dark:text-indigo-400">{log.event_type}</span>
-                        </p>
-                        <p className="text-[11px] text-slate-500 dark:text-slate-400 font-mono">
-                          Course: {log.course_id || '—'} {log.lesson_id ? `• Lesson: ${log.lesson_id}` : ''}
-                        </p>
-                      </div>
-                      <div className="text-right">
-                        <p className="font-mono font-bold text-emerald-600 dark:text-emerald-400">
-                          +{formatMins(log.duration_seconds)}
-                        </p>
-                        <p className="text-[10px] text-slate-400">
-                          {new Date(log.created_at).toLocaleString()}
-                        </p>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-          );
-        })()}
-
-        {/* TAB 7: Cohort Radar */}
-        {activeTab === 'radar' && (() => {
-          const allAttempts = getCachedQuizAttempts();
-          const weakSpots = aggregateCohortWeakSpots({ attempts: allAttempts });
-          const inactiveStudents = detectInactiveStudents({
-            students: activeStudents,
-            attempts: allAttempts,
-          });
-
-          return (
-            <div data-testid="teacher-cohort-radar" className="grid grid-cols-1 lg:grid-cols-2 gap-5">
-              <div className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-3">
-                <h3 className="text-sm font-extrabold text-slate-900 dark:text-slate-100">
-                  Top 5 Confused Concepts
-                </h3>
-                {weakSpots.length === 0 ? (
-                  <p className="text-xs text-slate-500 dark:text-slate-400">
-                    No cohort confusion signals recorded yet.
-                  </p>
-                ) : (
-                  weakSpots.map((spot, idx) => (
-                    <div
-                      key={spot.concept}
-                      className="p-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3 text-xs"
-                    >
-                      <div className="min-w-0">
-                        <p className="font-bold text-slate-900 dark:text-slate-100 truncate">
-                          {idx + 1}. {spot.concept}
-                        </p>
-                        <p className="text-[11px] text-amber-600 dark:text-amber-400">
-                          Confusion: {spot.conceptualConfusion} • Rushed: {spot.rushedGuess}
-                        </p>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={async () => {
-                          await saveFlashcards([
-                            {
-                              topicTitle: spot.concept,
-                              front: `Core concept: ${spot.concept}`,
-                              back: spot.remediationHint || `Review ${spot.concept} principles and edge cases.`,
-                            },
-                          ]);
-                          setToastMessage(`Generated remedial flashcard for "${spot.concept}".`);
-                        }}
-                        className="px-2.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-[11px] font-bold shrink-0 cursor-pointer"
-                      >
-                        Remedial Card
-                      </button>
-                    </div>
-                  ))
-                )}
-              </div>
-
-              <div className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-3">
-                <h3 className="text-sm font-extrabold text-slate-900 dark:text-slate-100">
-                  Inactive Student Radar (&ge; 5 Days)
-                </h3>
-                {inactiveStudents.length === 0 ? (
-                  <p className="text-xs text-slate-500 dark:text-slate-400">
-                    All enrolled students have been active within the last 5 days.
-                  </p>
-                ) : (
-                  inactiveStudents.map((stu) => (
-                    <div
-                      key={stu.studentId}
-                      className="p-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3 text-xs"
-                    >
-                      <div>
-                        <p className="font-bold text-slate-900 dark:text-slate-100">{stu.name}</p>
-                        <p className="text-[11px] text-rose-500 font-semibold">
-                          Inactive for {stu.daysInactive} days
-                        </p>
-                      </div>
-                      <button
-                        type="button"
-                        disabled={nudgedIds.includes(stu.studentId)}
-                        onClick={async () => {
-                          await sendInactivityNudge({
-                            studentId: stu.studentId,
-                            studentName: stu.name,
-                            studentEmail: stu.email,
-                            courseTitle: playlists[0]?.title || 'your course',
-                          });
-                          setNudgedIds((prev) => [...prev, stu.studentId]);
-                          setToastMessage(`Sent inactivity nudge to ${stu.name}.`);
-                        }}
-                        className="px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-slate-950 font-bold cursor-pointer"
-                      >
-                        {nudgedIds.includes(stu.studentId) ? 'Nudge Sent' : 'Send Nudge'}
-                      </button>
-                    </div>
-                  ))
-                )}
-              </div>
-            </div>
-          );
-        })()}
+        {activeTab === 'activity' && <AssessmentActivityReview students={activeStudents} courses={playlists} />}
+          </div>}
+        </section>
       </div>
 
-      <AssignmentBuilderModal
-        isOpen={Boolean(assignmentModalTarget)}
+      {assignmentModalTarget && <AssignmentBuilderModal
+        isOpen
         onClose={() => setAssignmentModalTarget(null)}
         courseId={assignmentModalTarget?.courseId}
         moduleId={assignmentModalTarget?.moduleId}
         moduleTitle={assignmentModalTarget?.moduleTitle}
-        onCreated={(asgn) => {
-          setToastMessage(`Added practical assignment "${asgn.title}".`);
+        assignment={assignmentModalTarget.assignment}
+        onCreated={(asgn, synced) => {
+          setToastMessage(synced ? `Saved assignment "${asgn.title}".`
+            : `Saved "${asgn.title}" locally. Student sync is pending.`);
         }}
-      />
+      />}
 
       {/* Upload PDF / Notes Modal */}
       {uploadModalOpen && isTeacher && (
@@ -2132,7 +1760,7 @@ export default function TeacherStudio({
           data-testid="upload-pdf-modal"
           className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/75 backdrop-blur-xs"
         >
-          <div className="bg-white dark:bg-slate-900 rounded-3xl max-w-2xl w-full max-h-[90vh] overflow-y-auto p-6 border border-slate-200 dark:border-slate-800 shadow-2xl space-y-5">
+          <div className="bg-white dark:bg-slate-900 rounded-3xl max-w-2xl w-full max-h-[calc(100dvh-2rem)] overflow-y-auto p-6 border border-slate-200 dark:border-slate-800 shadow-2xl space-y-5">
             <div className="flex items-center justify-between pb-3 border-b border-slate-200 dark:border-slate-800">
               <div className="flex items-center space-x-3">
                 <UploadCloud className="w-5 h-5 text-indigo-600 dark:text-indigo-400" />
@@ -2596,6 +2224,7 @@ export default function TeacherStudio({
         course={drawerState.course}
         initialTab={drawerState.initialTab}
         existingAssignments={assignments}
+        assignedBy={teacherName}
         onAssignmentsChanged={refreshWorkspaceData}
       />
 
@@ -2611,22 +2240,33 @@ export default function TeacherStudio({
         onSaved={refreshWorkspaceData}
       />
 
+      {documentSyncWarning && (
+        <div role="alert" className="fixed inset-x-4 bottom-4 z-40 mx-auto flex max-w-xl flex-wrap items-center gap-2 rounded-xl border border-amber-300 bg-amber-50 p-3 text-sm text-amber-950 shadow-md">
+          <AlertTriangle className="h-4 w-4 shrink-0" aria-hidden="true" />
+          <span className="min-w-0 flex-1 break-words">Document deletion pending sync. {documentSyncWarning}</span>
+          <button type="button" disabled={retryingDocumentSync} onClick={retryDocumentSync} className="font-bold underline">
+            {retryingDocumentSync ? 'Retrying?' : 'Retry sync'}
+          </button>
+        </div>
+      )}
+
       {deleteTarget && isTeacher && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/65 backdrop-blur-xs">
-          <div className="bg-white dark:bg-slate-900 rounded-3xl max-w-md w-full p-6 border border-rose-200 dark:border-rose-800 shadow-2xl space-y-4">
+          <div role="dialog" aria-modal="true" aria-labelledby="delete-document-title" className="max-h-[calc(100dvh-2rem)] overflow-y-auto bg-white dark:bg-slate-900 rounded-3xl max-w-md w-full p-6 border border-rose-200 dark:border-rose-800 shadow-2xl space-y-4">
             <div className="flex items-center space-x-2.5 text-rose-600 dark:text-rose-400">
               <ShieldAlert className="w-5 h-5 shrink-0" />
-              <h3 className="font-extrabold text-base">Delete Uploaded PDF</h3>
+              <h3 id="delete-document-title" className="font-extrabold text-base">Delete uploaded document</h3>
             </div>
 
             <p className="text-xs sm:text-sm text-slate-700 dark:text-slate-300 leading-relaxed">
-              This will permanently remove <strong>{deleteTarget.title}</strong>, its PDF file, and all indexed study chunks and question bank items.
+              This will permanently remove <strong>{deleteTarget.title}</strong>, its stored file, indexed chunks, and linked question bank items. Any lesson that uses it stays in the course.
             </p>
 
             <label className="flex items-start space-x-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer bg-slate-50 dark:bg-slate-800/60 p-3 rounded-xl border border-slate-200 dark:border-slate-700">
               <input
                 type="checkbox"
                 checked={deleteConfirmChecked}
+                disabled={isDeleting}
                 onChange={(e) => setDeleteConfirmChecked(e.target.checked)}
                 className="mt-0.5 rounded accent-rose-600"
               />
@@ -2634,14 +2274,16 @@ export default function TeacherStudio({
             </label>
 
             <div>
-              <label className="block text-xs font-semibold text-slate-600 dark:text-slate-400 mb-1">
-                Type <span className="font-mono font-bold text-slate-900 dark:text-slate-100">{deleteTarget.title}</span> to confirm:
+              <label htmlFor="delete-document-confirm" className="block break-words text-xs font-semibold text-slate-600 dark:text-slate-400 mb-1">
+                Type <span className="font-mono font-bold text-slate-900 dark:text-slate-100">{confirmationLabel}</span> to confirm
               </label>
               <input
                 type="text"
+                id="delete-document-confirm"
+                disabled={isDeleting}
                 value={deleteConfirmText}
                 onChange={(e) => setDeleteConfirmText(e.target.value)}
-                placeholder={deleteTarget.title}
+                placeholder={confirmationLabel}
                 className="w-full px-3.5 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-rose-500"
               />
             </div>
@@ -2649,6 +2291,7 @@ export default function TeacherStudio({
             <div className="flex justify-end space-x-2 pt-2">
               <button
                 type="button"
+                disabled={isDeleting}
                 onClick={() => setDeleteTarget(null)}
                 className="px-4 py-2 rounded-xl text-xs font-semibold text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
               >
@@ -2656,11 +2299,7 @@ export default function TeacherStudio({
               </button>
               <button
                 type="button"
-                disabled={
-                  isDeleting ||
-                  !deleteConfirmChecked ||
-                  deleteConfirmText.trim() !== deleteTarget.title.trim()
-                }
+                disabled={isDeleting || !deleteConfirmChecked || !isDeleteTextMatch}
                 onClick={handleConfirmPermanentDelete}
                 className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold disabled:opacity-40 cursor-pointer"
               >
@@ -2671,6 +2310,27 @@ export default function TeacherStudio({
         </div>
       )}
 
+      {publishTarget && (
+        <PublishLessonDrawer
+          target={publishTarget}
+          store={playlistStore}
+          userRole={userRole}
+          onClose={() => setPublishTarget(null)}
+          onSaved={(saved, syncStatus) => {
+            setPublishTarget(null);
+            refreshWorkspaceData();
+            setToastMessage(`${syncStatus === 'synced' ? 'Published' : 'Saved locally'} "${saved.title}".`);
+            setTimeout(() => setToastMessage(null), 4000);
+          }}
+          onReference={publishTarget.type === 'document' ? (courseId) => {
+            setPublishTarget(null);
+            setUploadCourseId(courseId);
+            setUploadModuleId('');
+            setUploadLectureId('');
+            setUploadModalOpen(true);
+          } : undefined}
+        />
+      )}
       <EditLessonDrawer
         isOpen={editLessonDrawerState.isOpen}
         onClose={() => setEditLessonDrawerState((prev) => ({ ...prev, isOpen: false }))}
@@ -2682,9 +2342,9 @@ export default function TeacherStudio({
         lecture={editLessonDrawerState.lecture}
         initialVideoMode={editLessonDrawerState.initialVideoMode}
         userRole={userRole}
-        onSaved={(saved) => {
+        onSaved={(saved, syncStatus) => {
           refreshWorkspaceData();
-          setToastMessage(`Saved lesson "${saved?.title || 'Lesson'}".`);
+          setToastMessage(`${syncStatus === 'synced' ? 'Saved' : 'Saved locally'} "${saved.title}".`);
           setTimeout(() => setToastMessage(null), 4000);
         }}
         onOpenMcqStudio={(lec, draftTitle) => {

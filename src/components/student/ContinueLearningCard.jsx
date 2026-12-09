@@ -5,16 +5,34 @@ import { Play, FileCheck2, CheckCircle2, Clock, BookOpen } from 'lucide-react';
 export default function ContinueLearningCard({
   activeVideo = null,
   activeMaterial = null,
+  resumeTarget = null,
   passivePct = 0,
   activeMasteryPct = null,
   onResumeVideo,
   onLaunchQuiz,
   onStartFirstModule,
+  onOpenCertificate,
 }) {
   const safePassivePct = Math.min(100, Math.max(0, Number(passivePct ?? 0) || 0));
   const hasMasteryScore = activeMasteryPct !== null && activeMasteryPct !== undefined && !Number.isNaN(Number(activeMasteryPct));
   const safeMasteryPct = hasMasteryScore ? Math.min(100, Math.max(0, Number(activeMasteryPct))) : null;
   const masteryPassed = safeMasteryPct !== null && safeMasteryPct > 60;
+  const isAllCompleted = Boolean(resumeTarget?.allCompleted);
+  const displayTitle =
+    resumeTarget?.lesson?.title ||
+    activeVideo?.title ||
+    activeMaterial?.title ||
+    'Untitled Module';
+  const primaryLabel = isAllCompleted
+    ? 'Course Completed'
+    : resumeTarget?.ctaLabel || 'Resume Video';
+  const PrimaryIcon = isAllCompleted
+    ? CheckCircle2
+    : resumeTarget?.actionType === 'reading'
+    ? BookOpen
+    : resumeTarget?.actionType === 'quiz' || resumeTarget?.actionType === 'assignment'
+    ? FileCheck2
+    : Play;
 
   if (!activeVideo && !activeMaterial) {
     return (
@@ -53,7 +71,7 @@ export default function ContinueLearningCard({
             Continue Learning
           </span>
           <h2 className="text-lg sm:text-xl font-extrabold text-slate-900 dark:text-slate-100 tracking-tight">
-            {activeVideo?.title || activeMaterial?.title || 'Untitled Module'}
+            {displayTitle}
           </h2>
           <p className="text-xs text-slate-600 dark:text-slate-400">
             {activeVideo?.instructor || activeMaterial?.subject || 'Course Curriculum'}
@@ -116,11 +134,15 @@ export default function ContinueLearningCard({
       <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3">
         <button
           type="button"
-          onClick={() => onResumeVideo?.()}
-          className="flex-1 inline-flex items-center justify-center space-x-2 px-5 py-3 rounded-2xl bg-indigo-600 hover:bg-indigo-500 dark:bg-indigo-500 dark:hover:bg-indigo-600 text-white font-bold text-xs sm:text-sm transition-colors cursor-pointer"
+          onClick={() => (isAllCompleted && onOpenCertificate ? onOpenCertificate() : onResumeVideo?.())}
+          className={`flex-1 inline-flex items-center justify-center space-x-2 px-5 py-3 rounded-2xl text-white font-bold text-xs sm:text-sm transition-colors cursor-pointer ${
+            isAllCompleted
+              ? 'bg-emerald-600 hover:bg-emerald-500'
+              : 'bg-indigo-600 hover:bg-indigo-500 dark:bg-indigo-500 dark:hover:bg-indigo-600'
+          }`}
         >
-          <Play className="w-4 h-4 fill-white" />
-          <span>Resume Video</span>
+          <PrimaryIcon className="w-4 h-4" />
+          <span>{primaryLabel}</span>
         </button>
 
         <button

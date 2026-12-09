@@ -799,8 +799,8 @@ export default function FloatingNotepad({
         ...(isDockedInline
           ? {}
           : {
-              left: `${position.x}px`,
-              top: `${position.y}px`,
+              left: `clamp(8px, ${position.x}px, max(8px, calc(100dvw - min(${panelSize.width}px, 90dvw) - 8px)))`,
+              top: `clamp(8px, ${position.y}px, max(8px, calc(100dvh - min(${panelSize.height}px, 82dvh) - 8px)))`,
               width: `${panelSize.width}px`,
               height: `${panelSize.height}px`,
               transformOrigin: computedTransformOrigin,
@@ -817,7 +817,7 @@ export default function FloatingNotepad({
       className={
         isDockedInline
           ? 'w-full h-[460px] rounded-3xl border flex flex-col overflow-hidden'
-          : 'fixed z-[70] min-w-[300px] min-h-[260px] max-w-[90vw] max-h-[82vh] rounded-2xl border flex flex-col overflow-hidden animate-in zoom-in-95 fade-in duration-200'
+          : 'fixed z-[70] max-w-[90dvw] max-h-[82dvh] rounded-2xl border flex flex-col overflow-hidden animate-in zoom-in-95 fade-in duration-200'
       }
     >
       {/* Header / Drag Handle */}

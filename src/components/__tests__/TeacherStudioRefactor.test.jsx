@@ -28,7 +28,7 @@ describe('Unified TeacherStudio Refactor & Drawers', () => {
     render(<TeacherStudio userRole="teacher" />);
 
     await waitFor(() => {
-      expect(screen.getByText('Course & Material Manager')).toBeInTheDocument();
+      expect(screen.getByRole('heading', { name: 'Courses' })).toBeInTheDocument();
     });
 
     // Purged dummy / redundant sections
@@ -39,10 +39,9 @@ describe('Unified TeacherStudio Refactor & Drawers', () => {
     expect(screen.queryByText(/Maya Patel/i)).not.toBeInTheDocument();
     expect(screen.queryByText(/Liam Chen/i)).not.toBeInTheDocument();
 
-    // Upload dropzone is hidden until "+ Upload PDF / Notes" is clicked
-    expect(screen.queryByTestId('upload-pdf-modal')).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: /\+ Upload PDF \/ Notes/i }));
-    expect(screen.getByTestId('upload-pdf-modal')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Materials' }));
+    expect(screen.getByRole('heading', { name: 'Materials' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Uploaded PDFs/i })).toBeInTheDocument();
   });
 
   it('shows newly approved active students in CourseManagementDrawer and keeps Completion Analysis strictly read-only', async () => {
@@ -60,6 +59,7 @@ describe('Unified TeacherStudio Refactor & Drawers', () => {
     });
 
     fireEvent.click(screen.getAllByRole('button', { name: /Manage Course/i })[0]);
+    fireEvent.click(screen.getByRole('button', { name: 'Students', exact: true }));
 
     await waitFor(() => {
       expect(screen.getAllByRole('button', { name: /Manage Students/i }).length).toBeGreaterThanOrEqual(1);
@@ -69,7 +69,7 @@ describe('Unified TeacherStudio Refactor & Drawers', () => {
 
     await waitFor(() => {
       expect(screen.getByTestId('course-management-drawer')).toBeInTheDocument();
-      expect(screen.getByText('Bhanadithya')).toBeInTheDocument();
+      expect(screen.getAllByText('Bhanadithya').length).toBeGreaterThan(0);
     });
 
     // Switch to Student Completion Analysis tab (100% read-only)
@@ -110,6 +110,7 @@ describe('Unified TeacherStudio Refactor & Drawers', () => {
     render(<TeacherStudio userRole="teacher" />);
 
     // Switch to Published Quiz Banks tab
+    fireEvent.click(screen.getByRole('button', { name: 'Materials' }));
     const quizTab = await screen.findByRole('button', { name: /Published Quiz Banks/i });
     fireEvent.click(quizTab);
 
