@@ -31,7 +31,8 @@ test('staff-confirmed enrollment authorizes the matching Drive lesson and remova
       findOne: async ({ _id, students }) => rosters.get(_id)?.includes(students) ? { _id } : null,
       updateOne: async ({ _id }, change) => {
         if (change.$set) rosters.set(_id, change.$set.students);
-        else if (change.$pull) rosters.set(_id, rosters.get(_id).filter((student) => student !== change.$pull.students));
+        else if (change.$addToSet) rosters.set(_id, [...new Set([...(rosters.get(_id) || []), ...change.$addToSet.students.$each])]);
+        else if (change.$pull) rosters.set(_id, rosters.get(_id).filter((student) => !change.$pull.students.$in.includes(student)));
       },
     },
   })[name] };

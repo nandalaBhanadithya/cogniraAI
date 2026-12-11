@@ -27,15 +27,11 @@ import {
   saveCourseBrandingConfig,
   resizeBrandLogoImage,
   normalizeBrandingConfig,
+  stripLeadingNumericPrefix,
 } from '../services/playlistClient';
 
 function resolveLessonIndexCode(lecture, modIndex, lecIndex) {
-  const modNum = String(lecture?.moduleNumber || lecture?.modNumber || modIndex + 1).trim();
-  const explicitCode = String(lecture?.code || '').trim();
-  if (/^\d+\.\d+$/.test(explicitCode) && explicitCode.startsWith(`${modNum}.`)) {
-    return explicitCode;
-  }
-  return `${modNum}.${lecIndex + 1}`;
+  return `${modIndex + 1}.${lecIndex + 1}`;
 }
 
 export default function CourseStructureTree({
@@ -437,7 +433,7 @@ export default function CourseStructureTree({
         <div className="space-y-4">
           {modules.map((mod, modIdx) => {
             const lectures = Array.isArray(mod.lectures) ? mod.lectures : [];
-            const displayModNum = String(mod.number || modIdx + 1);
+            const displayModNum = String(modIdx + 1);
             return (
               <div
                 key={mod.id}

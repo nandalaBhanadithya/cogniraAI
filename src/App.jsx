@@ -11,6 +11,8 @@ import { PaperCrushProvider } from './components/PaperCrushProvider';
 import {
   getCurrentSession,
   getStoredToken,
+  refreshCurrentAccount,
+  storeSessionToken,
   signOut as authSignOut,
   touchLastActive,
   checkInactivityExpired,
@@ -50,14 +52,22 @@ import {
   deleteNotifications,
 } from './services/assignmentService';
 import { LEARNING_REVIEW_CHANGED } from './services/learningReviewService';
-import { getBroadcastBanner } from './services/governanceService';
+import {
+  BROADCASTS_CHANGED,
+  dismissBroadcastBanner,
+  getBroadcastBanner,
+  hydrateBroadcastsFromCloud,
+  listBroadcastNotificationsForUser,
+} from './services/governanceService';
 import { initOfflineSyncListeners } from './services/offlineSyncQueue';
+import { syncSupportThreads } from './services/supportService';
 
 export default function App() {
   // Strict RBAC Session & URL Route State
   const [token, setToken] = useState(() => getStoredToken());
   const [session, setSession] = useState(() => getCurrentSession());
   const [sessionExpiredMessage, setSessionExpiredMessage] = useState('');
+  const [accountSyncWarning, setAccountSyncWarning] = useState('');
   const [currentPath, setCurrentPath] = useState(() =>
     typeof window !== 'undefined' ? window.location.pathname || '/' : '/'
   );
@@ -73,6 +83,36 @@ export default function App() {
   useEffect(() => {
     return initOfflineSyncListeners();
   }, []);
+
+  useEffect(() => {
+    if (!token) return;
+    let active = true;
+    const refresh = async () => {
+      const result = await refreshCurrentAccount();
+      if (!active || getStoredToken() !== token) return;
+      if (result?.invalidSession) {
+        authSignOut();
+        setToken('');
+        setSession(null);
+        setSessionExpiredMessage(result.error);
+        navigate('/');
+        return;
+      }
+      if (result?.user) setSession((current) => ({ ...current, ...result.user, sub: result.user.id }));
+      if (result?.token && result.token !== token) {
+        storeSessionToken(result.token);
+        setToken(result.token);
+      }
+      const local = ['localhost', '127.0.0.1', '[::1]'].includes(window.location.hostname);
+      setAccountSyncWarning(!result?.ok && (!local || result?.error)
+        ? result?.error || 'Account sync is unavailable. Your current session is still active.'
+        : '');
+      void syncSupportThreads();
+    };
+    void refresh();
+    window.addEventListener('online', refresh);
+    return () => { active = false; window.removeEventListener('online', refresh); };
+  }, [token, navigate]);
 
   // Usage-based auto-logout (60h inactivity) & throttled activity tracking
   useEffect(() => {
@@ -156,7 +196,9 @@ export default function App() {
   const [selectedCourseId, setSelectedCourseId] = useState('');
   const [theaterPlaylistId, setTheaterPlaylistId] = useState(null);
   const [theaterLaunchOptions, setTheaterLaunchOptions] = useState(null);
+  const [workspaceHeaderHeight, setWorkspaceHeaderHeight] = useState(57);
   const [serverNotifications, setServerNotifications] = useState([]);
+  const [broadcastTick, setBroadcastTick] = useState(0);
   const [requestedView, setRequestedView] = useState(null);
   const [navToast, setNavToast] = useState('');
 
@@ -207,9 +249,14 @@ export default function App() {
       })
       .catch(() => {});
 
+    hydrateBroadcastsFromCloud(session.sub).catch(() => {});
+    const onBroadcastUpdate = () => setBroadcastTick((t) => t + 1);
+    window.addEventListener(BROADCASTS_CHANGED, onBroadcastUpdate);
+
     return () => {
       active = false;
       window.removeEventListener('cognira-playlist-updated', refreshEnrolledCourses);
+      window.removeEventListener(BROADCASTS_CHANGED, onBroadcastUpdate);
     };
   }, [session?.sub, session?.role]);
 
@@ -272,6 +319,20 @@ export default function App() {
   };
 
   const handleSelectNotification = (item) => {
+    if (item?.type === 'broadcast' || item?.broadcastId) {
+      if (session?.role === 'teacher') {
+        navigate('/teacher');
+        setRequestedView({ tab: 'broadcasts', nonce: Date.now() });
+        setNavToast('Opened Broadcast Messages.');
+        return;
+      }
+      if (session?.role === 'student') {
+        navigate('/student');
+        setRequestedView({ tab: 'broadcasts', nonce: Date.now() });
+        setNavToast('Opened Broadcast Messages.');
+        return;
+      }
+    }
     const target = item?.target;
     if (session?.role === 'teacher') {
       navigate('/teacher');
@@ -480,6 +541,7 @@ export default function App() {
       <AuthGateway
         onAuthSuccess={handleAuthSuccess}
         sessionExpiredMessage={sessionExpiredMessage}
+        onClearSessionMessage={() => setSessionExpiredMessage('')}
       />
     );
   }
@@ -522,6 +584,7 @@ export default function App() {
       {/* Global Unified Top Bar with Locked User Role & Sign Out */}
       {!isExamActive && (
         <Navbar
+          onHeightChange={activeRole === 'student' ? setWorkspaceHeaderHeight : undefined}
           currentRole={activeRole}
           user={session}
           onSignOut={handleSignOut}
@@ -543,7 +606,12 @@ export default function App() {
           streakConsistency={studentProgress?.consistency30dPct}
           theme={theme}
           onToggleTheme={toggleTheme}
-          serverNotifications={serverNotifications}
+          serverNotifications={(() => {
+            void broadcastTick;
+            const bcNotifs = listBroadcastNotificationsForUser(session?.sub);
+            const seen = new Set(serverNotifications.map((n) => n.id));
+            return [...serverNotifications, ...bcNotifs.filter((n) => !seen.has(n.id))];
+          })()}
           onMarkNotificationsRead={(notifId) => {
             if (!session?.sub) return;
             markNotificationsRead(session.sub, session.role, notifId);
@@ -582,8 +650,12 @@ export default function App() {
 
       {/* Main workspace */}
       <main className="w-full min-w-0 flex-1">
+        {accountSyncWarning && <p role="status" className="mx-4 mt-3 rounded-xl bg-amber-50 p-3 text-sm text-amber-900 dark:bg-amber-950 dark:text-amber-200">
+          {accountSyncWarning}
+        </p>}
         {(() => {
-          const banner = getBroadcastBanner();
+          void broadcastTick;
+          const banner = getBroadcastBanner(session?.sub);
           if (!banner?.active || !banner?.message) return null;
           const toneCls =
             banner.tone === 'warning'
@@ -592,8 +664,26 @@ export default function App() {
               ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-800 dark:text-emerald-200'
               : 'bg-indigo-500/15 border-indigo-500/30 text-indigo-800 dark:text-indigo-200';
           return (
-            <div role="status" className={`w-full border-b px-4 py-2 text-center text-xs font-semibold ${toneCls}`}>
-              {banner.message}
+            <div
+              role="status"
+              data-testid="top-broadcast-banner"
+              className={`w-full border-b px-4 py-2 text-xs font-semibold flex items-center justify-center gap-3 ${toneCls}`}
+            >
+              <span className="text-center">{banner.message}</span>
+              <button
+                type="button"
+                data-testid="dismiss-broadcast-banner"
+                aria-label="Dismiss broadcast banner"
+                onClick={() => {
+                  dismissBroadcastBanner(banner.id, session?.sub);
+                  setBroadcastTick((t) => t + 1);
+                  setNavToast('Broadcast dismissed and saved in Notifications.');
+                  setTimeout(() => setNavToast(null), 3500);
+                }}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg border border-current/25 hover:bg-black/5 dark:hover:bg-white/10 text-[11px] font-bold cursor-pointer shrink-0"
+              >
+                <span>Dismiss</span>
+              </button>
             </div>
           );
         })()}
@@ -610,6 +700,7 @@ export default function App() {
         {isStudentRoute && (
           <ProtectedRoute allowedRoles={['student']} token={token} onRedirect={navigate}>
             <StudentWorkspace
+              headerHeight={workspaceHeaderHeight}
               activeVideo={activeVideo}
               allVideos={videos}
               onSelectVideo={handleSelectVideo}
@@ -628,6 +719,7 @@ export default function App() {
               studentName={session.name}
               studentEmail={session.email}
               requestedView={requestedView}
+              unreadAnnouncements={listBroadcastNotificationsForUser(session.sub).filter((item) => !item.read).length}
               onLaunchTheater={(plId, launchOpts = null) => {
                 if (plId) {
                   setTheaterPlaylistId(plId);

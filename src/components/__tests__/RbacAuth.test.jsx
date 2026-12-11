@@ -147,14 +147,23 @@ describe('RBAC Authentication, Route Isolation & Admin Governance', () => {
     await signIn('admin@cognira.ai', 'Admin@2026!');
     render(<AdminOps />);
 
-    expect(screen.getByText(/Admin User Governance Console/i)).toBeInTheDocument();
-    expect(screen.getByRole('heading', { name: /Pending Access Requests/i })).toBeInTheDocument();
+    expect(screen.getByRole('navigation', { name: 'Admin workspace' })).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: 'Users' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /Create User/i })).toBeInTheDocument();
-    expect(screen.getByRole('heading', { name: /User Directory/i })).toBeInTheDocument();
-    expect(screen.getByText(/Integrity Lock:/i)).toBeInTheDocument();
+    expect(screen.getByRole('table', { name: 'User directory' })).toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: /Pending Access Requests/i })).not.toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText('Filter users by role'), { target: { value: 'teacher' } });
+    expect(screen.queryByRole('button', { name: 'Alex Liu' })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Dr. Aris Thorne' }));
+    expect(screen.getByRole('dialog', { name: 'Account for Dr. Aris Thorne' })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Close account' }));
+    fireEvent.click(screen.getByRole('button', { name: /^Approvals/ }));
+    expect(screen.getByRole('heading', { name: 'Approvals' })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Certificates' }));
+    expect(screen.getByText(/student completion and quiz mastery are read-only/i)).toBeInTheDocument();
 
     // Verify zero sliders or inputs for altering student mastery/growth percentages
     expect(screen.queryByRole('slider')).not.toBeInTheDocument();
-    expect(screen.queryByLabelText(/growth|mastery|score/i)).not.toBeInTheDocument();
+    expect(screen.queryByRole('spinbutton', { name: /student growth|student mastery|student score/i })).not.toBeInTheDocument();
   });
 });

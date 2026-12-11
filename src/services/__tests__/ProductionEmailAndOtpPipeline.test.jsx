@@ -102,10 +102,12 @@ describe('Production Email Relay, Cryptographic Passwords & Batch Onboarding', (
       name: 'Delete Test User', email: 'delete@example.test', emailCredentials: false,
     });
     render(<AdminOps />);
-    fireEvent.click(screen.getByRole('button', { name: 'Delete Delete Test User' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Actions for Delete Test User' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Delete' }));
     fireEvent.click(screen.getByRole('button', { name: 'Cancel', exact: true }));
     expect(deletedIds).toHaveLength(0);
-    fireEvent.click(screen.getByRole('button', { name: 'Delete Delete Test User' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Actions for Delete Test User' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Delete' }));
     fireEvent.click(screen.getByRole('button', { name: 'Delete Account' }));
     expect(await screen.findByText('Database unavailable.')).toBeInTheDocument();
     expect(screen.getByText('delete@example.test', { exact: true })).toBeInTheDocument();
@@ -227,6 +229,7 @@ describe('Production Email Relay, Cryptographic Passwords & Batch Onboarding', (
       'User Four,u4@cognira.ai,teacher,CS101',
     ].join('\n');
 
+    fireEvent.click(screen.getByRole('button', { name: 'Import Users' }));
     const fileInput = document.querySelector('input[type="file"][accept=".csv,.xlsx"]');
     const file = new File([csv], 'roster.csv', { type: 'text/csv' });
     Object.defineProperty(file, 'text', { value: async () => csv });

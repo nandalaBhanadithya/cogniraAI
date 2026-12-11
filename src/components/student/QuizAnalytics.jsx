@@ -238,7 +238,7 @@ export default function QuizAnalytics({
         {filterBar}
         <BrainCircuit className="w-8 h-8 text-indigo-500 mx-auto" />
         <h2 className="text-base font-extrabold text-slate-900 dark:text-slate-100">
-          Quiz Analytics
+          Quiz Results
         </h2>
         <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 max-w-md mx-auto">
           No quiz attempts recorded for this course yet. Complete a topic quiz to unlock performance analytics.
@@ -350,6 +350,72 @@ export default function QuizAnalytics({
         </div>
       </div>
 
+      {/* 3. Topics to Review (Clean Cards — Zero PDF Clutter) */}
+      <div className="bg-white dark:bg-slate-900 rounded-3xl p-6 border border-slate-200 dark:border-slate-800 space-y-4">
+        <div className="flex items-center justify-between">
+          <h3 className="text-sm sm:text-base font-extrabold text-slate-900 dark:text-slate-100">
+            Topics to Review ({metrics.focusRegions.length})
+          </h3>
+          <span className="text-xs text-slate-500 dark:text-slate-400">
+            Sorted by weakest accuracy & highest confusion
+          </span>
+        </div>
+
+        {metrics.focusRegions.length === 0 ? (
+          <p className="text-xs text-emerald-600 dark:text-emerald-400 font-semibold">
+            No weak focus regions detected across your recent attempts.
+          </p>
+        ) : (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            {metrics.focusRegions.map((reg, idx) => (
+              <div
+                key={idx}
+                data-testid={`focus-region-card-${idx}`}
+                className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-950/70 border border-slate-200 dark:border-slate-800 flex flex-col justify-between gap-3"
+              >
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <h4 className="text-sm font-bold text-slate-900 dark:text-slate-100 truncate">
+                      {reg.title}
+                    </h4>
+                    <span
+                      className={`text-[10px] font-bold px-2.5 py-0.5 rounded-full shrink-0 ${
+                        reg.priority === 'High Priority'
+                          ? 'bg-rose-500/15 text-rose-600 dark:text-rose-400'
+                          : 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
+                      }`}
+                    >
+                      {reg.priority} • {reg.accuracyPct}%
+                    </span>
+                  </div>
+                  <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+                    {reg.takeaway}
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => onPracticeDrill?.(reg.title)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold cursor-pointer"
+                  >
+                    <Play className="w-3 h-3" />
+                    <span>Practice 6-Q Drill</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onReviewFlashcards?.(reg.title)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 text-xs font-bold cursor-pointer"
+                  >
+                    <BookOpen className="w-3 h-3 text-emerald-500" />
+                    <span>Review Flashcards</span>
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
       {/* 2. Interactive Charts Row */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
         {/* Left (7 cols): Previous Performance Progression Graph */}
@@ -580,72 +646,6 @@ export default function QuizAnalytics({
         </div>
       </div>
 
-      {/* 3. Actionable Focus Regions (Clean Cards — Zero PDF Clutter) */}
-      <div className="bg-white dark:bg-slate-900 rounded-3xl p-6 border border-slate-200 dark:border-slate-800 space-y-4">
-        <div className="flex items-center justify-between">
-          <h3 className="text-sm sm:text-base font-extrabold text-slate-900 dark:text-slate-100">
-            Actionable Focus Regions ({metrics.focusRegions.length})
-          </h3>
-          <span className="text-xs text-slate-500 dark:text-slate-400">
-            Sorted by weakest accuracy & highest confusion
-          </span>
-        </div>
-
-        {metrics.focusRegions.length === 0 ? (
-          <p className="text-xs text-emerald-600 dark:text-emerald-400 font-semibold">
-            No weak focus regions detected across your recent attempts.
-          </p>
-        ) : (
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            {metrics.focusRegions.map((reg, idx) => (
-              <div
-                key={idx}
-                data-testid={`focus-region-card-${idx}`}
-                className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-950/70 border border-slate-200 dark:border-slate-800 flex flex-col justify-between gap-3"
-              >
-                <div className="space-y-1.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <h4 className="text-sm font-bold text-slate-900 dark:text-slate-100 truncate">
-                      {reg.title}
-                    </h4>
-                    <span
-                      className={`text-[10px] font-bold px-2.5 py-0.5 rounded-full shrink-0 ${
-                        reg.priority === 'High Priority'
-                          ? 'bg-rose-500/15 text-rose-600 dark:text-rose-400'
-                          : 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
-                      }`}
-                    >
-                      {reg.priority} • {reg.accuracyPct}%
-                    </span>
-                  </div>
-                  <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
-                    {reg.takeaway}
-                  </p>
-                </div>
-
-                <div className="flex flex-wrap items-center gap-2 pt-1">
-                  <button
-                    type="button"
-                    onClick={() => onPracticeDrill?.(reg.title)}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold cursor-pointer"
-                  >
-                    <Play className="w-3 h-3" />
-                    <span>Practice 6-Q Drill</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => onReviewFlashcards?.(reg.title)}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 text-xs font-bold cursor-pointer"
-                  >
-                    <BookOpen className="w-3 h-3 text-emerald-500" />
-                    <span>Review Flashcards</span>
-                  </button>
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
-      </div>
     </div>
   );
 }

@@ -59,7 +59,7 @@ function filterNotificationsForUser(list, userId, roleKey) {
   return list.filter((n) => {
     if (!n) return false;
     const nRole = n.targetRole || n.role;
-    if (nRole && nRole !== roleKey) return false;
+    if (nRole && nRole !== 'all' && nRole !== roleKey) return false;
     if (!nRole && roleKey !== 'student') return false;
     const recip = n.recipientId || n.studentId;
     if (userId && recip && recip !== userId) return false;
@@ -69,6 +69,7 @@ function filterNotificationsForUser(list, userId, roleKey) {
 
 export default function Navbar({
   currentRole = 'student',
+  onHeightChange,
   onSignOut,
   notepadOpen = false,
   notepadOriginId = null,
@@ -274,10 +275,22 @@ export default function Navbar({
     };
   }, [showGlobalSearch]);
 
+  const headerRef = useRef(null);
+  useEffect(() => {
+    const header = headerRef.current;
+    if (!header || !onHeightChange) return undefined;
+    const measure = () => onHeightChange(header.offsetHeight);
+    measure();
+    if (typeof ResizeObserver === 'undefined') return undefined;
+    const observer = new ResizeObserver(measure);
+    observer.observe(header);
+    return () => observer.disconnect();
+  }, [onHeightChange, mobileSearchOpen]);
+
   const safeCourses = Array.isArray(courseOptions) ? courseOptions.filter(Boolean) : [];
 
   return (
-    <header className="sticky top-0 z-40 shrink-0 bg-white/95 dark:bg-[#090d16]/95 backdrop-blur-md border-b border-slate-200 dark:border-slate-800/80 text-slate-900 dark:text-slate-100 transition-colors">
+    <header ref={headerRef} className="sticky top-0 z-40 shrink-0 bg-white/95 dark:bg-[#090d16]/95 backdrop-blur-md border-b border-slate-200 dark:border-slate-800/80 text-slate-900 dark:text-slate-100 transition-colors">
       <div className="max-w-7xl mx-auto px-2 sm:px-6">
         <div className="flex items-center justify-between h-14 gap-1.5 sm:gap-3">
           {/* Left: Brand Mark + Course Context Switcher */}

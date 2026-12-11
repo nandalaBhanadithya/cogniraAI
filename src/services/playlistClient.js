@@ -1,4 +1,6 @@
-import { documentIds, stripDocumentReferences } from '../utils/documentReferences.js';
+import { buildSemanticChunks } from './documentExtractor';
+import { lessonChunkRows, normalizeDocumentChunk, documentCourseId } from '../utils/documentChunks';
+import { documentIds, lessonDocumentRecords, stripDocumentReferences } from '../utils/documentReferences.js';
 import { LEARNING_REVIEW_CHANGED, queueLearningActivitySync } from './learningReviewService.js';
 import { getStoredToken } from './authService.js';
 // src/services/playlistClient.js
@@ -14,6 +16,7 @@ import {
   deleteDocumentCascade,
   getDeletedDocumentIds,
   applySyncedDocumentDeletions,
+  idbGetPdfVault,
   getCachedMaterials,
   saveFlashcards,
   buildTopicWiseFlashcardsFromQuestions,
@@ -21,6 +24,7 @@ import {
 
 export { getStudentAliasIds };
 
+let playlistSnapshot = null;
 const PLAYLIST_STORAGE_KEY = 'cogniraai_playlists_v1';
 const DB_FALLBACK_STORAGE_KEY = 'cogniraai_db_fallback_v2';
 
@@ -325,14 +329,8 @@ function readUnfilteredPlaylistStore() {
       return seeded;
     }
     const parsed = JSON.parse(raw);
-    if (
-      inMemoryPlaylistStore &&
-      Array.isArray(inMemoryPlaylistStore.items) &&
-      Array.isArray(parsed?.items) &&
-      inMemoryPlaylistStore.items.length === parsed.items.length
-    ) {
-      return inMemoryPlaylistStore;
-    }
+    if (inMemoryPlaylistStore && raw === playlistSnapshot) return inMemoryPlaylistStore;
+    playlistSnapshot = raw;
     inMemoryPlaylistStore = parsed;
     return parsed;
   } catch {
@@ -357,6 +355,7 @@ function writePlaylistStore(store, { emitEvent = true } = {}) {
   if (!saved && payload === serialized) {
     safeSetStorage(PLAYLIST_STORAGE_KEY, JSON.stringify(stripOversizedDataUrls(store)));
   }
+  playlistSnapshot = safeGetStorage(PLAYLIST_STORAGE_KEY);
   if (emitEvent && typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
     window.dispatchEvent(new CustomEvent('cognira-playlist-updated'));
   }
@@ -422,7 +421,7 @@ function mergeRecordsById(localList = [], remoteList = [], keyFn) {
   return Array.from(byKey.values());
 }
 
-function mergeRemoteStoreIntoLocal(remoteData) {
+function mergeRemoteStoreIntoLocal(remoteData, studentId) {
   if (!remoteData) return readPlaylistStore();
   const local = readPlaylistStore();
   const byId = (r) => String(r?.id || r?._id || '');
@@ -441,7 +440,9 @@ function mergeRemoteStoreIntoLocal(remoteData) {
     modules: mergeRecordsById(local.modules, remoteData.modules, byId),
     items: mergeRecordsById(local.items, remoteData.items, byId),
     itemChunks: mergeRecordsById(local.itemChunks, remoteData.itemChunks, byChunk),
-    assignments: mergeRecordsById(local.assignments, remoteData.assignments, byAsg),
+    assignments: mergeRecordsById(studentId && Array.isArray(remoteData.assignments)
+      ? (local.assignments || []).filter((entry) => !getStudentAliasIds(studentId).has(String(entry.student_id || entry.studentId)))
+      : local.assignments, remoteData.assignments, byAsg),
   };
   writePlaylistStore(next, { emitEvent: false });
   return next;
@@ -451,11 +452,15 @@ const HYDRATE_TTL_MS = 30 * 1000;
 const playlistHydrateInFlight = new Map();
 const playlistHydrateCache = new Map();
 
-export async function hydratePlaylistsFromCloud(studentId = null, { force = false } = {}) {
+export async function hydratePlaylistsFromCloud(studentId = null, { force = false, requireRemote = false } = {}) {
   const cacheKey = String(studentId || '__all__');
   const cached = playlistHydrateCache.get(cacheKey);
   if (!force && cached && Date.now() - cached.ts < HYDRATE_TTL_MS) {
-    return readPlaylistStore();
+    const persisted = safeGetStorage(PLAYLIST_STORAGE_KEY);
+    if (persisted) {
+      const snapshot = readPlaylistStore();
+      if (snapshot.playlists?.length) return snapshot;
+    }
   }
   if (playlistHydrateInFlight.has(cacheKey)) {
     return playlistHydrateInFlight.get(cacheKey);
@@ -464,20 +469,22 @@ export async function hydratePlaylistsFromCloud(studentId = null, { force = fals
   const promise = (async () => {
     try {
       if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        if (requireRemote) throw new Error('Course sync is offline.');
         return readPlaylistStore();
       }
       const query = studentId ? `?student_id=${encodeURIComponent(studentId)}` : '';
-      const data = await apiFetch(`/api/playlists${query}`, { method: 'GET' });
+      const data = await apiFetch(`/api/playlists${query}`, { method: 'GET', headers: getStoredToken() ? { Authorization: `Bearer ${getStoredToken()}` } : {} });
       if (data?.configured && Array.isArray(data.playlists)) {
         applySyncedDocumentDeletions(data.deletedDocumentIds);
         playlistHydrateCache.set(cacheKey, { ts: Date.now() });
-        return mergeRemoteStoreIntoLocal(data);
+        return mergeRemoteStoreIntoLocal(data, studentId);
       }
-    } catch {
-      // ignore network errors
+    } catch (error) {
+      if (requireRemote) throw error;
     } finally {
       playlistHydrateInFlight.delete(cacheKey);
     }
+    if (requireRemote) throw new Error('Course sync is unavailable.');
     return readPlaylistStore();
   })();
 
@@ -729,13 +736,21 @@ export function gradeLessonQuiz({ mcqs = [], answers = {} }) {
 }
 
 export async function getDocumentChunks({ documentId, userRole = 'teacher' }) {
-  if (userRole !== 'teacher') {
+  if (!['teacher', 'admin'].includes(userRole)) {
     return { error: 'Forbidden: Teacher role required.', status: 403, chunks: [] };
+  }
+  const vault = await idbGetPdfVault(documentId);
+  if (vault?.pages?.length && (!vault.chunks?.length || vault.chunks.some((chunk) => !chunk.pageStart || chunk.pageEnd !== chunk.pageStart))) {
+    const rebuilt = buildSemanticChunks(vault.pages);
+    if (rebuilt.length) return { chunks: rebuilt.map((chunk, index) => normalizeDocumentChunk(chunk, index, {
+      _id: documentId + '_chunk_' + index, document_id: documentId, courseId: vault.courseId,
+      moduleId: vault.moduleId, lectureId: vault.lectureId,
+    })) };
   }
   try {
     const res = await fetch(`/api/documents/${encodeURIComponent(documentId)}/chunks`, {
       method: 'GET',
-      headers: { 'x-user-role': userRole },
+      headers: { 'x-user-role': userRole, ...(getStoredToken() ? { Authorization: 'Bearer ' + getStoredToken() } : {}) },
     });
     if (res.ok) {
       const data = await res.json();
@@ -753,27 +768,99 @@ export async function getDocumentChunks({ documentId, userRole = 'teacher' }) {
       const db = JSON.parse(raw);
       const storedChunks = (db.documentChunks || []).filter((c) => c.document_id === documentId);
       if (storedChunks.length > 0) {
-        return { chunks: storedChunks };
+        return { chunks: storedChunks.map(normalizeDocumentChunk).sort((a, b) => a.chunkIndex - b.chunkIndex) };
       }
-      const mat = (db.materials || []).find((m) => (m._id || m.id) === documentId);
-      if (mat?.topicIndex?.length > 0) {
-        return {
-          chunks: mat.topicIndex.map((sec, idx) => ({
-            _id: `${documentId}_chunk_${idx}`,
-            document_id: documentId,
-            chunk_index: idx,
-            page_number: idx + 1,
-            pageRef: sec.pageRef || `Page ${idx + 1}`,
-            text: `${sec.sectionTitle}\n${sec.highlightSnippet || ''}`,
-            preview: `${sec.sectionTitle}\n${sec.highlightSnippet || ''}`,
-          })),
-        };
-      }
+
     }
   } catch {
     // ignore
   }
   return { chunks: [] };
+}
+
+export function stripLeadingNumericPrefix(rawTitle = '') {
+  const s = String(rawTitle || '').trim();
+  if (!s) return '';
+  return s.replace(/^\d+(?:\.\d+)*\.?(?:\s*[-:•)]\s*|\s+)(?=[A-Za-z(])/, '').trim() || s;
+}
+
+export function reindexCourseModulesAndItems(store, courseId) {
+  if (!store || !courseId) return store;
+  const course = (store.playlists || []).find((p) => String(p.id || p._id) === String(courseId)) || null;
+  const courseIds = getCourseIdSet(course, courseId);
+
+  const courseModules = (store.modules || [])
+    .filter((m) => courseIds.has(String(m.playlistId || m.playlist_id || m.courseId || '')))
+    .sort((a, b) => Number(a.orderIndex ?? a.order_index ?? 0) - Number(b.orderIndex ?? b.order_index ?? 0));
+
+  const modMetaById = new Map();
+  courseModules.forEach((m, modIdx) => {
+    const mid = String(m.id || m._id);
+    const num = modIdx + 1;
+    modMetaById.set(mid, { num, orderIndex: num });
+  });
+
+  if (courseModules.length > 0) {
+    store.modules = (store.modules || []).map((m) => {
+      const mid = String(m.id || m._id);
+      const meta = modMetaById.get(mid);
+      if (!meta) return m;
+      return {
+        ...m,
+        number: String(meta.num),
+        orderIndex: meta.orderIndex,
+        title: stripLeadingNumericPrefix(m.title || 'Introduction') || 'Introduction',
+      };
+    });
+  }
+
+  const courseItems = (store.items || []).filter((it) =>
+    courseIds.has(String(it.playlist_id || it.playlistId || it.courseId || ''))
+  );
+  const byMod = new Map();
+  courseItems.forEach((it) => {
+    const mid = String(it.moduleId || it.module_id || '__default__');
+    if (!byMod.has(mid)) byMod.set(mid, []);
+    byMod.get(mid).push(it);
+  });
+
+  const reindexedItems = new Map();
+  if (courseModules.length > 0) {
+    courseModules.forEach((m, modIdx) => {
+      const mid = String(m.id || m._id);
+      const list = (byMod.get(mid) || []).sort(
+        (a, b) => Number(a.order_index ?? a.orderIndex ?? 0) - Number(b.order_index ?? b.orderIndex ?? 0)
+      );
+      list.forEach((it, lecIdx) => {
+        const iid = String(it.id || it._id);
+        reindexedItems.set(iid, {
+          ...it,
+          moduleId: mid,
+          moduleNumber: String(modIdx + 1),
+          order_index: lecIdx + 1,
+          code: `${modIdx + 1}.${lecIdx + 1}`,
+          title: stripLeadingNumericPrefix(it.title || 'Untitled Lecture') || 'Untitled Lecture',
+        });
+      });
+    });
+  } else {
+    const list = courseItems.sort(
+      (a, b) => Number(a.order_index ?? a.orderIndex ?? 0) - Number(b.order_index ?? b.orderIndex ?? 0)
+    );
+    list.forEach((it, lecIdx) => {
+      const iid = String(it.id || it._id);
+      reindexedItems.set(iid, {
+        ...it,
+        moduleNumber: '1',
+        order_index: lecIdx + 1,
+        code: `1.${lecIdx + 1}`,
+        title: stripLeadingNumericPrefix(it.title || 'Untitled Lecture') || 'Untitled Lecture',
+      });
+    });
+  }
+
+  store.items = (store.items || []).map((it) => reindexedItems.get(String(it.id || it._id)) || it);
+  return store;
 }
 
 export function normalizeCourseModules(courseId, storeOverride = null) {
@@ -861,9 +948,65 @@ export function normalizeCourseModules(courseId, storeOverride = null) {
     });
   });
 
-  return Array.from(moduleMap.values()).sort(
-    (a, b) => (a.orderIndex || 0) - (b.orderIndex || 0)
-  );
+  return Array.from(moduleMap.values())
+    .sort((a, b) => (a.orderIndex || 0) - (b.orderIndex || 0))
+    .map((mod, modIdx) => {
+      const modNumber = String(modIdx + 1);
+      const sortedLectures = (mod.lectures || [])
+        .slice()
+        .sort(
+          (a, b) =>
+            Number(a.order_index ?? a.orderIndex ?? 0) -
+            Number(b.order_index ?? b.orderIndex ?? 0)
+        )
+        .map((lec, lecIdx) => ({
+          ...lec,
+          moduleId: mod.id,
+          moduleNumber: modNumber,
+          order_index: lecIdx + 1,
+          code: `${modNumber}.${lecIdx + 1}`,
+          title: stripLeadingNumericPrefix(lec.title || 'Untitled Lecture') || 'Untitled Lecture',
+        }));
+      return {
+        ...mod,
+        number: modNumber,
+        orderIndex: modIdx + 1,
+        title: stripLeadingNumericPrefix(mod.title || 'Introduction') || 'Introduction',
+        lectures: sortedLectures,
+      };
+    });
+}
+
+export function collectCourseLibraryMaterials(store, materials = []) {
+  const catalog = new Map();
+  const rows = new Map(materials.flatMap((row) => documentIds(row).map((id) => [id, row])));
+  for (const course of store.playlists || []) {
+    const courseId = String(course.id || course._id);
+    const scopeIds = new Set([course.id, course._id].filter(Boolean).map(String));
+    const add = (record, fallback = {}) => {
+      const id = documentIds(record)[0];
+      if (!id) return;
+      const persisted = rows.get(id);
+      if (persisted && documentCourseId(persisted) && !scopeIds.has(documentCourseId(persisted))) return;
+      const key = courseId + ':' + (documentIds(persisted)[0] || id);
+      const row = { ...persisted, ...catalog.get(key), ...record, id, _id: id, courseId, subject: course.title,
+        title: record.title || persisted?.title || catalog.get(key)?.title || record.fileName || 'Course material',
+        moduleId: fallback.moduleId || record.moduleId || persisted?.moduleId,
+        lectureId: fallback.lectureId || record.lectureId || persisted?.lectureId,
+        pdfUrl: record.pdfUrl || record.dataUrl || record.url || persisted?.pdfUrl || catalog.get(key)?.pdfUrl };
+      catalog.set(key, row);
+    };
+    for (const material of materials) if (scopeIds.has(documentCourseId(material))) add(material);
+    for (const module of normalizeCourseModules(courseId, store)) {
+      for (const doc of lessonDocumentRecords(module).filter(Boolean)) add(doc, { moduleId: module.id });
+      for (const lesson of module.lectures || []) {
+        const placement = { moduleId: module.id, lectureId: lesson.id || lesson._id };
+        if (lesson.attached_pdf_id) add({ id: lesson.attached_pdf_id, title: lesson.attached_pdf_title || undefined }, placement);
+        for (const doc of lessonDocumentRecords(lesson).filter(Boolean)) add(doc, placement);
+      }
+    }
+  }
+  return [...catalog.values()];
 }
 
 export function listTeacherPlaylists() {
@@ -959,7 +1102,7 @@ export async function renameMainModule({
 }
 
 export async function deleteMainModule({ moduleId, userRole = 'teacher' }) {
-  if (userRole !== 'teacher') {
+  if (userRole !== 'teacher' && userRole !== 'admin') {
     return { error: 'Forbidden: Teacher role required.', status: 403 };
   }
   const store = readPlaylistStore();
@@ -967,6 +1110,7 @@ export async function deleteMainModule({ moduleId, userRole = 'teacher' }) {
   const pid = String(target?.playlistId || target?.playlist_id || '');
   store.modules = (store.modules || []).filter((m) => m.id !== moduleId);
   store.items = (store.items || []).filter((it) => it.moduleId !== moduleId);
+  if (pid) reindexCourseModulesAndItems(store, pid);
   writePlaylistStore(store);
   if (pid) {
     await postPlaylistApi(
@@ -1082,11 +1226,9 @@ export async function addPlaylistItem({
     playlistId,
     moduleId: targetMod.id,
     parent_item_id: null,
-    order_index: existingForPl.length + 1,
-    code: String(
-      code || `${targetMod.number || '1'}.${(targetMod.lectures?.length || 0) + 1}`
-    ),
-    title: String(title || 'Untitled Lesson'),
+    order_index: (targetMod.lectures?.length || 0) + 1,
+    code: `${targetMod.number || '1'}.${(targetMod.lectures?.length || 0) + 1}`,
+    title: stripLeadingNumericPrefix(title || 'Untitled Lesson') || 'Untitled Lesson',
     video_url: normalizedUrl,
     embedUrl: normalizedUrl,
     providerType:
@@ -1131,40 +1273,21 @@ export async function addPlaylistItem({
     created_at: new Date().toISOString(),
   };
 
-  if (Array.isArray(selectedChunks) && selectedChunks.length > 0) {
-    const chunkRows = selectedChunks.map((c, idx) => ({
-      id: c.id || `chunk_${id}_${idx}`,
-      playlist_item_id: id,
-      document_id: c.document_id || primary_document?.id || `doc_${id}`,
-      page_number: Number(c.page_number || c.pageNumber || idx + 1),
-      text: String(c.text || ''),
-      heading: String(c.heading || `Page ${idx + 1}`),
-    }));
-    store.itemChunks = [...(store.itemChunks || []), ...chunkRows];
-  }
-
-  const chunkLinks = selectedChunks.map((ch, idx) => ({
-    _id: `${id}_chk_${idx}`,
-    id: `${id}_chk_${idx}`,
-    playlist_item_id: id,
-    document_id: ch.document_id,
-    chunk_id: ch.chunk_id || ch._id,
-    pageRef: ch.pageRef || `Page ${ch.page_number || 1}`,
-    chunk_index: ch.chunk_index ?? idx,
-    preview: String(ch.preview || ch.text || '').slice(0, 400),
-  }));
+  const chunkLinks = lessonChunkRows(selectedChunks, item);
 
   store.items = [...(store.items || []), item];
+  reindexCourseModulesAndItems(store, playlistId);
+  const reindexedItem = store.items.find((it) => it.id === id) || item;
   store.itemChunks = [...(store.itemChunks || []), ...chunkLinks];
   writePlaylistStore(store);
 
   const remote = await postPlaylistApi(
     `/api/playlists/${encodeURIComponent(playlistId)}/items`,
-    { ...item, selected_chunks: chunkLinks },
+    { ...reindexedItem, selected_chunks: chunkLinks },
     userRole
   );
 
-  return { item, chunkLinks, syncStatus: remote && !remote.error ? 'synced' : 'local' };
+  return { item: reindexedItem, chunkLinks, syncStatus: remote && !remote.error ? 'synced' : 'local' };
 }
 
 export async function updatePlaylistItemVideo({ itemId, videoUrl, userRole = 'teacher' }) {
@@ -1287,7 +1410,7 @@ export function getStudentLessonProgress(studentId) {
 const progressHydrateInFlight = new Map();
 const progressHydrateCache = new Map();
 
-export async function hydrateProgressFromCloud(studentId, { force = false } = {}) {
+export async function hydrateProgressFromCloud(studentId, { force = false, requireRemote = false } = {}) {
   const cleanId = String(studentId || '').trim();
   if (!cleanId) return { progressMap: {}, pdfProgressById: {} };
 
@@ -1332,8 +1455,10 @@ export async function hydrateProgressFromCloud(studentId, { force = false } = {}
   }
 
   const promise = (async () => {
+    let synced = false;
     try {
       if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        if (requireRemote) throw new Error('Progress sync is offline.');
         return {
           progressMap: getStudentLessonProgress(cleanId),
           pdfProgressById: readLocalPdfMap(),
@@ -1341,9 +1466,10 @@ export async function hydrateProgressFromCloud(studentId, { force = false } = {}
       }
       const data = await apiFetch(
         `/api/progress?student_id=${encodeURIComponent(cleanId)}`,
-        { method: 'GET' }
+        { method: 'GET', headers: getStoredToken() ? { Authorization: `Bearer ${getStoredToken()}` } : {} }
       );
       if (data?.configured) {
+        synced = true;
         progressHydrateCache.set(cleanId, { ts: Date.now() });
 
         // Merge lesson progress into local store
@@ -1446,11 +1572,12 @@ export async function hydrateProgressFromCloud(studentId, { force = false } = {}
           safeSetStorage('cognira_pdf_progress_v1', JSON.stringify(lsMap));
         }
       }
-    } catch {
-      // ignore network errors
+    } catch (error) {
+      if (requireRemote) throw error;
     } finally {
       progressHydrateInFlight.delete(cleanId);
     }
+    if (requireRemote && !synced) throw new Error('Progress sync is unavailable.');
     return {
       progressMap: getStudentLessonProgress(cleanId),
       pdfProgressById: readLocalPdfMap(),
@@ -1774,6 +1901,7 @@ export async function updatePlaylistDetails({
     }));
     store.items = [...otherItems, ...normalized];
   }
+  reindexCourseModulesAndItems(store, playlistId);
 
   writePlaylistStore(store);
   await postPlaylistApi(
@@ -1916,6 +2044,7 @@ export async function updateLectureItem({
   score_bands,
   scoreBands,
   assets,
+  attachedPdfs,
   kind,
   content_type,
   primary_document,
@@ -1999,6 +2128,8 @@ export async function updateLectureItem({
           }
         : {}),
       ...(Array.isArray(assets) ? { assets } : {}),
+      ...(Array.isArray(attachedPdfs) ? { attachedPdfs } : {}),
+      updated_at: new Date().toISOString(),
       ...(kind !== undefined ? { kind } : {}),
       ...(content_type !== undefined ? { content_type, contentType: content_type } : {}),
       ...(primary_document !== undefined
@@ -2012,11 +2143,7 @@ export async function updateLectureItem({
     const others = (store.itemChunks || []).filter(
       (c) => c.playlist_item_id !== itemId
     );
-    const nextChunks = attachedChunks.map((c, idx) => ({
-      ...c,
-      playlist_item_id: itemId,
-      chunk_index: c.chunk_index ?? idx,
-    }));
+    const nextChunks = updatedItem ? lessonChunkRows(attachedChunks, updatedItem) : [];
     store.itemChunks = [...others, ...nextChunks];
   }
 
@@ -2036,14 +2163,17 @@ export async function updateLectureItem({
 }
 
 export async function deleteLectureItem({ itemId, userRole = 'teacher' }) {
-  if (userRole !== 'teacher') {
+  if (userRole !== 'teacher' && userRole !== 'admin') {
     return { error: 'Forbidden: Teacher role required.', status: 403 };
   }
   const store = readPlaylistStore();
+  const target = (store.items || []).find((it) => (it.id || it._id) === itemId);
+  const pid = String(target?.playlist_id || target?.playlistId || '');
   store.items = (store.items || []).filter((it) => (it.id || it._id) !== itemId);
   store.itemChunks = (store.itemChunks || []).filter(
     (c) => c.playlist_item_id !== itemId
   );
+  if (pid) reindexCourseModulesAndItems(store, pid);
   writePlaylistStore(store);
   await postPlaylistApi(
     `/api/playlists/items/${encodeURIComponent(itemId)}/update`,
@@ -2293,40 +2423,26 @@ export function sampleSixUniqueLectureMcqs({ itemId, studentId = 'default', pool
   }));
 }
 
-export async function attachExistingPdfToLecture({ itemId, material, userRole = 'teacher' }) {
-  if (userRole !== 'teacher') {
+export async function attachExistingPdfToLecture({ itemId, material, userRole = 'teacher', makePrimary = false }) {
+  if (!['teacher', 'admin'].includes(userRole)) {
     return { error: 'Forbidden: Teacher role required.' };
   }
   if (!itemId || !material) return { error: 'Missing lecture or PDF material.' };
-  const store = readPlaylistStore();
   const matId = material._id || material.id;
-  const topicChunks =
-    Array.isArray(material.topicIndex) && material.topicIndex.length > 0
-      ? material.topicIndex.map((sec, idx) => ({
-          playlist_item_id: itemId,
-          document_id: matId,
-          chunk_id: `${matId}_chunk_${idx}`,
-          pageRef: sec.pageRef || `Page ${idx + 1}`,
-          chunk_index: idx,
-          preview: sec.highlightSnippet || sec.sectionTitle || '',
-          text: sec.highlightSnippet || sec.sectionTitle || '',
-        }))
-      : [
-          {
-            playlist_item_id: itemId,
-            document_id: matId,
-            chunk_id: `${matId}_chunk_0`,
-            pageRef: 'Page 1',
-            chunk_index: 0,
-            preview: String(material.rawText || material.title || '').slice(0, 400),
-            text: String(material.rawText || material.title || '').slice(0, 4000),
-          },
-        ];
-
+  const lesson = readPlaylistStore().items.find((item) => (item.id || item._id) === itemId);
+  if (!lesson) return { ok: false, error: 'Lesson not found.' };
+  if (documentCourseId(material) && documentCourseId(material) !== documentCourseId(lesson)) {
+    return { ok: false, error: 'Choose a PDF from the same course.' };
+  }
+  const { chunks } = await getDocumentChunks({ documentId: matId, userRole });
+  const store = readPlaylistStore();
+  if (!store.items.some((item) => (item.id || item._id) === itemId)) return { ok: false, error: 'Lesson not found.' };
   const remainingChunks = (store.itemChunks || []).filter(
-    (c) => !(c.playlist_item_id === itemId && c.document_id === matId)
+    (chunk) => !(chunk.playlist_item_id === itemId && chunk.document_id === matId)
   );
-  store.itemChunks = [...remainingChunks, ...topicChunks];
+  const existingLinks = remainingChunks.filter((chunk) => chunk.playlist_item_id === itemId);
+  const topicChunks = lessonChunkRows([...existingLinks, ...chunks.map((chunk) => ({ ...chunk, document_id: matId }))], lesson);
+  store.itemChunks = [...remainingChunks.filter((chunk) => chunk.playlist_item_id !== itemId), ...topicChunks];
 
   let updatedLecture = null;
   store.items = (store.items || []).map((it) => {
@@ -2337,7 +2453,9 @@ export async function attachExistingPdfToLecture({ itemId, material, userRole = 
       title: material.title,
       fileName: material.title,
       totalPages: Number(material.pageCount || topicChunks.length || 1),
-      chunks: topicChunks,
+      courseId: documentCourseId(lesson),
+      pdfUrl: material.pdfUrl || material.fileUrl || '',
+      chunks: topicChunks.filter((chunk) => chunk.document_id === matId),
     };
     const filteredPdfs = prevPdfs.filter((p) => p.id !== matId);
     updatedLecture = {
@@ -2345,24 +2463,40 @@ export async function attachExistingPdfToLecture({ itemId, material, userRole = 
       attached_pdf_id: matId,
       attached_pdf_title: material.title,
       attachedPdfs: [...filteredPdfs, nextPdf],
+      ...(makePrimary ? {
+        primary_document: {
+          id: matId, type: 'pdf', title: material.title,
+          fileName: material.filename || material.fileName || material.title,
+          url: material.pdfUrl || material.fileUrl || '',
+          pageCount: nextPdf.totalPages,
+        },
+        primaryDocument: null,
+        updated_at: new Date().toISOString(),
+      } : {}),
     };
     return updatedLecture;
   });
 
   writePlaylistStore(store);
+  let remote;
   if (updatedLecture) {
-    await postPlaylistApi(
+    remote = await postPlaylistApi(
       `/api/playlists/items/${encodeURIComponent(itemId)}/update`,
       {
         attached_pdf_id: updatedLecture.attached_pdf_id,
         attached_pdf_title: updatedLecture.attached_pdf_title,
         attachedPdfs: updatedLecture.attachedPdfs,
-        attachedChunks: topicChunks,
+        attachedChunks: store.itemChunks.filter((chunk) => chunk.playlist_item_id === itemId),
+        ...(makePrimary ? {
+          primary_document: updatedLecture.primary_document,
+          primaryDocument: null,
+          updated_at: updatedLecture.updated_at,
+        } : {}),
       },
       userRole
     );
   }
-  return { ok: true, lecture: getLectureById(itemId) };
+  return { ok: Boolean(updatedLecture), lecture: getLectureById(itemId), syncStatus: remote?.configured ? 'synced' : 'local' };
 }
 
 export async function detachPdfFromLecture({ itemId, pdfId, userRole = 'teacher' }) {
@@ -2802,4 +2936,84 @@ export async function removeDocumentFromLecture({ itemId, document, userRole = '
   } catch (error) {
     return { ok: true, item: updatedItem, syncError: error.message || 'Attachment removal has not synced.' };
   }
+}
+
+const LEGACY_DEMO_TEACHER_IDS = new Set(['usr-teacher-aris']);
+const LEGACY_DEMO_TEACHER_EMAILS = new Set(['aris.thorne@cognira.ai']);
+
+export function matchesTeacherCourseOwnership(course, teacherUser = null) {
+  if (!course || !teacherUser) return true;
+  const role = String(teacherUser.role || '').toLowerCase();
+  if (role === 'admin' || role === 'co_admin') return true;
+  const uid = String(teacherUser.id || teacherUser.sub || '').trim();
+  const uEmail = String(teacherUser.email || '').trim().toLowerCase();
+  const ownerId = String(course.teacherId || course.createdBy || course.ownerId || '').trim();
+  const ownerEmail = String(course.instructorEmail || course.teacherEmail || '').trim().toLowerCase();
+  if (
+    (!ownerId && !ownerEmail) ||
+    LEGACY_DEMO_TEACHER_IDS.has(ownerId) ||
+    LEGACY_DEMO_TEACHER_EMAILS.has(ownerEmail)
+  ) {
+    return true;
+  }
+  if (uid && ownerId && uid === ownerId) return true;
+  if (uEmail && ownerEmail && uEmail === ownerEmail) return true;
+  if (Array.isArray(course.coInstructors) && uid && course.coInstructors.includes(uid)) return true;
+  return false;
+}
+
+export async function reassignCourseTeacher({
+  courseId,
+  teacherId,
+  teacherName = '',
+  instructorEmail = '',
+  userRole = 'admin',
+}) {
+  if (userRole !== 'admin' && userRole !== 'co_admin') {
+    return { ok: false, error: 'Forbidden: Admin role required.' };
+  }
+  const cleanCourseId = String(courseId || '').trim();
+  const cleanTeacherId = String(teacherId || '').trim();
+  const cleanEmail = String(instructorEmail || '').trim().toLowerCase();
+  if (!cleanCourseId || !cleanTeacherId) {
+    return { ok: false, error: 'courseId and teacherId are required.' };
+  }
+  const store = readPlaylistStore();
+  const now = new Date().toISOString();
+  store.playlists = (store.playlists || []).map((pl) => {
+    const pid = String(pl.id || pl._id || '');
+    if (pid !== cleanCourseId) return pl;
+    return {
+      ...pl,
+      teacherId: cleanTeacherId,
+      teacherName: teacherName || pl.teacherName || 'Instructor',
+      instructor: teacherName || pl.instructor || 'Instructor',
+      instructorEmail: cleanEmail,
+      updated_at: now,
+    };
+  });
+  writePlaylistStore(store);
+  try {
+    const token =
+      typeof sessionStorage !== 'undefined' ? sessionStorage.getItem('cogniraai_jwt_token') || '' : '';
+    await fetch('/api/db-gateway', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-user-role': userRole,
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify({
+        action: 'reassign_course_teacher',
+        courseId: cleanCourseId,
+        teacherId: cleanTeacherId,
+        teacherName,
+        instructorEmail: cleanEmail,
+      }),
+    }).catch(() => null);
+    await postPlaylistApi('/api/playlists/sync', store, userRole).catch(() => null);
+  } catch {
+    // ignore network errors; local store updated
+  }
+  return { ok: true, courseId: cleanCourseId, teacherId: cleanTeacherId };
 }

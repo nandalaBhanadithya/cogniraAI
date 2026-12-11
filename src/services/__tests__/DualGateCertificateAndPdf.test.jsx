@@ -9,7 +9,9 @@ import {
   issueCertificateIfEligible,
   revokeCertificate,
   saveCertificateTemplateConfig,
+  teacherSignCertificate,
 } from '../certificateService';
+import { signIn, resetAuthStoreForTests } from '../authService';
 import { generateCertificatePdfBlob } from '../../utils/certificatePdfGenerator';
 import * as playlistClient from '../playlistClient';
 import * as dbClient from '../dbClient';
@@ -27,6 +29,7 @@ import CertificateVerifier from '../../components/CertificateVerifier';
 describe('Dual-Gate Certificate Engine, High-DPI PDF, Admin Settings & Public Verification', () => {
   beforeEach(() => {
     localStorage.clear();
+    resetAuthStoreForTests();
     playlistClient.resetPlaylistStoreForTests?.();
     resetPracticalAssignmentsForTests();
   });
@@ -141,11 +144,13 @@ describe('Dual-Gate Certificate Engine, High-DPI PDF, Admin Settings & Public Ve
       instructorName: 'Dr. Aris Thorne',
     });
     expect(issuedRes.ok).toBe(true);
-    const cert = issuedRes.certificate;
-    expect(cert.certificate_number).toMatch(/^[A-Z]{2,3}-\d{4}-\d{5}$/);
+    expect(issuedRes.certificate.status).toBe('pending_teacher_signoff');
+    await signIn('aris.thorne@cognira.ai', 'Teacher@2026!');
+    const cert = teacherSignCertificate({ certId: issuedRes.certificate.id });
+    expect(cert.certificate_number).toMatch(/^CERT-\d{4}-\d{6}$/);
     expect(cert.student_name).toBe('Alex Liu');
     expect(cert.course_name).toBe('Data Structures & Algorithms');
-    expect(cert.status).toBe('issued');
+    expect(cert.status).toBe('published');
 
     // Generate valid %PDF-1.4 binary blob
     const pdfBlob = await generateCertificatePdfBlob(cert);
@@ -159,7 +164,7 @@ describe('Dual-Gate Certificate Engine, High-DPI PDF, Admin Settings & Public Ve
     expect(pdfHeader.startsWith('%PDF-1.4')).toBe(true);
   });
 
-  it('updates live template preview and automation settings when Admin toggles Certificate Fields', () => {
+  it('updates live template preview and automation settings when Admin toggles Certificate Fields', async () => {
     render(<AdminCertificateSettings users={[]} onNotify={vi.fn()} />);
 
     const gradeCheckbox = screen.getByLabelText('Grade / Score');
@@ -167,6 +172,7 @@ describe('Dual-Gate Certificate Engine, High-DPI PDF, Admin Settings & Public Ve
 
     expect(screen.queryByText(/Grade:\s*94%/i)).not.toBeInTheDocument();
     fireEvent.click(gradeCheckbox);
+    await waitFor(() => expect(durationCheckbox).toBeEnabled());
     fireEvent.click(durationCheckbox);
 
     expect(screen.getByText(/Grade:\s*94%/i)).toBeInTheDocument();
@@ -174,6 +180,7 @@ describe('Dual-Gate Certificate Engine, High-DPI PDF, Admin Settings & Public Ve
 
     // Toggle automation
     const autoEmailToggle = screen.getByLabelText("Automatically send certificate to student's email");
+    await waitFor(() => expect(autoEmailToggle).toBeEnabled());
     expect(autoEmailToggle).toBeChecked();
     fireEvent.click(autoEmailToggle);
     expect(autoEmailToggle).not.toBeChecked();
@@ -189,7 +196,8 @@ describe('Dual-Gate Certificate Engine, High-DPI PDF, Admin Settings & Public Ve
       instructorName: 'Prof. Lin',
       forceManual: true,
     });
-    const certNum = issued.certificate.certificate_number;
+    await signIn('aris.thorne@cognira.ai', 'Teacher@2026!');
+    const certNum = teacherSignCertificate({ certId: issued.certificate.id }).certificate_number;
 
     const { rerender } = render(<CertificateVerifier certificateId={certNum} />);
     expect(screen.getByTestId('verify-status-authentic')).toBeInTheDocument();
@@ -197,7 +205,7 @@ describe('Dual-Gate Certificate Engine, High-DPI PDF, Admin Settings & Public Ve
     expect(screen.getByText('System Design')).toBeInTheDocument();
 
     // Revoke and re-render
-    revokeCertificate(issued.certificate.id);
+    await revokeCertificate(issued.certificate.id);
     rerender(<CertificateVerifier certificateId={`${certNum} `} />);
     expect(screen.getByTestId('verify-status-invalid')).toBeInTheDocument();
   });

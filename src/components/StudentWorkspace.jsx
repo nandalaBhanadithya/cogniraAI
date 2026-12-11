@@ -1,8 +1,10 @@
+import SupportDesk from './SupportDesk';
+import { CircleHelp as DoubtShortcutIcon, LifeBuoy as HelpShortcutIcon } from 'lucide-react';
 import { hydrateLearningReview } from '../services/learningReviewService';
 import { isCertificateSigned } from '../services/gatingEngine';
 // src/components/StudentWorkspace.jsx
 import React, { useState, useEffect, useRef, useCallback } from 'react';
-import { motion, MotionConfig, useReducedMotion } from 'motion/react';
+import { AnimatePresence, motion, MotionConfig, useReducedMotion } from 'motion/react';
 import {
   Play,
   Pause,
@@ -21,7 +23,14 @@ import {
   CheckCircle2,
   ListVideo,
   BarChart3,
+  Megaphone,
+  Compass,
+  ChevronDown,
+  Menu,
+  X,
 } from 'lucide-react';
+import BroadcastMessagesPanel from './BroadcastMessagesPanel';
+import CoursesAvailableView from './student/CoursesAvailableView';
 import { executeAiAction } from '../services/aiClient';
 import { listCertificatesForStudent } from '../services/governanceService';
 import FullViewQuizArena from './student/FullViewQuizArena';
@@ -35,6 +44,7 @@ import {
   getQuestionBankCount,
   recordWeakQuestions,
   getCachedMaterials,
+  hydrateCourseMaterials,
   getCachedQuizzesWithMaterials,
   getCachedQuizAttempts,
   getCachedFlashcards,
@@ -42,6 +52,7 @@ import {
 } from '../services/dbClient';
 import {
   listAssignedPlaylistsForStudent,
+  collectCourseLibraryMaterials,
   getStudentLessonProgress,
   hydratePlaylistsFromCloud,
   hydrateProgressFromCloud,
@@ -66,12 +77,9 @@ import {
 import StudentPlaylistView from './StudentPlaylistView';
 import StudentHomeCourses from './student/StudentHomeCourses';
 import StudentLearningAgenda from './student/StudentLearningAgenda';
-import SpacedRepetitionCard from './student/SpacedRepetitionCard';
-import AISuggestedCard from './student/AISuggestedCard';
 import CohortStandingsCard from './student/CohortStandingsCard';
 import ModuleMatrix from './student/ModuleMatrix';
 import DashboardErrorBoundary from './student/DashboardErrorBoundary';
-import CourseEnrollmentCard from './student/CourseEnrollmentCard';
 import QuizAnalytics from './student/QuizAnalytics';
 import FlashcardsView from './student/FlashcardsView';
 import PDFReferenceReader from './student/PDFReferenceReader';
@@ -81,7 +89,6 @@ import BadgeShowcase from './student/BadgeShowcase';
 import { downloadCertificatePdf } from '../utils/certificatePdfGenerator';
 import CourseCompletionModal from './CourseCompletionModal';
 import { listCourseAssignments } from '../services/assignmentService';
-import { listTeacherPlaylists } from '../services/playlistClient';
 import {
   calculateStreakStats,
   computeCohortMetrics,
@@ -117,6 +124,8 @@ export default function StudentWorkspace({
   studentName = 'Student',
   studentEmail = '',
   requestedView = null,
+  unreadAnnouncements = 0,
+  headerHeight = 57,
   searchQuery: externalSearchQuery,
   selectedPlaylistId: externalSelectedPlaylistId,
 }) {
@@ -143,7 +152,6 @@ export default function StudentWorkspace({
       window.removeEventListener('focus', sync);
     };
   }, [studentId]);
-  const prefersReducedMotion = useReducedMotion();
   const [studyMode, setStudyMode] = useState('video'); // 'video' | 'pdf'
   const [activeMediaTab, setActiveMediaTab] = useState('chapters'); // 'chapters' | 'transcript'
   const [notificationToast, setNotificationToast] = useState(null);
@@ -169,7 +177,15 @@ export default function StudentWorkspace({
   const [searchQuery, setSearchQuery] = useState('');
   const [enrolledMenuOpen, setEnrolledMenuOpen] = useState(false);
   const enrolledTrigger = useRef(null);
-  const [sidebarHovered, setSidebarHovered] = useState(false);
+  const [courseDetailId, setCourseDetailId] = useState('');
+  const [courseSection, setCourseSection] = useState('Lessons');
+  const [libraryTab, setLibraryTab] = useState('notes');
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const mobileNavTrigger = useRef(null);
+  const closeMobileNavigation = () => {
+    setMobileNavOpen(false);
+    mobileNavTrigger.current?.focus();
+  };
   const [previewCertificate, setPreviewCertificate] = useState(null);
   const [, refreshCertificates] = useState(0);
   useEffect(() => {
@@ -208,6 +224,7 @@ export default function StudentWorkspace({
   const questionTimersRef = useRef({});
   const optionSwitchesRef = useRef({});
   const violationLockRef = useRef(false);
+  const [workspaceSyncWarning, setWorkspaceSyncWarning] = useState('');
   const isSubmittingRef = useRef(false);
 
   useEffect(() => {
@@ -226,84 +243,38 @@ export default function StudentWorkspace({
       if (res.savedNotes && onSavedNotesHydrated) onSavedNotesHydrated(res.savedNotes);
     });
 
-    try {
-      const playlistRes = listAssignedPlaylistsForStudent(activeSid);
-      const playlistsList = Array.isArray(playlistRes?.playlists)
-        ? playlistRes.playlists
-        : Array.isArray(playlistRes)
-        ? playlistRes
-        : [];
-      const modulesList = Array.isArray(playlistRes?.modules) ? playlistRes.modules : [];
-      const itemsList = Array.isArray(playlistRes?.items) ? playlistRes.items : [];
-      const chunksList = Array.isArray(playlistRes?.itemChunks) ? playlistRes.itemChunks : [];
-      setAssignedPlaylistData({ playlists: playlistsList, modules: modulesList, items: itemsList, itemChunks: chunksList });
-      if (playlistsList.length > 0) {
-        setSelectedPlaylistId((prev) => prev || playlistsList[0]?.id || playlistsList[0]?._id || '');
-      }
-    } catch {
-      setAssignedPlaylistData({ playlists: [], modules: [], items: [], itemChunks: [] });
-    }
-
-    listCourseAssignments({ studentId: activeSid })
-      .then((asgs) => {
-        if (!Array.isArray(asgs)) return;
-        const fullStore = listTeacherPlaylists();
-        const assignedIds = new Set(asgs.map((a) => a.courseId));
-        const syncedPlaylists = (fullStore?.playlists || []).filter((p) =>
-          assignedIds.has(p.id || p._id)
-        );
-        if (!syncedPlaylists.length) return;
-        setAssignedPlaylistData({
-          playlists: syncedPlaylists,
-          modules: (fullStore?.modules || []).filter((m) =>
-            assignedIds.has(m.playlistId || m.playlist_id || m.courseId)
-          ),
-          items: (fullStore?.items || []).filter((it) =>
-            assignedIds.has(it.playlist_id || it.playlistId)
-          ),
-          itemChunks: fullStore?.itemChunks || [],
-        });
-        if (syncedPlaylists.length > 0) {
-          setSelectedPlaylistId((prev) =>
-            syncedPlaylists.some((p) => (p.id || p._id) === prev)
-              ? prev
-              : syncedPlaylists[0]?.id || syncedPlaylists[0]?._id || ''
-          );
-        }
-      })
-      .catch(() => {});
-
-    Promise.all([
-      hydratePlaylistsFromCloud(activeSid).catch(() => null),
-      hydrateProgressFromCloud(activeSid).catch(() => null),
-    ]).then(() => {
+    let active = true;
+    const showCachedWorkspace = () => {
       const refreshed = listAssignedPlaylistsForStudent(activeSid);
-      if (refreshed?.playlists?.length > 0) {
-        setAssignedPlaylistData({
-          playlists: refreshed.playlists,
-          modules: refreshed.modules || [],
-          items: refreshed.items || [],
-          itemChunks: refreshed.itemChunks || [],
-        });
-      }
+      const courses = refreshed?.playlists || [];
+      setAssignedPlaylistData({ playlists: courses, modules: refreshed?.modules || [], items: refreshed?.items || [], itemChunks: refreshed?.itemChunks || [] });
+      setSelectedPlaylistId((previous) => courses.some((course) => (course.id || course._id) === previous)
+        ? previous : courses[0]?.id || courses[0]?._id || '');
       setLessonProgress(getStudentLessonProgress(activeSid));
-    });
-
-    try {
-      const progRes = getStudentLessonProgress(activeSid);
-      if (progRes && typeof progRes === 'object' && !Array.isArray(progRes)) {
-        setLessonProgress(progRes);
-      } else if (Array.isArray(progRes)) {
-        const mapped = {};
-        progRes.forEach((lp) => {
-          const key = lp?.playlist_item_id || lp?.itemId || lp?.id;
-          if (key) mapped[key] = lp;
-        });
-        setLessonProgress(mapped);
+    };
+    showCachedWorkspace();
+    const refresh = async () => {
+      const checks = await Promise.allSettled([
+        hydratePlaylistsFromCloud(activeSid, { force: true, requireRemote: true }),
+        hydrateProgressFromCloud(activeSid, { force: true, requireRemote: true }),
+      ]);
+      if (!active) return;
+      if (checks[0].status === 'rejected') {
+        await listCourseAssignments({ studentId: activeSid }).catch(() => []);
+        if (!active) return;
       }
-    } catch {
-      setLessonProgress({});
-    }
+      showCachedWorkspace();
+      const unavailable = checks.map((result, index) => result.status === 'rejected' ? ['Courses', 'Progress'][index] : '').filter(Boolean);
+      setWorkspaceSyncWarning(unavailable.length ? `${unavailable.join(' and ')} could not sync. Showing data saved on this device.` : '');
+    };
+    void refresh();
+    window.addEventListener('online', refresh);
+    window.addEventListener('focus', refresh);
+    return () => {
+      active = false;
+      window.removeEventListener('online', refresh);
+      window.removeEventListener('focus', refresh);
+    };
   }, [studentId, onSavedNotesHydrated]);
 
   useEffect(() => {
@@ -359,6 +330,19 @@ export default function StudentWorkspace({
       ? externalSelectedPlaylistId
       : selectedPlaylistId;
   const assignedPlaylists = assignedPlaylistData?.playlists ?? [];
+  const enrolledCourseKey = assignedPlaylists.map((course) => course.id || course._id).filter(Boolean).sort().join('|');
+  useEffect(() => {
+    if (!enrolledCourseKey) return undefined;
+    let active = true;
+    const refresh = async () => {
+      await hydrateCourseMaterials(enrolledCourseKey.split('|'));
+      if (active) setMaterials(getCachedMaterials());
+    };
+    void refresh();
+    window.addEventListener('focus', refresh);
+    return () => { active = false; window.removeEventListener('focus', refresh); };
+  }, [enrolledCourseKey, studentId]);
+
   const homeCourseId = assignedPlaylists.some((course) => String(course.id || course._id) === String(externalSelectedPlaylistId))
     ? String(externalSelectedPlaylistId) : '';
   const enrolledTitles = new Map(assignedPlaylists.flatMap((course) =>
@@ -410,19 +394,6 @@ export default function StudentWorkspace({
     return att?.materialId ? courseScopedMaterialIds.has(att.materialId) : false;
   });
 
-  const courseScopedFlashcards = (flashcards || []).filter((card) => {
-    if (!activePlaylistId) return true;
-    if (card?.playlistId) return card.playlistId === activePlaylistId;
-    if (card?.materialId) return courseScopedMaterialIds.has(card.materialId);
-    return false;
-  });
-  const courseDueFlashcards = courseScopedFlashcards.filter(
-    (c) => (c.srsStage ?? 0) === 0 || new Date(c.nextReviewAt || 0).getTime() <= nowMs
-  );
-  const courseMaturedDueCount = courseDueFlashcards.filter((c) => (c.srsStage ?? 0) > 0).length;
-  const courseHiddenScheduledCount = Math.max(0, courseScopedFlashcards.length - courseDueFlashcards.length);
-
-  const courseActiveMaterial = courseScopedMaterials[0] || null;
   const [activityTick, setActivityTick] = useState(0);
 
   useEffect(() => {
@@ -478,18 +449,6 @@ export default function StudentWorkspace({
     };
   }, [studentId]);
 
-  const overviewAttempts = homeCourseId ? courseScopedAttempts : (pastAttempts || []);
-  const personalBestScore =
-    overviewAttempts.length > 0
-      ? Math.max(...overviewAttempts.map((a) => Math.round(a?.scorePercentage ?? 0)))
-      : 0;
-
-  const cohortMetrics = computeCohortMetrics({
-    studentId: studentId || DEFAULT_STUDENT_ID,
-    courseId: homeCourseId,
-    attempts: overviewAttempts,
-  });
-
   const realStreakStats = calculateStreakStats({
     quizAttempts: pastAttempts,
     videoProgress: lessonProgress,
@@ -499,57 +458,24 @@ export default function StudentWorkspace({
   });
   const computedStreakDays = realStreakStats.currentStreak;
 
-  const bentoRemediations = (() => {
-    const items = [];
-    const seen = new Set();
-    for (const att of courseScopedAttempts) {
-      for (const wt of att?.weakTopics || []) {
-        const key = String(wt).toLowerCase();
-        if (seen.has(key)) continue;
-        seen.add(key);
-        const diagnosis = att?.analysisReport?.missedDiagnoses?.find(
-          (m) => (m?.conceptTag || '').toLowerCase() === key
-        );
-        items.push({
-          id: `wt-${key}`,
-          conceptTag: wt,
-          topic: wt,
-          classification: diagnosis?.classification || 'Needs Review',
-          pageRef: diagnosis?.pageRef || 'Pages 1–3',
-          remediationHint:
-            diagnosis?.remediationHint ||
-            diagnosis?.diagnosis ||
-            `Recent quiz telemetry flagged "${wt}" below 60% mastery.`,
-          materialId: att?.materialId || courseActiveMaterial?._id || courseActiveMaterial?.id || null,
-          pageNum: 1,
-          quiz: persistedQuizzes.find((q) => (q?.materialId || q?.material_id) === att?.materialId) || activeQuiz,
-        });
-      }
-    }
-    if (items.length === 0 && (!activePlaylistId || activePlaylistId === assignedPlaylists[0]?.id)) {
-      for (const rec of aiRecommendations || []) {
-        const titleLower = String(rec?.title || '').toLowerCase();
-        const courseLower = String(selectedPlaylist?.title || '').toLowerCase();
-        if (!activePlaylistId || !courseLower || titleLower.includes(courseLower)) {
-          items.push({
-            id: rec?.id,
-            conceptTag: rec?.title,
-            topic: rec?.title,
-            classification: 'Quick Review',
-            pageRef: rec?.duration || 'Recommended',
-            remediationHint: rec?.reason,
-            materialId: courseActiveMaterial?._id || courseActiveMaterial?.id || null,
-            pageNum: 1,
-            quiz: activeQuiz,
-            rec,
-          });
-        }
-      }
-    }
-    return items.slice(0, 3);
-  })();
+  const recommendedVideo = (aiRecommendations || []).find((rec) =>
+    rec?.title && rec.targetVideoId && (allVideos || []).some((video) => video.id === rec.targetVideoId));
+  const weakAttempt = courseScopedAttempts.find((attempt) =>
+    attempt?.weakTopics?.length && courseScopedMaterials.some((mat) =>
+      (mat._id || mat.id) === attempt.materialId));
+  const recommendation = recommendedVideo ? {
+    title: recommendedVideo.title,
+    reason: recommendedVideo.reason || 'Suggested for your study plan',
+    isAi: true,
+    action: 'Watch', onOpen: () => handleLoadRecommendation(recommendedVideo),
+  } : weakAttempt ? {
+    title: weakAttempt.weakTopics[0],
+    reason: 'Review a topic from a previous quiz',
+    action: 'Read material', onOpen: () => handleOpenPdfModule(courseScopedMaterials.find((mat) =>
+      (mat._id || mat.id) === weakAttempt.materialId)),
+  } : null;
 
-  const homeCourses = studentTab === 'overview' ? assignedPlaylists.map((course) => {
+  const homeCourses = (['overview', 'playlists', 'library'].includes(studentTab) || drawerOpen) ? assignedPlaylists.map((course) => {
     const id = String(course.id || course._id);
     const courseIds = new Set([course.id, course._id].filter(Boolean).map(String));
     const sid = studentId || DEFAULT_STUDENT_ID;
@@ -632,7 +558,9 @@ export default function StudentWorkspace({
           passivePct: pdf ? Math.min(100, Math.round(100 * pdf.readPages.length / Math.max(1, pdf.totalPages))) :
             progress?.video_completed ? 100 : Number(progress?.watch_percentage ?? progress?.watched_pct ?? progress?.passive_pct ?? 0),
           activePct: score, notesCount: savedNotes.filter((note) => note?.materialId === lessonId || note?.sourceTitle === lesson.title).length,
-          isReadingOnly: reading,
+          isReadingOnly: reading, hasDocument,
+          documentLabel: doc && (doc.type || 'pdf') !== 'pdf' ? 'Read Notes' : 'Open PDF',
+          documentLastPage: getCachedPdfPageProgress(pdfId, doc?.pageCount || doc?.pages?.length || 1, sid)?.lastPage || 1,
           lastPage: pdf?.lastPage || (preferred ? target.lastReadPage : 1) || 1, ...lock,
         }];
       });
@@ -663,7 +591,7 @@ export default function StudentWorkspace({
     const assignmentTarget = courseAssignments.find((assignment) => !submissionsByAssignment.has(assignment.id) &&
       (assignmentDueAt(assignment) ?? Infinity) > assignmentNow &&
       (target.status !== 'in_progress' || !assignment.moduleId || assignment.moduleId === target.module?.id));
-    const query = (effectiveSearchQuery || '').trim().toLowerCase();
+    const query = studentTab === 'library' || drawerOpen ? '' : (effectiveSearchQuery || '').trim().toLowerCase();
     const completionPct = lessons.length ? completion.progressPct : referenceRows.length
       ? Math.round(referenceRows.reduce((sum, row) => sum + row.passivePct, 0) / referenceRows.length) : 0;
     return {
@@ -675,6 +603,13 @@ export default function StudentWorkspace({
         [course.title, row.title, row.subtitle, row.code].some((value) => String(value || '').toLowerCase().includes(query))),
     };
   }) : [];
+
+  const libraryMaterials = studentTab === 'library' || drawerOpen
+    ? collectCourseLibraryMaterials(assignedPlaylistData, materials).map((material) => {
+      const lesson = homeCourses.find((course) => course.id === material.courseId)?.rows
+        .find((row) => row.id === material.lectureId);
+      return lesson?.isLocked ? { ...material, lockReason: lesson.lockReason || 'Complete the prerequisite lesson.' } : material;
+    }) : [];
 
   function canLaunchCourseLesson(row) {
     const context = row.gateContext;
@@ -1084,33 +1019,140 @@ export default function StudentWorkspace({
     }
   };
 
-  const getHumanReviewLabel = (topic) => {
-    if (topic.toLowerCase().includes('sql')) return 'Needs a quick review: SQL Joins';
-    if (topic.toLowerCase().includes('backprop')) return 'Needs a quick review: Backpropagation';
-    return `Review recommended: ${topic}`;
-  };
-
-  const isDistractionFreeMode =
-    isExamOpen || studentTab === 'assessments' || (studentTab === 'study' && studyMode === 'pdf');
-
-  const sidebarItems = [
-    { id: 'overview', label: 'Overview', icon: LayoutDashboard },
-    { id: 'playlists', label: 'Courses Enrolled', icon: ListVideo },
-    { id: 'flashcards', label: 'Flashcards', icon: BookOpen },
-    { id: 'analytics', label: 'Quiz Analytics', icon: BarChart3 },
-    { id: 'certificates', label: 'Certificates', icon: Award },
-    { id: 'notes', label: 'Saved Notes', icon: BookOpen },
-    { id: 'cheatsheets', label: 'Lecture Notes / Cheatsheets', icon: BookOpen },
+  const isDistractionFreeMode = isExamOpen || (studentTab === 'assessments' && !assignmentView) || (studentTab === 'study' && studyMode === 'pdf');
+  const prefersReducedMotion = useReducedMotion();
+  const hoverCoursesGroupTimerRef = useRef(null);
+  const [supportMode, setSupportMode] = useState(null);
+  const [supportSnapshot, setSupportSnapshot] = useState(null);
+  const detailCourse = homeCourses.find((course) => course.id === courseDetailId);
+  const personalBestScore = computeCohortMetrics({ studentId, attempts: pastAttempts }).personalBest;
+  const sidebarGroups = [
+    ['Learn', 'text-indigo-700 dark:text-indigo-300', [
+      { id: 'overview', label: 'Home', icon: LayoutDashboard },
+      { id: 'playlists', label: 'My Courses', icon: ListVideo },
+      { id: 'courses_available', label: 'Browse Courses', icon: Compass },
+      { id: 'assessments', label: 'Assignments', icon: FileText },
+    ]],
+    ['Study', 'text-teal-700 dark:text-teal-300', [
+      { id: 'library', label: 'Study Library', icon: BookOpen },
+      { id: 'analytics', label: 'Quiz Results', icon: BarChart3 },
+    ]],
+    ['Updates', 'text-violet-700 dark:text-violet-300', [
+      { id: 'broadcasts', label: 'Announcements', icon: Megaphone },
+      { id: 'certificates', label: 'Certificates', icon: Award },
+    ]],
   ];
 
-  const getModuleRevealProps = (idx) => ({
-    initial: prefersReducedMotion ? false : { opacity: 0, y: 16 },
-    whileInView: { opacity: 1, y: 0 },
-    viewport: { once: true, amount: 0.15 },
-    transition: prefersReducedMotion
-      ? { duration: 0 }
-      : { duration: 0.3, delay: idx * 0.05, ease: [0.22, 1, 0.36, 1] },
-  });
+  function openAssignments() {
+    setDrawerOpen(false);
+    setAssignmentCourseId('');
+    setAssignmentView(true);
+    setStudentTab('assessments');
+  }
+
+  function navigate(tab) {
+    setDrawerOpen(false);
+    setMobileNavOpen(false);
+    setEnrolledMenuOpen(false);
+    if (tab === 'assessments') openAssignments();
+    else {
+      if (tab === 'playlists') setCourseDetailId('');
+      setStudentTab(tab);
+    }
+  }
+
+  function openCourseDetails(id) {
+    setDrawerOpen(false);
+    setMobileNavOpen(false);
+    setEnrolledMenuOpen(false);
+    setCourseDetailId(String(id));
+    setCourseSection('Lessons');
+    setStudentTab('playlists');
+  }
+
+  function launchProgressRow(row) {
+    if (row.isLocked) return;
+    if (row.type === 'playlist') {
+      if (!canLaunchCourseLesson(row)) return;
+      onLaunchTheater?.(row.courseId, { itemId: row.id, pageNumber: row.lastPage, actionType: row.lessonAction });
+    } else {
+      setDrawerMaterialId(row.id);
+      setDrawerPage(row.lastPage || 1);
+      setDrawerTab('cheatsheets');
+      setDrawerOpen(true);
+    }
+  }
+
+  const sectionControl = 'rounded-lg px-3 py-2 text-sm font-semibold aria-pressed:bg-indigo-100 aria-pressed:text-indigo-900 hover:bg-slate-100 focus-visible:outline-2 focus-visible:outline-indigo-500 dark:hover:bg-slate-800 dark:aria-pressed:bg-indigo-950 dark:aria-pressed:text-indigo-200';
+
+  function renderAssignments(courseId = '') {
+    return (
+      <section aria-label="Course assignments" className="space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 className="font-bold text-slate-900 dark:text-slate-100">Assignments</h2>
+          {!courseId && <select aria-label="Filter assignments by course" value={assignmentCourseId}
+            onChange={(event) => setAssignmentCourseId(event.target.value)}
+            className="rounded-xl border border-slate-200 bg-transparent px-3 py-2 text-xs dark:border-slate-700">
+            <option value="">All enrolled courses</option>
+            {[...enrolledTitles].map(([id, title]) => <option key={id} value={id}>{title}</option>)}
+          </select>}
+        </div>
+        {(() => {
+          const filterId = courseId || assignmentCourseId;
+          const visible = practicalAssignments.filter((entry) => !filterId || String(entry.courseId) === filterId);
+          if (!visible.length) return <p className="text-sm text-slate-500">No assignments for this course yet.</p>;
+          return visible.map((entry) => {
+            const submission = submissionsByAssignment.get(entry.id);
+            const due = assignmentDueAt(entry);
+            const overdue = due !== null && due <= assignmentNow;
+            const minutesLeft = due === null ? 0 : Math.max(1, Math.ceil((due - assignmentNow) / 60_000));
+            const timeLeft = minutesLeft >= 60 ? `${Math.floor(minutesLeft / 60)}h ${minutesLeft % 60}m` : `${minutesLeft}m`;
+            const status = submission?.status === 'graded' ? 'Graded' : submission ? 'Submitted' : 'Pending';
+            return (
+              <article key={entry.id} className="space-y-2 rounded-xl border border-slate-200 p-4 dark:border-slate-800">
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div>
+                    <p className="text-xs text-slate-500">{enrolledTitles.get(String(entry.courseId))}{entry.moduleId ? '' : ' / Course-wide'}</p>
+                    <h3 className="font-bold">{entry.title}</h3>
+                  </div>
+                  <span className="rounded-full bg-indigo-100 px-2.5 py-1 text-xs font-bold text-indigo-800 dark:bg-indigo-950 dark:text-indigo-200">{status}</span>
+                </div>
+                <p className="text-sm text-slate-600 dark:text-slate-300">{entry.prompt}</p>
+                <p className="text-xs text-slate-600 dark:text-slate-300">
+                  {due === null ? 'No deadline' : <>Due <time dateTime={new Date(due).toISOString()}>{new Date(due).toLocaleString()}</time>
+                    {!submission && (overdue ? ' / Deadline passed' : ` / ${timeLeft} left`)}</>}
+                </p>
+                {submission?.status === 'graded' && submission.feedback?.trim() && <p className="whitespace-pre-wrap break-words text-sm">{submission.feedback}</p>}
+                {submission?.status === 'graded' && submission.scorePct != null && (
+                  <p className="text-xs font-bold text-emerald-700 dark:text-emerald-400">Score {submission.scorePct}%</p>
+                )}
+                <div className="flex flex-wrap gap-2">
+                  <button type="button" className="rounded-lg bg-indigo-600 px-3 py-2 text-xs font-bold text-white"
+                    onClick={() => onLaunchTheater?.(entry.courseId, { actionType: 'assignment', assignmentId: entry.id })}>
+                    {submission || overdue ? 'View Assignment' : 'Open & Submit'}
+                  </button>
+                  {entry.attachmentDataOrUrl && /^(https?:|data:)/i.test(entry.attachmentDataOrUrl) && (
+                    <a className="rounded-lg border border-indigo-300 px-3 py-2 text-xs font-bold text-indigo-700 dark:text-indigo-300"
+                      href={entry.attachmentDataOrUrl} download={entry.attachmentName || 'assignment-brief'}>Download Brief</a>
+                  )}
+                </div>
+              </article>
+            );
+          });
+        })()}
+      </section>
+    );
+  }
+
+  const supportContext = {
+    courseId: detailCourse?.id || activePlaylistId,
+    courseTitle: detailCourse?.title || selectedPlaylist?.title,
+    ...(studentTab === 'study' && studyMode === 'pdf' ? { page: drawerPage } :
+      studentTab === 'study' && activeVideo ? {
+        lectureId: activeVideo.id || activeVideo._id, lectureTitle: activeVideo.title, timestamp: currentVideoTime,
+      } : {}),
+    surface: 'Student workspace',
+  };
 
   return (
     <MotionConfig reducedMotion="user">
@@ -1126,112 +1168,144 @@ export default function StudentWorkspace({
         </div>
       )}
 
-      {/* Hover-Only Left Sidebar (w-16 default -> w-56 on hover; Hidden in Distraction-Free Modes) */}
       {!isDistractionFreeMode && (
-        <aside
-          aria-label="Student Workspace Sidebar"
-          onMouseEnter={() => setSidebarHovered(true)}
-          onMouseLeave={() => setSidebarHovered(false)}
-          className={`sticky top-14 self-start h-[calc(100dvh-3.5rem)] z-10 flex flex-col shrink-0 border-r border-slate-200 dark:border-slate-800/80 bg-white/80 dark:bg-[#0d111d]/90 transition-all duration-200 overflow-visible md:overflow-y-auto md:overflow-x-hidden ${
-            (sidebarHovered || enrolledMenuOpen) ? 'w-16 md:w-56' : 'w-16'
-          }`}
-        >
-          <nav className="p-2.5 pt-4 space-y-1.5 flex-1">
-            {sidebarItems.map((tab) => {
-              const Icon = tab.icon;
-              const active = drawerOpen ? drawerTab === tab.id : studentTab === tab.id;
-              const isCourses = tab.id === 'playlists';
-              const control = (
-                <button
-                  aria-label={tab.label}
-                  aria-expanded={isCourses ? enrolledMenuOpen : undefined}
-                  aria-controls={isCourses ? 'enrolled-course-links' : undefined}
-                  ref={isCourses ? enrolledTrigger : undefined}
-                  onFocus={isCourses ? () => setEnrolledMenuOpen(true) : undefined}
-                  aria-current={active ? 'page' : undefined}
-                  key={tab.id}
-                  type="button"
-                  title={tab.label}
-                  onClick={() => {
-                    if (tab.id === 'notes' || tab.id === 'cheatsheets') {
-                      setDrawerTab(tab.id);
-                      setDrawerOpen(true);
-                      return;
-                    }
-                    setDrawerOpen(false);
-                    if (tab.id === 'assessments') {
-                      setAssignmentCourseId('');
-                      setAssignmentView(false);
-                    }
-                    setStudentTab(tab.id);
-                  }}
-                  className={`relative w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-xs sm:text-sm font-semibold transition-colors cursor-pointer ${
-                    !(sidebarHovered || enrolledMenuOpen) ? 'justify-center' : 'justify-center md:justify-start'
-                  } ${
-                    active
-                      ? 'text-indigo-600 dark:text-indigo-300'
-                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800/60 border border-transparent'
-                  }`}
-                >
-                  {active && (
-                    <motion.span
-                      layoutId="student-nav-pill"
-                      transition={
-                        prefersReducedMotion
-                          ? { duration: 0 }
-                          : { type: 'spring', stiffness: 420, damping: 32 }
-                      }
-                      aria-hidden="true"
-                      className="absolute inset-0 rounded-xl bg-indigo-500/15 border border-indigo-500/35 pointer-events-none"
-                    />
-                  )}
-                  <Icon className={`relative z-10 w-4 h-4 shrink-0 ${active ? 'text-indigo-500 dark:text-indigo-400' : ''}`} />
-                  {(sidebarHovered || enrolledMenuOpen) && <span className="relative z-10 hidden truncate whitespace-nowrap md:inline">{tab.label}</span>}
-                </button>
-              );
-
-              if (!isCourses) return control;
-              return (
-                <div key={tab.id} className="relative" onMouseEnter={() => setEnrolledMenuOpen(true)}
-                  onMouseLeave={(event) => {
-                    if (!event.currentTarget.contains(document.activeElement)) setEnrolledMenuOpen(false);
-                  }}
-                  onBlur={(event) => {
-                    if (!event.currentTarget.contains(event.relatedTarget)) setEnrolledMenuOpen(false);
-                  }}
-                  onKeyDown={(event) => {
-                    if (event.key === 'Escape' && enrolledMenuOpen) {
-                      event.stopPropagation();
-                      enrolledTrigger.current?.focus();
-                      setEnrolledMenuOpen(false);
-                    }
-                  }}>
-                  {control}
-                  <ul id="enrolled-course-links" hidden={!enrolledMenuOpen}
-                    className="space-y-1 rounded-lg border border-slate-200 bg-white p-2 dark:border-slate-700 dark:bg-slate-900 max-md:absolute max-md:left-full max-md:top-0 max-md:w-[min(14rem,calc(100vw-5rem))] max-md:max-h-[60dvh] max-md:overflow-y-auto max-md:shadow-lg md:ml-2 md:mt-1 md:rounded-none md:border-y-0 md:border-r-0 md:bg-transparent md:py-0">
-                    {assignedPlaylists.length === 0 && <li className="px-2 py-1 text-xs text-slate-500">No enrolled courses</li>}
-                    {assignedPlaylists.map((course) => {
-                      const id = course.id || course._id;
-                      return <li key={id}>
-                        <button type="button" aria-current={id === activePlaylistId ? 'true' : undefined} className="w-full break-words rounded-lg px-2 py-1.5 text-left text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800"
-                          onClick={() => {
-                            if (onLaunchTheater) onLaunchTheater(id);
-                            else { setSelectedPlaylistId(id); setStudentTab('overview'); }
-                            setDrawerOpen(false);
+        <>
+          <button ref={mobileNavTrigger} type="button" aria-expanded={mobileNavOpen} aria-controls="student-workspace-nav"
+            onClick={() => mobileNavOpen ? closeMobileNavigation() : setMobileNavOpen(true)}
+            className="fixed bottom-4 left-4 z-40 inline-flex items-center gap-2 rounded-full bg-indigo-700 px-4 py-2.5 text-sm font-semibold text-white shadow-lg shadow-indigo-900/20 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 md:hidden">
+            {mobileNavOpen ? <X className="size-4" aria-hidden="true" /> : <Menu className="size-4" aria-hidden="true" />}
+            {mobileNavOpen ? 'Close menu' : 'Menu'}
+          </button>
+          {mobileNavOpen && <div aria-hidden="true" onClick={closeMobileNavigation}
+            className="fixed inset-x-0 bottom-0 z-20 bg-slate-950/35 md:hidden"
+            style={{ top: headerHeight }} />}
+          <aside id="student-workspace-nav" aria-label="Student Workspace Sidebar"
+            style={{ '--student-header-height': headerHeight + 'px' }}
+            onKeyDown={(event) => {
+              if (event.key !== 'Escape') return;
+              if (mobileNavOpen) closeMobileNavigation();
+              else if (enrolledMenuOpen) enrolledTrigger.current?.focus();
+              setEnrolledMenuOpen(false);
+            }}
+            className={(mobileNavOpen ? 'flex' : 'hidden md:flex') + ' fixed bottom-16 left-3 top-[calc(var(--student-header-height)+0.5rem)] z-30 w-[min(17rem,calc(100vw-1.5rem))] flex-col overflow-y-auto overscroll-contain rounded-2xl border border-slate-200 bg-white shadow-xl shadow-slate-900/10 dark:border-slate-800 dark:bg-[#0d111d] md:sticky md:bottom-auto md:left-auto md:top-[var(--student-header-height)] md:h-[calc(100dvh-var(--student-header-height))] md:w-60 md:shrink-0 md:self-start md:rounded-none md:border-y-0 md:border-l-0 md:shadow-none'}>
+            <nav aria-label="Student navigation" className="flex-1 space-y-4 p-3 sm:p-4">
+              {sidebarGroups.map(([group, accent, items]) => (
+                <div key={group} className="space-y-1">
+                  <p className={'px-2.5 pb-1 text-[11px] font-bold uppercase tracking-wider ' + accent}>{group}</p>
+                  {items.map(({ id, label, icon: Icon }) => {
+                    const current = drawerOpen ? id === 'library' : studentTab === id || (id === 'library' && studentTab === 'flashcards');
+                    const hasCourses = id === 'playlists' && assignedPlaylists.length > 0;
+                    return (
+                      <div
+                        key={id}
+                        onMouseEnter={() => {
+                          if (!hasCourses) return;
+                          if (hoverCoursesGroupTimerRef.current) clearTimeout(hoverCoursesGroupTimerRef.current);
+                          setEnrolledMenuOpen(true);
+                        }}
+                        onMouseLeave={() => {
+                          if (!hasCourses) return;
+                          if (hoverCoursesGroupTimerRef.current) clearTimeout(hoverCoursesGroupTimerRef.current);
+                          hoverCoursesGroupTimerRef.current = setTimeout(() => {
                             setEnrolledMenuOpen(false);
-                          }}>{course.title}</button>
-                      </li>;
-                    })}
-                  </ul>
+                          }, 180);
+                        }}
+                      >
+                        <div className={'relative flex items-center rounded-xl border transition-colors duration-150 ' + (current
+                          ? 'border-indigo-200 text-indigo-950 dark:border-indigo-900 dark:text-indigo-100'
+                          : 'border-transparent text-slate-700 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800/70')}>
+                          {current && (
+                            <motion.span
+                              layoutId="student-nav-pill"
+                              aria-hidden="true"
+                              transition={prefersReducedMotion ? { duration: 0 } : { type: 'spring', stiffness: 460, damping: 34 }}
+                              className="absolute inset-0 rounded-xl bg-indigo-50 dark:bg-indigo-950/80 z-0"
+                            />
+                          )}
+                          <button type="button" aria-current={current ? 'page' : undefined} onClick={() => navigate(id)}
+                            className="relative z-10 flex min-h-10 min-w-0 flex-1 items-center gap-2.5 rounded-xl px-2.5 text-left text-sm font-semibold focus-visible:outline-2 focus-visible:outline-indigo-500">
+                            <Icon className={'size-4 shrink-0 ' + accent} aria-hidden="true" />
+                            <span className="min-w-0 flex-1">{label}</span>
+                            {id === 'broadcasts' && unreadAnnouncements > 0 && <span aria-label={unreadAnnouncements + ' unread'}
+                              className="rounded-full bg-violet-100 px-1.5 text-xs tabular-nums text-violet-950 dark:bg-violet-900 dark:text-violet-100">{unreadAnnouncements}</span>}
+                          </button>
+                          {hasCourses && <button type="button" ref={enrolledTrigger} aria-label="Quick course links" aria-expanded={enrolledMenuOpen}
+                            aria-controls="enrolled-course-links" onClick={() => setEnrolledMenuOpen(!enrolledMenuOpen)}
+                            className="relative z-10 mr-0.5 grid size-9 shrink-0 place-items-center rounded-lg transition-colors duration-[180ms] ease-[cubic-bezier(0.22,1,0.36,1)] hover:bg-indigo-100/70 focus-visible:outline-2 focus-visible:outline-indigo-500 motion-reduce:transition-none dark:hover:bg-indigo-900/70">
+                            <ChevronDown className={'size-4 transition-transform duration-[180ms] ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none ' + (enrolledMenuOpen ? 'rotate-180' : '')} aria-hidden="true" />
+                          </button>}
+                        </div>
+                        <AnimatePresence initial={false}>
+                          {hasCourses && enrolledMenuOpen && (
+                            <motion.ul
+                              id="enrolled-course-links"
+                              initial={prefersReducedMotion ? false : { opacity: 0, y: -4 }}
+                              animate={{ opacity: 1, y: 0 }}
+                              exit={prefersReducedMotion ? undefined : { opacity: 0, y: -4 }}
+                              transition={{ duration: prefersReducedMotion ? 0 : 0.18, ease: [0.22, 1, 0.36, 1] }}
+                              className="pt-1.5 pb-1 ml-4 space-y-1 border-l border-indigo-200 pl-2 dark:border-indigo-800"
+                            >
+                              {assignedPlaylists.map((course) => {
+                                const courseId = String(course.id || course._id);
+                                const active = studentTab === 'playlists' && !drawerOpen && courseDetailId === courseId;
+
+                                return (
+                                  <li key={courseId}>
+                                    <button
+                                      type="button"
+                                      aria-current={active ? 'location' : undefined}
+                                      onClick={() => openCourseDetails(courseId)}
+                                      className="group flex min-h-9 w-full items-center gap-2 break-words rounded-lg px-2.5 py-1.5 text-left text-xs font-medium text-slate-700 transition-all duration-[180ms] ease-[cubic-bezier(0.22,1,0.36,1)] hover:bg-indigo-50/90 hover:text-indigo-950 focus-visible:outline-2 focus-visible:outline-indigo-500 aria-[current=location]:bg-indigo-100 aria-[current=location]:text-indigo-900 motion-reduce:transition-none dark:text-slate-300 dark:hover:bg-indigo-950/80 dark:hover:text-indigo-100 dark:aria-[current=location]:bg-indigo-900 dark:aria-[current=location]:text-indigo-100"
+                                    >
+                                      <span
+                                        className={`size-1.5 shrink-0 rounded-full transition-transform duration-[180ms] ease-[cubic-bezier(0.22,1,0.36,1)] group-hover:scale-125 motion-reduce:transition-none ${
+                                          active ? 'bg-indigo-600 dark:bg-indigo-300' : 'bg-indigo-400'
+                                        }`}
+                                        aria-hidden="true"
+                                      />
+                                      <span className="min-w-0 flex-1">{course.title}</span>
+                                    </button>
+                                  </li>
+                                );
+                              })}
+                            </motion.ul>
+                          )}
+                        </AnimatePresence>
+                      </div>
+                    );
+                  })}
                 </div>
-              );
-            })}
-          </nav>
-        </aside>
+              ))}
+            </nav>
+            <div className="space-y-1 border-t border-slate-200 bg-slate-50/80 p-3 dark:border-slate-800 dark:bg-slate-950/35 sm:p-4">
+              {[
+                { id: 'doubt', label: 'Ask or Report', icon: DoubtShortcutIcon },
+                { id: 'technical', label: 'Technical Support', icon: HelpShortcutIcon },
+              ].map(({ id, label, icon: Icon }) => (
+                <button key={id} type="button"
+                  onClick={() => { setMobileNavOpen(false); setSupportSnapshot(supportContext); setSupportMode(id); }}
+                  className="flex min-h-10 w-full items-center gap-2.5 rounded-xl px-2.5 text-left text-sm font-semibold text-slate-700 transition-all duration-150 hover:bg-white active:scale-[0.99] focus-visible:outline-2 focus-visible:outline-indigo-500 dark:text-slate-300 dark:hover:bg-slate-800">
+                  <Icon className="size-4 shrink-0 text-indigo-500" aria-hidden="true" />{label}
+                </button>
+              ))}
+            </div>
+          </aside>
+        </>
       )}
 
+      <AnimatePresence>
+        {supportMode && <SupportDesk mode={supportMode} context={supportSnapshot || supportContext} courses={assignedPlaylists} onClose={() => setSupportMode(null)} />}
+      </AnimatePresence>
+
       {/* Main Content Container */}
-      <div className="flex-1 min-w-0 max-w-7xl mx-auto px-4 sm:px-6 pt-6 pb-10 space-y-6">
+      <motion.div
+        key={drawerOpen ? `drawer-${drawerTab}` : studentTab}
+        initial={prefersReducedMotion ? false : { opacity: 0, y: 6 }}
+        animate={{ opacity: 1, y: 0 }}
+        transition={{ duration: prefersReducedMotion ? 0 : 0.18, ease: [0.22, 1, 0.36, 1] }}
+        className="flex-1 min-w-0 max-w-7xl mx-auto px-4 sm:px-6 pt-6 pb-20 md:pb-10 space-y-6"
+      >
+        {workspaceSyncWarning && <p role="status" className="rounded-xl border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900 dark:border-amber-800 dark:bg-amber-950 dark:text-amber-200">{workspaceSyncWarning}</p>}
 
         {drawerOpen && !isExamOpen ? (
         <StudySideDrawer
@@ -1239,7 +1313,7 @@ export default function StudentWorkspace({
           onClose={() => setDrawerOpen(false)}
           activeTab={drawerTab}
           savedNotes={savedNotes}
-          materials={materials}
+          materials={libraryMaterials}
           initialMaterialId={drawerMaterialId}
           initialPage={drawerPage}
           onJumpToSource={handleJumpToSource}
@@ -1247,146 +1321,116 @@ export default function StudentWorkspace({
           studentId={studentId || DEFAULT_STUDENT_ID}
         />
         ) : <>
-        {/* Student home */}
         {studentTab === 'overview' && (
-          <DashboardErrorBoundary fallbackTitle="Student Dashboard Overview failed to render">
-            <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 max-w-7xl mx-auto">
-              {/* Top-Left (lg:col-span-8): Continue Learning Hero OR Request Course Enrollment */}
-              <motion.div className="lg:col-span-8" {...getModuleRevealProps(0)}>
-                <DashboardErrorBoundary fallbackTitle="Continue Learning card error">
-                  {assignedPlaylists.length === 0 ? (
-                    <CourseEnrollmentCard
-                      studentId={studentId}
-                      studentName={studentName}
-                      studentEmail={studentEmail}
-                    />
-                  ) : (
-                    <StudentHomeCourses courses={visibleHomeCourses}
-                      onResume={resumeDashboardCourse}
-                      onCertificate={(courseId) => {
-                        const cert = listUserCertificates(studentId || DEFAULT_STUDENT_ID)
-                          .find((item) => (item.course_id || item.courseId) === courseId);
-                        if (isCertificateSigned(cert)) setPreviewCertificate(cert);
-                        else setStudentTab('certificates');
-                      }}
-                      onAssignments={(courseId) => {
-                        setAssignmentCourseId(courseId);
-                        setAssignmentView(true);
-                        setStudentTab('assessments');
-                      }} />
-                  )}
-                </DashboardErrorBoundary>
-              </motion.div>
-
-              {/* Top-Right (lg:col-span-4): Spaced Repetition Queue */}
-              <motion.div className="lg:col-span-4" {...getModuleRevealProps(1)}>
-                <DashboardErrorBoundary fallbackTitle="Spaced Repetition card error">
-                  <SpacedRepetitionCard
-                    dueCount={homeCourseId ? courseDueFlashcards.length : dueFlashcards.length}
-                    maturedCount={homeCourseId ? courseMaturedDueCount : maturedDueCount}
-                    scheduledCount={homeCourseId ? courseHiddenScheduledCount : hiddenScheduledCount}
-                    onStartDrill={() => setStudentTab('flashcards')}
-                  />
-                </DashboardErrorBoundary>
-              </motion.div>
-
-              {visibleHomeCourses.length > 0 && (
-                <div className="lg:col-span-12">
-                  <DashboardErrorBoundary fallbackTitle="Learning agenda could not load">
-                    <StudentLearningAgenda courses={visibleHomeCourses} assignments={practicalAssignments}
-                      submissions={submissionsByAssignment} dueReviewCount={dueFlashcards.length} now={assignmentNow}
-                      onAssignment={openDashboardAssignment} onResume={(course) => resumeDashboardCourse(course, false)}
-                      onReview={() => setStudentTab('flashcards')} />
-                  </DashboardErrorBoundary>
-                </div>
+          <DashboardErrorBoundary fallbackTitle="Student Home could not load">
+            <div className="space-y-5">
+              <h1 className="text-2xl font-extrabold tracking-tight">Home</h1>
+              {assignedPlaylists.length === 0 ? (
+                <CoursesAvailableView studentId={studentId} summary onBrowse={() => navigate('courses_available')} />
+              ) : (
+                <StudentHomeCourses courses={visibleHomeCourses}
+                  onResume={resumeDashboardCourse}
+                  onCertificate={(courseId) => {
+                    const cert = listUserCertificates(studentId || DEFAULT_STUDENT_ID)
+                      .find((item) => (item.course_id || item.courseId) === courseId);
+                    if (isCertificateSigned(cert)) setPreviewCertificate(cert);
+                    else setStudentTab('certificates');
+                  }}
+                  onAssignments={(courseId) => {
+                    setAssignmentCourseId(courseId);
+                    setAssignmentView(true);
+                    setStudentTab('assessments');
+                  }} />
               )}
-
-              {/* Course progress */}
-              <motion.div className="lg:col-span-12" {...getModuleRevealProps(2)}>
-                <DashboardErrorBoundary fallbackTitle="Course Progress error">
-                  <ModuleMatrix
-                    key={homeCourseId}
-                    courseGroups={homeCourses}
-                    initialCourseId={homeCourseId}
-                    onLaunchModule={(row) => {
-                      if (row.isLocked) return;
-                      if (row.type === 'playlist') {
-                        if (!canLaunchCourseLesson(row)) return;
-                        onLaunchTheater?.(row.courseId, {
-                          itemId: row.id, pageNumber: row.lastPage,
-                          actionType: row.lessonAction,
-                        });
-                      } else if (row.type === 'pdf') {
-                        setDrawerMaterialId(row.id);
-                        setDrawerPage(row.lastPage || 1);
-                        setDrawerTab('cheatsheets');
-                        setDrawerOpen(true);
-                      }
-                    }}
-                    onOpenNotes={() => {
-                      setDrawerTab('notes');
-                      setDrawerOpen(true);
-                    }}
-                  />
-                </DashboardErrorBoundary>
-              </motion.div>
-
-              {/* Middle-Left (lg:col-span-8): AI Suggested Remediation */}
-              <motion.div className="lg:col-span-8" {...getModuleRevealProps(3)}>
-                <DashboardErrorBoundary fallbackTitle="AI Suggested Content card error">
-                  <AISuggestedCard
-                    remediations={bentoRemediations}
-                    onOpenPdfChunk={(rem) => {
-                      if (rem?.rec) {
-                        handleLoadRecommendation(rem.rec);
-                        return;
-                      }
-                      if (rem?.materialId) {
-                        setSelectedMaterialId(rem.materialId);
-                      }
-                      setStudyMode('pdf');
-                      setStudentTab('study');
-                    }}
-                    onLaunchSixQuestionDrill={(rem) => {
-                      const targetQuiz = rem?.quiz || activeQuiz;
-                      if (targetQuiz) handleStartExam(targetQuiz);
-                      else setStudentTab('assessments');
-                    }}
-                  />
-                </DashboardErrorBoundary>
-              </motion.div>
-
-              {/* Middle-Right (lg:col-span-4): Cohort Standings */}
-              <motion.div className="lg:col-span-4" {...getModuleRevealProps(4)}>
-                <DashboardErrorBoundary fallbackTitle="Cohort Standings card error">
-                  <CohortStandingsCard
-                    key={activityTick}
-                    streakDays={computedStreakDays}
-                    longestStreak={realStreakStats.longestStreak}
-                    consistency30dPct={realStreakStats.consistency30dPct}
-                    cohortLeaderScore={cohortMetrics.cohortLeader}
-                    cohortAverageScore={cohortMetrics.cohortAverage}
-                    personalBestScore={cohortMetrics.personalBest ?? personalBestScore}
-                  />
-                </DashboardErrorBoundary>
-              </motion.div>
-
-
+              {visibleHomeCourses.length > 0 && (
+                <StudentLearningAgenda courses={visibleHomeCourses} assignments={practicalAssignments}
+                  submissions={submissionsByAssignment} dueReviewCount={dueFlashcards.length} now={assignmentNow}
+                  onAssignment={openDashboardAssignment} onAllAssignments={openAssignments}
+                  onResume={(course) => resumeDashboardCourse(course, false)}
+                  onReview={() => { setLibraryTab('flashcards'); setStudentTab('library'); }}
+                  recommendation={recommendation} />
+              )}
             </div>
           </DashboardErrorBoundary>
         )}
 
-      {/* TAB 1.5: MY COURSES (3x3 Cover-Card Grid) */}
-      {studentTab === 'playlists' && (
-        <StudentPlaylistView
+      {studentTab === 'playlists' && (detailCourse ? (
+        <section aria-label={detailCourse.title} className="space-y-4">
+          <header className="space-y-3 rounded-2xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
+            <button type="button" className="text-sm font-semibold text-indigo-700 hover:underline dark:text-indigo-300"
+              onClick={() => setCourseDetailId('')}>Back to My Courses</button>
+            <h1 className="break-words text-2xl font-extrabold tracking-tight">{detailCourse.title}</h1>
+            <div role="group" aria-label="Course sections" className="flex flex-wrap gap-1">
+              {['Lessons', 'Resources', 'Assignments', 'Progress'].map((section) => (
+                <button type="button" key={section} className={sectionControl} aria-pressed={courseSection === section}
+                  onClick={() => setCourseSection(section)}>{section}</button>
+              ))}
+            </div>
+          </header>
+          {['Lessons', 'Resources'].includes(courseSection) && (
+            <ModuleMatrix key={detailCourse.id + courseSection} courseGroups={[detailCourse]} view={courseSection}
+              onLaunchModule={launchProgressRow} onOpenNotes={() => {
+                setDrawerTab('notes');
+                setDrawerOpen(true);
+              }} />
+          )}
+          {courseSection === 'Assignments' && renderAssignments(detailCourse.id)}
+          {courseSection === 'Progress' && (
+            <section className="space-y-4 rounded-2xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
+              <h2 className="font-bold">Your Progress</h2>
+              <dl className="grid grid-cols-2 gap-4">
+                <div><dt className="text-sm text-slate-600 dark:text-slate-300">Course completion</dt>
+                  <dd className="text-xl font-bold">{detailCourse.completionPct}%</dd>
+                  <progress aria-label="Course completion" className="h-2 w-full accent-indigo-600" max="100" value={detailCourse.completionPct} />
+                </div>
+                <div><dt className="text-sm text-slate-600 dark:text-slate-300">Quiz mastery</dt>
+                  <dd className="text-xl font-bold">{detailCourse.masteryPct == null ? 'No quizzes' : detailCourse.masteryPct + '%'}</dd>
+                </div>
+              </dl>
+            </section>
+          )}
+        </section>
+      ) : (
+        <div className="space-y-5">
+          <StudentPlaylistView studentId={studentId} onLaunchCourse={(plId) => onLaunchTheater?.(plId)}
+            courses={homeCourses} onOpenCourse={openCourseDetails} onBrowse={() => navigate('courses_available')}
+            assignmentBadges={assignmentBadges} onOpenAssignments={(courseId) => {
+              openCourseDetails(courseId);
+              setCourseSection('Assignments');
+            }} />
+          {homeCourses.length > 0 && (
+            <CohortStandingsCard key={activityTick} streakDays={computedStreakDays} title="Cohort Rankings"
+              longestStreak={realStreakStats.longestStreak} consistency30dPct={realStreakStats.consistency30dPct}
+              personalBestScore={personalBestScore} />
+          )}
+        </div>
+      ))}
+
+      {studentTab === 'library' && (
+        <section aria-label="Study Library" className="space-y-4">
+          <h1 className="text-2xl font-extrabold tracking-tight">Study Library</h1>
+          <div role="group" aria-label="Study Library sections" className="flex flex-wrap gap-1">
+            {[
+              ['notes', 'My Notes'], ['cheatsheets', 'Course Materials'], ['flashcards', 'Flashcards'],
+            ].map(([id, label]) => <button type="button" key={id} className={sectionControl} aria-pressed={libraryTab === id}
+              onClick={() => setLibraryTab(id)}>{label}</button>)}
+          </div>
+          {libraryTab === 'flashcards' ? (
+            <FlashcardsView dueFlashcards={dueFlashcards} hiddenScheduledCount={hiddenScheduledCount} maturedDueCount={maturedDueCount}
+              onSimulateTimeJump={handleSimulateTimeJump} onReviewDecision={handleFlashcardSrs} />
+          ) : (
+            <StudySideDrawer isOpen activeTab={libraryTab} savedNotes={savedNotes} materials={libraryMaterials}
+              onJumpToSource={handleJumpToSource} formatTime={formatTime} studentId={studentId || DEFAULT_STUDENT_ID} />
+          )}
+        </section>
+      )}
+
+      {studentTab === 'courses_available' && (
+        <CoursesAvailableView
           studentId={studentId}
+          studentName={studentName}
+          studentEmail={studentEmail}
           onLaunchCourse={(plId) => onLaunchTheater?.(plId)}
-          assignmentBadges={assignmentBadges}
-          onOpenAssignments={(courseId) => {
-            setAssignmentCourseId(String(courseId));
-            setAssignmentView(true);
-            setStudentTab('assessments');
-          }}
         />
       )}
 
@@ -1582,6 +1626,13 @@ export default function StudentWorkspace({
               conceptIndex={activeMaterial?.topicIndex || []}
               userId={studentId || DEFAULT_STUDENT_ID}
               courseId={activePlaylistId || 'general'}
+              onReportIssue={(page) => {
+                setSupportSnapshot({
+                  ...supportContext, lectureId: activeMaterial?.lectureId, lectureTitle: activeMaterial?.title,
+                  timestamp: undefined, page, surface: 'Reference reader',
+                });
+                setSupportMode('inconsistency');
+              }}
               onBack={() => {
                 setStudyMode('video');
                 setStudentTab('overview');
@@ -1603,58 +1654,7 @@ export default function StudentWorkspace({
               className="rounded-xl px-3 py-2 text-xs font-bold aria-pressed:bg-indigo-100 dark:aria-pressed:bg-indigo-950">Assignments</button>
           </div>
           {assignmentView ? (
-            <section aria-label="Course assignments" className="space-y-4">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <h2 className="font-bold text-slate-900 dark:text-slate-100">Assignments</h2>
-                <select aria-label="Filter assignments by course" value={assignmentCourseId}
-                  onChange={(event) => setAssignmentCourseId(event.target.value)}
-                  className="rounded-xl border border-slate-200 bg-transparent px-3 py-2 text-xs dark:border-slate-700">
-                  <option value="">All enrolled courses</option>
-                  {[...enrolledTitles].map(([id, title]) => <option key={id} value={id}>{title}</option>)}
-                </select>
-              </div>
-              {(() => {
-                const visible = practicalAssignments.filter((entry) => !assignmentCourseId || String(entry.courseId) === assignmentCourseId);
-                if (!visible.length) return <p className="text-sm text-slate-500">No assignments for this course yet.</p>;
-                return visible.map((entry) => {
-                  const submission = submissionsByAssignment.get(entry.id);
-                  const due = assignmentDueAt(entry);
-                  const overdue = due !== null && due <= assignmentNow;
-                  const minutesLeft = due === null ? 0 : Math.max(1, Math.ceil((due - assignmentNow) / 60_000));
-                  const timeLeft = minutesLeft >= 60 ? `${Math.floor(minutesLeft / 60)}h ${minutesLeft % 60}m` : `${minutesLeft}m`;
-                  const status = submission?.status === 'graded' ? 'Graded' : submission ? 'Submitted' : 'Pending';
-                  return (
-                    <article key={entry.id} className="space-y-2 rounded-xl border border-slate-200 p-4 dark:border-slate-800">
-                      <div className="flex flex-wrap items-start justify-between gap-2">
-                        <div>
-                          <p className="text-xs text-slate-500">{enrolledTitles.get(String(entry.courseId))}{entry.moduleId ? '' : ' ? Course-wide'}</p>
-                          <h3 className="font-bold">{entry.title}</h3>
-                        </div>
-                        <span className="rounded-full bg-indigo-100 px-2.5 py-1 text-xs font-bold text-indigo-800 dark:bg-indigo-950 dark:text-indigo-200">{status}</span>
-                      </div>
-                      <p className="text-sm text-slate-600 dark:text-slate-300">{entry.prompt}</p>
-                      <p className="text-xs text-slate-600 dark:text-slate-300">
-                        {due === null ? 'No deadline' : <>Due <time dateTime={new Date(due).toISOString()}>{new Date(due).toLocaleString()}</time>
-                          {!submission && (overdue ? ' ? Deadline passed' : ` ? ${timeLeft} left`)}</>}
-                      </p>
-                      {submission?.status === 'graded' && submission.scorePct != null && (
-                        <p className="text-xs font-bold text-emerald-700 dark:text-emerald-400">Score {submission.scorePct}%</p>
-                      )}
-                      <div className="flex flex-wrap gap-2">
-                        <button type="button" className="rounded-lg bg-indigo-600 px-3 py-2 text-xs font-bold text-white"
-                          onClick={() => onLaunchTheater?.(entry.courseId, { actionType: 'assignment', assignmentId: entry.id })}>
-                          {submission || overdue ? 'View Assignment' : 'Open & Submit'}
-                        </button>
-                        {entry.attachmentDataOrUrl && /^(https?:|data:)/i.test(entry.attachmentDataOrUrl) && (
-                          <a className="rounded-lg border border-indigo-300 px-3 py-2 text-xs font-bold text-indigo-700 dark:text-indigo-300"
-                            href={entry.attachmentDataOrUrl} download={entry.attachmentName || 'assignment-brief'}>Download Brief</a>
-                        )}
-                      </div>
-                    </article>
-                  );
-                });
-              })()}
-            </section>
+            renderAssignments()
           ) : <>
           <div>
             <h2 className="font-bold text-base text-slate-900 dark:text-slate-100">
@@ -1717,7 +1717,7 @@ export default function StudentWorkspace({
                   if (activeQuiz) handleStartExam(activeQuiz);
                   else setStudentTab('assessments');
                 }}
-                onReviewFlashcards={() => setStudentTab('flashcards')}
+                onReviewFlashcards={() => { setLibraryTab('flashcards'); setStudentTab('library'); }}
               />
             </div>
           )}
@@ -1734,6 +1734,12 @@ export default function StudentWorkspace({
               />
             </div>
           )}
+        </div>
+      )}
+
+      {studentTab === 'broadcasts' && (
+        <div className="max-w-5xl mx-auto">
+          <BroadcastMessagesPanel userId={studentId || DEFAULT_STUDENT_ID} />
         </div>
       )}
 
@@ -1832,7 +1838,7 @@ export default function StudentWorkspace({
         );
       })()}
         </>}
-      </div>
+      </motion.div>
 
       {previewCertificate && (() => {
         const current = listUserCertificates(studentId || DEFAULT_STUDENT_ID).find((cert) => cert.id === previewCertificate.id);

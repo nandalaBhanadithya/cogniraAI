@@ -13,18 +13,24 @@ describe('UI Theme Parity, Exclusive Tabs, Analytics Persistence & Search/Notifi
     document.documentElement.classList.remove('dark');
   });
 
-  it('CourseTheater renders only the active tab (AI Tutor hides Lecture Curriculum & Saved Notes) with Dark/Light theme classes', () => {
+  it('keeps Course Outline available when opening the AI Tutor with Dark/Light theme classes', () => {
     render(<PlaylistTheater studentId="stu-tab-test" />);
 
     // Default Curriculum tab shows Lecture Curriculum, without Saved Notes stacked above
-    expect(screen.getByText('Lecture Curriculum')).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: 'Course Outline' })).toBeInTheDocument();
     expect(screen.queryByText(/Saved Notes \(/i)).not.toBeInTheDocument();
 
     // Switching to AI Tutor hides Lecture Curriculum & Saved Notes completely
-    fireEvent.click(screen.getByRole('button', { name: 'AI Tutor' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Ask AI Tutor' }));
     expect(screen.getByTestId('course-socratic-tutor')).toBeInTheDocument();
-    expect(screen.queryByText('Lecture Curriculum')).not.toBeInTheDocument();
+    expect(screen.getByRole('complementary', { name: 'Course outline' })).toBeInTheDocument();
     expect(screen.queryByText(/Saved Notes \(/i)).not.toBeInTheDocument();
+
+    const outlineButton = screen.getByRole('button', { name: 'Course Outline' });
+    fireEvent.click(outlineButton);
+    expect(outlineButton).toHaveAttribute('aria-expanded', 'true');
+    fireEvent.keyDown(screen.getByRole('complementary', { name: 'Course outline' }), { key: 'Escape' });
+    expect(outlineButton).toHaveAttribute('aria-expanded', 'false');
 
     // Theme parity: both Light surface (bg-white) and Dark surface (dark:bg-slate-900/90) classes are present
     const tutorCard = screen.getByTestId('course-socratic-tutor');

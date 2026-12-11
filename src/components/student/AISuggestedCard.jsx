@@ -58,7 +58,7 @@ export default function AISuggestedCard({
                     <span>{item?.classification || 'Needs Review'}</span>
                   </span>
                   <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
-                    {item?.pageRef || (item?.pageNum ? `Page ${item.pageNum}` : 'Pages 1–3')}
+                    {String(item?.pageRef || (item?.pageNum ? `Page ${item.pageNum}` : 'Pages 1–3')).replace(/â€“|â€”|\uFFFD/g, '–')}
                   </span>
                 </div>
                 <h4 className="text-sm font-bold text-slate-900 dark:text-slate-100">

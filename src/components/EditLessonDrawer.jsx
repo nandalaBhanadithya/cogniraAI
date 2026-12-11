@@ -27,7 +27,7 @@ import {
   attachExistingPdfToLecture,
   removeDocumentFromLecture,
 } from '../services/playlistClient';
-import { getCachedMaterials, savePdfBinaryToVault } from '../services/dbClient';
+import { getCachedMaterials, savePdfBinaryToVault, uploadPdfBinaryToCloud } from '../services/dbClient';
 import { extractDocumentLossless, stripRawXmlMarkup } from '../services/documentExtractor';
 import { DEFAULT_SCORE_BANDS, normalizeScoreBands } from '../services/gatingEngine';
 import { transcribeVideoToVtt } from '../services/transcriptionService';
@@ -85,6 +85,8 @@ export default function EditLessonDrawer({
   const [previewAssetIdx, setPreviewAssetIdx] = useState(0);
   const [previewPage, setPreviewPage] = useState(1);
   const [primaryDoc, setPrimaryDoc] = useState(null);
+  const [customComponents, setCustomComponents] = useState({ video: true, notes: true, quiz: true });
+  const [customDropdownOpen, setCustomDropdownOpen] = useState(false);
   const [saving, setSaving] = useState(false);
   const [confirmDiscardOpen, setConfirmDiscardOpen] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
@@ -147,6 +149,19 @@ export default function EditLessonDrawer({
       setAuthoringType(
         isCombinedMode ? 'combined' : isDocMode ? 'document' : isQuizMode ? 'quiz' : 'video'
       );
+      if (Array.isArray(lecture.components) && lecture.components.length > 0) {
+        setCustomComponents({
+          video: lecture.components.includes('video'),
+          notes: lecture.components.includes('notes') || lecture.components.includes('document'),
+          quiz: lecture.components.includes('quiz'),
+        });
+      } else {
+        setCustomComponents({
+          video: lecture.includeVideo ?? (hasVid || isCombinedMode),
+          notes: lecture.includeNotes ?? (hasDoc || isCombinedMode),
+          quiz: lecture.includeQuiz ?? ((lecture.cached_mcqs || []).length > 0 || isCombinedMode),
+        });
+      }
       setRawLink(isBlob ? '' : existingUrl);
       setVideoSourceMode(
         isDocMode ? 'document' : initialVideoMode === 'upload' || isBlob ? 'upload' : 'link'
@@ -170,6 +185,8 @@ export default function EditLessonDrawer({
       setLessonScoreBands(DEFAULT_SCORE_BANDS);
       setBundledAssets([]);
       setPrimaryDoc(null);
+      setCustomComponents({ video: true, notes: true, quiz: true });
+      setCustomDropdownOpen(false);
       setVideoSourceMode(initialVideoMode === 'upload' ? 'upload' : 'link');
       setLinkInfo(resolveVideoLink(''));
     }
@@ -293,6 +310,14 @@ export default function EditLessonDrawer({
     let finalProvider = lecture?.providerType || '';
     let finalThumbnail = lecture?.thumbnailUrl || '';
 
+    const customHasVideo = authoringType === 'video' || (authoringType === 'combined' && customComponents.video);
+    const customHasNotes = authoringType === 'document' || (authoringType === 'combined' && customComponents.notes);
+    const customHasQuiz = authoringType === 'quiz' || (authoringType === 'combined' && customComponents.quiz);
+    if (authoringType === 'combined' && !customHasVideo && !customHasNotes && !customHasQuiz) {
+      setErrorMsg('Select at least one component in Custom Combination.');
+      return;
+    }
+
     if (authoringType === 'quiz') {
       finalVideoUrl = '';
       finalEmbedUrl = '';
@@ -371,6 +396,20 @@ export default function EditLessonDrawer({
           : null;
       const effectiveNotes = stripRawXmlMarkup(notesText).trim();
 
+      const selectedComponents = [
+        customHasVideo ? 'video' : null,
+        customHasNotes ? 'notes' : null,
+        customHasQuiz ? 'quiz' : null,
+      ].filter(Boolean);
+      const resolvedContentType =
+        authoringType !== 'combined'
+          ? authoringType
+          : selectedComponents.length === 1
+          ? selectedComponents[0] === 'notes'
+            ? 'document'
+            : selectedComponents[0]
+          : 'combined';
+
       let savedItem = null;
       let syncStatus = 'local';
       if (mode === 'edit' && lecture) {
@@ -397,8 +436,12 @@ export default function EditLessonDrawer({
               : null,
           score_bands: useCustomScoreBands ? normalizeScoreBands(lessonScoreBands) : null,
           assets: bundledAssets,
-          content_type: authoringType,
-          primary_document: authoringType === 'document' || authoringType === 'combined' ? primaryDoc : null,
+          content_type: resolvedContentType,
+          includeVideo: customHasVideo,
+          includeNotes: customHasNotes,
+          includeQuiz: customHasQuiz,
+          components: selectedComponents,
+          primary_document: customHasNotes ? primaryDoc : null,
           ...(docChunks && docChunks.length > 0 ? { attachedChunks: docChunks } : {}),
           ...subtitleFields,
           ...(autoGenerateVtt ? { transcriptionStatus: 'ready' } : {}),
@@ -433,8 +476,12 @@ export default function EditLessonDrawer({
               : null,
           score_bands: useCustomScoreBands ? normalizeScoreBands(lessonScoreBands) : null,
           assets: bundledAssets,
-          content_type: videoSourceMode === 'document' ? 'document' : 'video',
-          primary_document: videoSourceMode === 'document' ? primaryDoc : null,
+          content_type: resolvedContentType,
+          includeVideo: customHasVideo,
+          includeNotes: customHasNotes,
+          includeQuiz: customHasQuiz,
+          components: selectedComponents,
+          primary_document: customHasNotes ? primaryDoc : null,
           selectedChunks: docChunks || [],
           ...subtitleFields,
           videoMetadata: {
@@ -525,13 +572,15 @@ export default function EditLessonDrawer({
                 { id: 'video', label: 'Video Lecture' },
                 { id: 'document', label: 'Notes / Document' },
                 { id: 'quiz', label: 'Standalone Quiz' },
-                { id: 'combined', label: 'Combined' },
+                { id: 'combined', label: 'Custom Combination' },
               ].map((tab) => (
                 <button
                   key={tab.id}
                   type="button"
                   onClick={() => {
                     setAuthoringType(tab.id);
+                    if (tab.id === 'combined') setCustomDropdownOpen((v) => !v);
+                    else setCustomDropdownOpen(false);
                     if (tab.id === 'document') setVideoSourceMode('document');
                     else if (videoSourceMode === 'document') setVideoSourceMode('link');
                   }}
@@ -545,6 +594,59 @@ export default function EditLessonDrawer({
                 </button>
               ))}
             </div>
+
+            {authoringType === 'combined' && (
+              <div className="rounded-xl border border-indigo-500/30 bg-indigo-500/5 p-3 space-y-2 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-bold text-slate-800 dark:text-slate-100">
+                    Active Combination:{' '}
+                    <span className="text-indigo-600 dark:text-indigo-300">
+                      {[
+                        customComponents.video && 'Video',
+                        customComponents.notes && 'Notes / Document',
+                        customComponents.quiz && 'MCQs / Quiz',
+                      ]
+                        .filter(Boolean)
+                        .join(' + ') || 'Select components...'}
+                    </span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setCustomDropdownOpen((v) => !v)}
+                    className="text-[11px] font-semibold text-indigo-600 dark:text-indigo-300 underline cursor-pointer"
+                  >
+                    {customDropdownOpen ? 'Done' : 'Edit Components'}
+                  </button>
+                </div>
+                {customDropdownOpen && (
+                  <div className="grid grid-cols-3 gap-2">
+                    {[
+                      { key: 'video', label: 'Video' },
+                      { key: 'notes', label: 'Notes / Document' },
+                      { key: 'quiz', label: 'MCQs / Quiz' },
+                    ].map((comp) => (
+                      <label
+                        key={comp.key}
+                        className="flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 font-semibold cursor-pointer"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={Boolean(customComponents[comp.key])}
+                          onChange={(e) =>
+                            setCustomComponents((prev) => ({
+                              ...prev,
+                              [comp.key]: e.target.checked,
+                            }))
+                          }
+                          className="accent-indigo-600"
+                        />
+                        <span>{comp.label}</span>
+                      </label>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
 
             {authoringType === 'quiz' ? (
               <div className="p-4 rounded-xl bg-emerald-500/10 border border-emerald-500/30 space-y-2 text-xs">
@@ -567,7 +669,7 @@ export default function EditLessonDrawer({
               </div>
             ) : (
               <>
-                {(authoringType === 'video' || authoringType === 'combined') && (
+                {(authoringType === 'video' || (authoringType === 'combined' && customComponents.video)) && (
                   <div className="flex flex-wrap gap-3">
                     <label className="flex items-center gap-2 text-xs font-semibold text-slate-700 dark:text-slate-300 cursor-pointer">
                       <input
@@ -594,7 +696,7 @@ export default function EditLessonDrawer({
                   </div>
                 )}
 
-            {(authoringType === 'document' || authoringType === 'combined') && (
+            {(authoringType === 'document' || (authoringType === 'combined' && customComponents.notes)) && (
               <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 space-y-2.5 text-xs">
                 <label className="block font-bold text-slate-700 dark:text-slate-300">
                   {primaryDoc ? 'Replace Lesson Document (PDF, PPT, PPTX, DOCX)' : 'Lesson Document (PDF, PPT, PPTX, DOCX)'}
@@ -614,13 +716,15 @@ export default function EditLessonDrawer({
                       : 'ppt';
                     const docId = `doc-${Date.now()}`;
                     let extracted = null;
+                    let pdfUrl;
                     if (docType === 'pdf' || docType === 'docx' || docType === 'ppt') {
                       try {
                         extracted = await extractDocumentLossless(f);
                         if (docType === 'pdf' && extracted?.arrayBuffer) {
-                          savePdfBinaryToVault(docId, extracted.arrayBuffer, {
+                          pdfUrl = (await uploadPdfBinaryToCloud(docId, extracted.arrayBuffer, { fileName: f.name }))?.pdfUrl;
+                          await savePdfBinaryToVault(docId, extracted.arrayBuffer, {
                             title: f.name,
-                            pageCount: extracted.pageCount || 1,
+                            totalPages: extracted.pageCount || 1, pages: extracted.pages, chunks: extracted.chunks, courseId, pdfUrl,
                           }).catch(() => {});
                         }
                       } catch {
@@ -646,7 +750,7 @@ export default function EditLessonDrawer({
                       type: docType,
                       title: cleanVideoTitleFromFilename(f.name) || f.name,
                       fileName: f.name,
-                      dataUrl,
+                      dataUrl, pdfUrl, courseId,
                       text: extracted?.text || '',
                       pages,
                       chunks: Array.isArray(extracted?.chunks) ? extracted.chunks : [],
@@ -710,6 +814,8 @@ export default function EditLessonDrawer({
                               userRole,
                             });
                             setPrimaryDoc(null);
+      setCustomComponents({ video: true, notes: true, quiz: true });
+      setCustomDropdownOpen(false);
                             setSelectedPdfId('');
                             const outcome = await removal;
                             if (!outcome.ok) {
@@ -720,6 +826,8 @@ export default function EditLessonDrawer({
                             return;
                           }
                           setPrimaryDoc(null);
+      setCustomComponents({ video: true, notes: true, quiz: true });
+      setCustomDropdownOpen(false);
                           setSelectedPdfId('');
                         }}
                         className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 text-rose-600 dark:text-rose-400 text-[11px] font-bold cursor-pointer"
@@ -732,7 +840,7 @@ export default function EditLessonDrawer({
                 )}
               </div>
             )}
-            {(authoringType === 'video' || authoringType === 'combined') && (videoSourceMode === 'upload' ? (
+            {(authoringType === 'video' || (authoringType === 'combined' && customComponents.video)) && (videoSourceMode === 'upload' ? (
               <div className="space-y-2">
                 {!selectedFile ? (
                   <div

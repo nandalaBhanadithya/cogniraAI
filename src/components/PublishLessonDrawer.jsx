@@ -2,15 +2,37 @@ import { useRef, useState } from 'react';
 import { downloadSampleMcqCsv, parseBulkLines } from './MCQStudioModal';
 import { createMainModule, addPlaylistItem, normalizeCourseModules, updateLectureItem } from '../services/playlistClient';
 import { extractDocumentLossless, stripRawXmlMarkup } from '../services/documentExtractor';
-import { savePdfBinaryToVault } from '../services/dbClient';
+import { savePdfBinaryToVault, uploadPdfBinaryToCloud } from '../services/dbClient';
 import { resolveVideoLink } from '../utils/videoLinkResolver';
 
 const modes = {
   video: 'Video Lecture',
   document: 'Notes / Document',
   quiz: 'Standalone Quiz',
-  combined: 'Combined (Video + Notes + MCQs)',
+  combined: 'Custom Combination',
 };
+const CUSTOM_COMPONENT_DEFS = [
+  { key: 'video', label: 'Video' },
+  { key: 'notes', label: 'Notes / Document' },
+  { key: 'quiz', label: 'MCQs / Quiz' },
+];
+function readCustomComponents(item) {
+  if (Array.isArray(item?.components) && item.components.length > 0) {
+    return {
+      video: item.components.includes('video'),
+      notes: item.components.includes('notes') || item.components.includes('document'),
+      quiz: item.components.includes('quiz'),
+    };
+  }
+  if (item?.includeVideo !== undefined || item?.includeNotes !== undefined || item?.includeQuiz !== undefined) {
+    return {
+      video: Boolean(item.includeVideo),
+      notes: Boolean(item.includeNotes),
+      quiz: Boolean(item.includeQuiz),
+    };
+  }
+  return { video: true, notes: true, quiz: true };
+}
 const steps = ['1. Choose Location', '2. Choose Content Type & Add Files/MCQs', '3. Review & Publish'];
 const entityId = (item) => item?.id || item?._id || '';
 const newQuestion = () => ({ id: crypto.randomUUID(), question: '', options: ['', '', '', ''], correctIndex: 0 });
@@ -34,7 +56,7 @@ function readDataUrl(file) {
   });
 }
 
-async function prepareDocument(file, notes, title) {
+async function prepareDocument(file, notes, title, scope) {
   const id = 'doc-' + crypto.randomUUID();
   if (!file) return { id, type: 'notes', title, text: notes, pages: [{ pageNumber: 1, text: notes }] };
 
@@ -49,8 +71,10 @@ async function prepareDocument(file, notes, title) {
   if (!dataUrl && (downloadOnly || (!text.trim() && !slides.some((slide) => slide.body?.trim())))) {
     throw new Error('This file could not be read for students. Upload a smaller file or a text-readable export.');
   }
+  let pdfUrl;
   if (type === 'pdf' && arrayBuffer) {
-    await savePdfBinaryToVault(id, arrayBuffer, { title: file.name, pageCount: pageCount || 1 }).catch(() => {});
+    pdfUrl = (await uploadPdfBinaryToCloud(id, arrayBuffer, { fileName: file.name }))?.pdfUrl;
+    await savePdfBinaryToVault(id, arrayBuffer, { ...scope, title: file.name, totalPages: pageCount || 1, pages, chunks: extracted.chunks, pdfUrl }).catch(() => {});
   }
   if (downloadOnly) {
     const message = 'Download the original file to read this presentation.';
@@ -60,7 +84,7 @@ async function prepareDocument(file, notes, title) {
       slides: [{ slideNumber: 1, title: file.name, body: message }],
     };
   }
-  return { id, type, title: file.name, fileName: file.name, text, pages, slides, pageCount: pageCount || pages.length || slides.length || 1, dataUrl };
+  return { id, type, title: file.name, fileName: file.name, ...scope, pdfUrl, text, pages, chunks: extracted.chunks, slides, pageCount: pageCount || pages.length || slides.length || 1, dataUrl };
 }
 
 export default function PublishLessonDrawer({ store, target, userRole, onClose, onSaved, onReference }) {
@@ -87,15 +111,20 @@ export default function PublishLessonDrawer({ store, target, userRole, onClose, 
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
   const [confirmDiscardOpen, setConfirmDiscardOpen] = useState(false);
+  const [customComponents, setCustomComponents] = useState(() => readCustomComponents(target.lesson));
+  const [customDropdownOpen, setCustomDropdownOpen] = useState(false);
+  const [questionPage, setQuestionPage] = useState(1);
   const initialQuestionCount = useRef(readQuestions(target.lesson).length);
   const course = courses.find((entry) => entityId(entry) === courseId);
   const modules = course ? normalizeCourseModules(courseId, store).filter((module) => !module.synthetic || module.lectures.length) : [];
   const selectedModule = modules.find((entry) => entry.id === moduleId);
   const lesson = selectedModule?.lectures.find((entry) => entityId(entry) === lessonId);
   const existingDoc = lesson?.primary_document || lesson?.primaryDocument;
-  const hasVideo = mode === 'video' || mode === 'combined';
-  const hasDoc = mode === 'document' || mode === 'combined';
-  const hasQuiz = mode === 'quiz' || mode === 'combined';
+  const hasVideo = mode === 'video' || (mode === 'combined' && customComponents.video);
+  const hasDoc = mode === 'document' || (mode === 'combined' && customComponents.notes);
+  const hasQuiz = mode === 'quiz' || (mode === 'combined' && customComponents.quiz);
+  const activeCustomList = CUSTOM_COMPONENT_DEFS.filter((c) => customComponents[c.key]).map((c) => c.label);
+  const customSummary = activeCustomList.length > 0 ? activeCustomList.join(' + ') : 'Select components...';
   const preview = [course?.title || course?.name || 'Course', selectedModule?.title || moduleTitle.trim() || 'Module', title.trim() || 'Sub-Lecture'].join(' > ');
 
   function selectLesson(id, items = selectedModule?.lectures) {
@@ -111,6 +140,8 @@ export default function PublishLessonDrawer({ store, target, userRole, onClose, 
     setQuestions(readQuestions(item));
     setCsv('');
     setImportNotice('');
+    setQuestionPage(1);
+    setCustomComponents(readCustomComponents(item));
     setMode(modes[item?.content_type] ? item.content_type : item?.kind === 'quiz' ? 'quiz' : target.type || 'video');
   }
 
@@ -128,6 +159,10 @@ export default function PublishLessonDrawer({ store, target, userRole, onClose, 
       return;
     }
     if (step === 0) { setStep(1); return; }
+    if (mode === 'combined' && !hasVideo && !hasDoc && !hasQuiz) {
+      setError('Select at least one component in Custom Combination.');
+      return;
+    }
     if (hasVideo && !videoFile && !link?.valid) {
       setError('Enter a valid video link.');
       return;
@@ -152,7 +187,7 @@ export default function PublishLessonDrawer({ store, target, userRole, onClose, 
       const resolved = hasVideo && videoFile ? resolveVideoLink(await readDataUrl(videoFile)) : link;
       const doc = hasDoc
         ? file || (!existingDoc && notes.trim()) || (existingDoc?.type === 'notes' && notes.trim())
-          ? await prepareDocument(file, notes.trim(), title.trim())
+          ? await prepareDocument(file, notes.trim(), title.trim(), { courseId, moduleId: selectedModule?.id, lectureId: lessonId })
           : existingDoc
         : null;
       let destination = selectedModule || (createdModule.current?.courseId === courseId &&
@@ -163,9 +198,26 @@ export default function PublishLessonDrawer({ store, target, userRole, onClose, 
         destination = result.module;
         createdModule.current = { courseId, title: moduleTitle.trim(), module: destination };
       }
+      const selectedComponents = [
+        hasVideo ? 'video' : null,
+        hasDoc ? 'notes' : null,
+        hasQuiz ? 'quiz' : null,
+      ].filter(Boolean);
+      const resolvedContentType =
+        mode !== 'combined'
+          ? mode
+          : selectedComponents.length === 1
+          ? selectedComponents[0] === 'notes'
+            ? 'document'
+            : selectedComponents[0]
+          : 'combined';
       const data = {
         moduleId: destination.id, title: title.trim(), userRole,
-        content_type: mode, kind: mode === 'quiz' ? 'quiz' : null,
+        content_type: resolvedContentType, kind: resolvedContentType === 'quiz' ? 'quiz' : null,
+        includeVideo: hasVideo,
+        includeNotes: hasDoc,
+        includeQuiz: hasQuiz,
+        components: selectedComponents,
         videoUrl: resolved?.embedUrl || '', embedUrl: resolved?.embedUrl || '',
         providerType: resolved?.providerLabel || resolved?.provider || '',
         thumbnailUrl: resolved?.thumbnailUrl || '',
@@ -193,9 +245,9 @@ export default function PublishLessonDrawer({ store, target, userRole, onClose, 
         ? await updateLectureItem({
             ...data, itemId: lessonId, mcqBank: data.cached_mcqs, quizTitle: hasQuiz ? title.trim() : '',
             attachedPdfId: doc?.id || '', attachedPdfTitle: doc?.title || '',
-            ...(doc !== existingDoc ? { attachedChunks: [], assets: [] } : {}),
+            ...(doc !== existingDoc ? { attachedChunks: data.attachedChunks || [], assets: [] } : {}),
           })
-        : await addPlaylistItem({ ...data, playlistId: courseId });
+        : await addPlaylistItem({ ...data, playlistId: courseId, selectedChunks: data.attachedChunks || [] });
       if (!result.item) throw new Error(result.error || 'Could not publish the lesson.');
       onSaved(result.item, result.syncStatus);
     } catch (err) {
@@ -273,11 +325,96 @@ export default function PublishLessonDrawer({ store, target, userRole, onClose, 
           {onReference && <button type="button" className="text-sm font-semibold text-indigo-500 underline" onClick={() => onReference(courseId)}>Upload a course-wide reference</button>}
         </div>}
         {step === 1 && <div className="space-y-4">
-          <fieldset className="grid gap-2 sm:grid-cols-2">
+          <fieldset className="space-y-2">
             <legend className="sr-only">Content type</legend>
-            {Object.entries(modes).map(([value, label]) => <label key={value} className={button + (value === mode ? ' border-indigo-500 bg-indigo-500/10' : '')}>
-              <input type="radio" className="mr-2" name="publish-mode" value={value} checked={value === mode} onChange={() => setMode(value)} />{label}
-            </label>)}
+            <div className="grid gap-2 sm:grid-cols-2">
+              {Object.entries(modes).map(([value, label]) => (
+                <label
+                  key={value}
+                  className={button + ' flex items-center justify-between gap-2 cursor-pointer' + (value === mode ? ' border-indigo-500 bg-indigo-500/10' : '')}
+                >
+                  <span className="flex items-center">
+                    <input
+                      type="radio"
+                      className="mr-2"
+                      name="publish-mode"
+                      value={value}
+                      checked={value === mode}
+                      onChange={() => {
+                        setMode(value);
+                        if (value === 'combined') setCustomDropdownOpen(true);
+                        else setCustomDropdownOpen(false);
+                      }}
+                    />
+                    {label}
+                  </span>
+                  {value === 'combined' && (
+                    <button
+                      type="button"
+                      data-testid="custom-combination-toggle"
+                      aria-expanded={customDropdownOpen}
+                      onClick={(e) => {
+                        e.preventDefault();
+                        setMode('combined');
+                        setCustomDropdownOpen((v) => !v);
+                      }}
+                      className="text-[11px] font-bold text-indigo-600 dark:text-indigo-300 underline cursor-pointer"
+                    >
+                      {customDropdownOpen ? 'Hide' : 'Configure'}
+                    </button>
+                  )}
+                </label>
+              ))}
+            </div>
+
+            {mode === 'combined' && (
+              <div className="rounded-xl border border-indigo-500/30 bg-indigo-500/5 p-3 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span className="font-bold text-slate-800 dark:text-slate-100">
+                    Active Combination:{' '}
+                    <span className={activeCustomList.length ? 'text-indigo-600 dark:text-indigo-300' : 'text-rose-600 dark:text-rose-400'}>
+                      {customSummary}
+                    </span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setCustomDropdownOpen((v) => !v)}
+                    className="text-[11px] font-semibold text-indigo-600 dark:text-indigo-300 underline cursor-pointer"
+                  >
+                    {customDropdownOpen ? 'Done' : 'Edit Components'}
+                  </button>
+                </div>
+
+                {customDropdownOpen && (
+                  <div
+                    role="group"
+                    aria-label="Custom combination components"
+                    data-testid="custom-combination-dropdown"
+                    className="grid gap-2 sm:grid-cols-3 pt-1"
+                  >
+                    {CUSTOM_COMPONENT_DEFS.map((comp) => (
+                      <label
+                        key={comp.key}
+                        className="flex items-center gap-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-semibold cursor-pointer"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={Boolean(customComponents[comp.key])}
+                          onChange={(e) =>
+                            setCustomComponents((prev) => ({
+                              ...prev,
+                              [comp.key]: e.target.checked,
+                            }))
+                          }
+                          className="accent-indigo-600"
+                        />
+                        <span>{comp.label}</span>
+                      </label>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
           </fieldset>
           {hasVideo && <>
             <label className="block">Video link
@@ -304,52 +441,145 @@ export default function PublishLessonDrawer({ store, target, userRole, onClose, 
               <textarea className={field} value={notes} onChange={(event) => setNotes(event.target.value)} />
             </label>
           </>}
-          {hasQuiz && <fieldset className="space-y-3">
-            <legend className="font-semibold">Quiz questions</legend>
-            <details className="space-y-2 rounded-xl border border-slate-200 p-3 dark:border-slate-700">
-              <summary className="cursor-pointer font-semibold">Bulk import questions</summary>
-              <button type="button" className={button} onClick={downloadSampleMcqCsv}>Download sample CSV</button>
-              <label className="block">Upload CSV
-                <input type="file" accept=".csv,text/csv" className={field} onChange={async (event) => {
-                  const input = event.currentTarget;
-                  const file = input.files[0];
-                  if (!file) return;
-                  try { setCsv(await file.text()); setImportNotice(''); }
-                  catch { setImportNotice('Could not read the CSV file.'); }
-                  input.value = '';
-                }} />
-              </label>
-              <label className="block">Paste CSV
-                <textarea className={field} value={csv} onChange={(event) => setCsv(event.target.value)} />
-              </label>
-              <button type="button" className={button} disabled={!csv.trim()} onClick={() => {
-                const { parsed, errors } = parseBulkLines(csv);
-                if (errors.length || !parsed.length) {
-                  setImportNotice(errors.join(' ') || 'No questions found.');
-                  return;
-                }
-                setQuestions((current) => [...current, ...parsed.map((item) => ({ ...item, id: crypto.randomUUID() }))]);
-                setCsv('');
-                setImportNotice('Imported ' + parsed.length + ' questions.');
-              }}>Import questions</button>
-              {importNotice && <p role="status" className="text-sm">{importNotice}</p>}
-            </details>
-            {questions.map((question, index) => <div key={question.id} className="space-y-2 rounded-xl border border-slate-200 p-3 dark:border-slate-700">
-              <label className="block">Question {index + 1}
-                <textarea className={field} value={question.question} onChange={(event) => updateQuestion(question.id, { question: event.target.value })} />
-              </label>
-              {question.options.map((option, optionIndex) => <div key={optionIndex} className="flex items-center gap-2">
-                <input type="radio" name={question.id} aria-label={'Mark option ' + (optionIndex + 1) + ' correct'} checked={question.correctIndex === optionIndex} onChange={() => updateQuestion(question.id, { correctIndex: optionIndex })} />
-                <input className={field} aria-label={'Option ' + (optionIndex + 1)} placeholder={'Option ' + (optionIndex + 1)} value={option}
-                  onChange={(event) => updateQuestion(question.id, { options: question.options.map((entry, i) => i === optionIndex ? event.target.value : entry) })} />
-              </div>)}
-              <button type="button" className={button} onClick={() => setQuestions((current) => current.filter((entry) => entry.id !== question.id))}>Remove question</button>
-            </div>)}
-            <p className="text-sm text-slate-500">Select the radio button beside the correct answer.</p>
-            <button type="button" className={button} onClick={() => setQuestions((current) => [...current, newQuestion()])}>+ Add question</button>
-          </fieldset>}
+          {hasQuiz && (() => {
+            const perPage = 10;
+            const totalPages = Math.max(1, Math.ceil(questions.length / perPage));
+            const safePage = Math.min(Math.max(1, questionPage), totalPages);
+            const startIdx = (safePage - 1) * perPage;
+            const pagedQuestions = questions.slice(startIdx, startIdx + perPage);
+            const isDirtyQuestions = questions.length !== initialQuestionCount.current || Boolean(importNotice);
+
+            const renderPagerAndSave = (pos) => (
+              <div
+                data-testid={`quiz-pagination-bar-${pos}`}
+                className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950/90 px-3 py-2 text-xs"
+              >
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-bold text-slate-800 dark:text-slate-100">
+                    {questions.length} Question{questions.length === 1 ? '' : 's'}
+                  </span>
+                  {isDirtyQuestions && (
+                    <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-bold text-amber-700 dark:text-amber-300">
+                      Unsaved changes
+                    </span>
+                  )}
+                  {totalPages > 1 && (
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={safePage <= 1}
+                        onClick={() => setQuestionPage((p) => Math.max(1, p - 1))}
+                        className="px-2 py-1 rounded-lg border border-slate-200 dark:border-slate-700 disabled:opacity-40 font-semibold cursor-pointer"
+                      >
+                        Previous
+                      </button>
+                      <span className="font-mono text-[11px]">
+                        Page {safePage} of {totalPages}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={safePage >= totalPages}
+                        onClick={() => setQuestionPage((p) => Math.min(totalPages, p + 1))}
+                        className="px-2 py-1 rounded-lg border border-slate-200 dark:border-slate-700 disabled:opacity-40 font-semibold cursor-pointer"
+                      >
+                        Next
+                      </button>
+                      <select
+                        aria-label={`Jump to question page (${pos})`}
+                        value={safePage}
+                        onChange={(e) => setQuestionPage(Number(e.target.value))}
+                        className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-1.5 py-1 text-[11px]"
+                      >
+                        {Array.from({ length: totalPages }, (_, idx) => (
+                          <option key={idx + 1} value={idx + 1}>
+                            Page {idx + 1}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={saving || questions.length === 0}
+                  className="rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 px-3 py-1.5 text-xs font-bold text-white cursor-pointer"
+                >
+                  {saving ? 'Saving…' : 'Save Questions'}
+                </button>
+              </div>
+            );
+
+            return (
+              <fieldset className="space-y-3">
+                <legend className="font-semibold">Quiz questions</legend>
+                <div className="sticky top-0 z-10 backdrop-blur-xs">
+                  {renderPagerAndSave('top')}
+                </div>
+                <details className="space-y-2 rounded-xl border border-slate-200 p-3 dark:border-slate-700">
+                  <summary className="cursor-pointer font-semibold">Bulk import questions</summary>
+                  <button type="button" className={button} onClick={downloadSampleMcqCsv}>Download sample CSV</button>
+                  <label className="block">Upload CSV
+                    <input type="file" accept=".csv,text/csv" className={field} onChange={async (event) => {
+                      const input = event.currentTarget;
+                      const file = input.files[0];
+                      if (!file) return;
+                      try { setCsv(await file.text()); setImportNotice(''); }
+                      catch { setImportNotice('Could not read the CSV file.'); }
+                      input.value = '';
+                    }} />
+                  </label>
+                  <label className="block">Paste CSV
+                    <textarea className={field} value={csv} onChange={(event) => setCsv(event.target.value)} />
+                  </label>
+                  <button type="button" className={button} disabled={!csv.trim()} onClick={() => {
+                    const { parsed, errors } = parseBulkLines(csv);
+                    if (errors.length || !parsed.length) {
+                      setImportNotice(errors.join(' ') || 'No questions found.');
+                      return;
+                    }
+                    setQuestions((current) => [...current, ...parsed.map((item) => ({ ...item, id: crypto.randomUUID() }))]);
+                    setCsv('');
+                    setQuestionPage(1);
+                    setImportNotice('Imported ' + parsed.length + ' questions.');
+                  }}>Import questions</button>
+                  {importNotice && <p role="status" className="text-sm">{importNotice}</p>}
+                </details>
+                {pagedQuestions.map((question, index) => (
+                  <div key={question.id} className="space-y-2 rounded-xl border border-slate-200 p-3 dark:border-slate-700">
+                    <label className="block">Question {startIdx + index + 1}
+                      <textarea className={field} value={question.question} onChange={(event) => updateQuestion(question.id, { question: event.target.value })} />
+                    </label>
+                    {question.options.map((option, optionIndex) => (
+                      <div key={optionIndex} className="flex items-center gap-2">
+                        <input type="radio" name={question.id} aria-label={'Mark option ' + (optionIndex + 1) + ' correct'} checked={question.correctIndex === optionIndex} onChange={() => updateQuestion(question.id, { correctIndex: optionIndex })} />
+                        <input className={field} aria-label={'Option ' + (optionIndex + 1)} placeholder={'Option ' + (optionIndex + 1)} value={option}
+                          onChange={(event) => updateQuestion(question.id, { options: question.options.map((entry, i) => i === optionIndex ? event.target.value : entry) })} />
+                      </div>
+                    ))}
+                    <button type="button" className={button} onClick={() => setQuestions((current) => current.filter((entry) => entry.id !== question.id))}>Remove question</button>
+                  </div>
+                ))}
+                <p className="text-sm text-slate-500">Select the radio button beside the correct answer.</p>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <button
+                    type="button"
+                    className={button}
+                    onClick={() => {
+                      const nextTotal = questions.length + 1;
+                      setQuestions((current) => [...current, newQuestion()]);
+                      setQuestionPage(Math.ceil(nextTotal / perPage));
+                    }}
+                  >
+                    + Add question
+                  </button>
+                </div>
+                {questions.length > 0 && renderPagerAndSave('bottom')}
+              </fieldset>
+            );
+          })()}
         </div>}
-        {step === 2 && <p>{modes[mode]}{hasQuiz ? ' · ' + questions.length + ' questions' : ''}{file && hasDoc ? ' · ' + file.name : ''}</p>}
+        {step === 2 && <p>{mode === 'combined' ? `Custom Combination (${customSummary})` : modes[mode]}{hasQuiz ? ' · ' + questions.length + ' questions' : ''}{file && hasDoc ? ' · ' + file.name : ''}</p>}
         <p className="break-words rounded-lg bg-indigo-500/10 p-3 text-sm font-semibold" aria-live="polite">{preview}</p>
         {error && <p role="alert" className="text-sm text-rose-600">{error}</p>}
         <footer className="flex justify-end gap-2">

@@ -1,7 +1,7 @@
 // src/components/__tests__/ZeroStateAndEnrollment.test.jsx
 import React from 'react';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, fireEvent, waitFor, cleanup } from '@testing-library/react';
+import { render, screen, fireEvent, within, cleanup } from '@testing-library/react';
 import '@testing-library/jest-dom/vitest';
 
 import StudentWorkspace from '../StudentWorkspace';
@@ -23,7 +23,7 @@ afterEach(() => {
 });
 
 describe('Zero-State Student Dashboard & Course Enrollment Request', () => {
-  it('shows 0 Days streak, 0 Cards Due, zero dummy modules, and Request Course Enrollment for a new student with 0 courses', async () => {
+  it('shows a clear first-course prompt and restores the pending request on Home', async () => {
     render(
       <StudentWorkspace
         studentId="usr-brand-new-999"
@@ -45,30 +45,20 @@ describe('Zero-State Student Dashboard & Course Enrollment Request', () => {
       />
     );
 
-    await waitFor(() => {
-      expect(screen.getByRole('heading', { name: /Request Course Enrollment/i })).toBeInTheDocument();
-    });
+    const enrollment = within(await screen.findByRole('region', { name: 'Enrollment status' }));
+    expect(enrollment.getByRole('heading', { name: 'Find your first course' })).toBeInTheDocument();
+    expect(screen.queryByRole('region', { name: 'Cohort Rankings' })).not.toBeInTheDocument();
+    expect(screen.queryByText('Recommended for You')).not.toBeInTheDocument();
 
-    expect(screen.getAllByText('0 Days').length).toBeGreaterThanOrEqual(1);
-    expect(screen.getByText('0 Cards Due')).toBeInTheDocument();
-    expect(
-      screen.getByText(/No quiz telemetry recorded yet\. Complete a topic quiz to receive personalized AI study recommendations\./i)
-    ).toBeInTheDocument();
+    fireEvent.click(enrollment.getByRole('button', { name: /Browse courses/ }));
+    const firstRequest = (await screen.findAllByRole('button', { name: 'Request Enrollment' }))[0];
+    fireEvent.click(firstRequest);
+    expect(await screen.findAllByText('Awaiting Approval')).not.toHaveLength(0);
 
-    // Zero hardcoded dummy data
-    expect(screen.queryByText(/Neural Network Optimization/i)).not.toBeInTheDocument();
-    expect(screen.queryByText(/96%/i)).not.toBeInTheDocument();
-    expect(screen.queryByText(/Missed 3\/5 indexing/i)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Home' }));
+    const status = within(await screen.findByRole('region', { name: 'Enrollment status' }));
+    expect(await status.findByText('Awaiting Approval')).toBeInTheDocument();
 
-    // Select a course and click Request Enrollment
-    const checkboxes = screen.getAllByRole('checkbox');
-    fireEvent.click(checkboxes[0]);
-    fireEvent.click(screen.getByRole('button', { name: /Request Enrollment \(1\)/i }));
-
-    await waitFor(() => {
-      expect(screen.getByText(/Pending Approval/i)).toBeInTheDocument();
-      expect(screen.getByText(/Enrollment Requested — Pending Teacher\/Admin Approval/i)).toBeInTheDocument();
-    });
   });
 
   it('renders a single sticky top-0 Navbar and deep-links when clicking a notification', () => {

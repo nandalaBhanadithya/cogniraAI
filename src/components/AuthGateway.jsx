@@ -1,5 +1,5 @@
 // src/components/AuthGateway.jsx
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Bot,
   Lock,
@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import {
   signIn,
+  isDemoSignInAvailable,
   requestAccess,
   completeFirstLoginPasswordChange,
   requestEmailOtp,
@@ -25,10 +26,18 @@ import PasswordInput from './PasswordInput';
 export default function AuthGateway({
   onAuthSuccess,
   sessionExpiredMessage = '',
+  onClearSessionMessage,
   enableDemoAutofill = typeof import.meta !== 'undefined' &&
-    (import.meta.env?.VITE_ENABLE_DEMO_AUTOFILL === 'true' || Boolean(import.meta.env?.DEV)),
+    (import.meta.env?.VITE_ENABLE_DEMO_LOGIN === 'true' || import.meta.env?.VITE_ENABLE_DEMO_AUTOFILL === 'true' || Boolean(import.meta.env?.DEV)),
 }) {
   const [mode, setMode] = useState('signin'); // 'signin' | 'signup' | 'otp' | 'reset_request'
+  const [demoAvailable, setDemoAvailable] = useState(false);
+  useEffect(() => {
+    if (!enableDemoAutofill) return;
+    let active = true;
+    isDemoSignInAvailable().then((available) => { if (active) setDemoAvailable(available); });
+    return () => { active = false; };
+  }, [enableDemoAutofill]);
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [fullName, setFullName] = useState('');
@@ -46,14 +55,27 @@ export default function AuthGateway({
   const [confirmPassword, setConfirmPassword] = useState('');
   const [pendingTempUserEmail, setPendingTempUserEmail] = useState('');
   const [pendingTempPass, setPendingTempPass] = useState('');
+  const loginInFlight = useRef(false);
+  const [signingIn, setSigningIn] = useState(false);
+
+  async function runLogin(login) {
+    if (loginInFlight.current) return null;
+    loginInFlight.current = true;
+    setSigningIn(true);
+    try { return await login(); }
+    catch { return { ok: false, error: 'Could not start your session. Try again.' }; }
+    finally { loginInFlight.current = false; setSigningIn(false); }
+  }
 
   const handleSignInSubmit = async (e) => {
     e.preventDefault();
+    onClearSessionMessage?.();
     setError('');
     setAccountGate(null);
     setGateDetails('');
 
-    const res = await signIn(email, password);
+    const res = await runLogin(() => signIn(email, password));
+    if (!res) return;
     if (res.gate === 'pending') {
       setAccountGate('pending');
       setGateDetails(res.user?.email || email);
@@ -102,11 +124,12 @@ export default function AuthGateway({
       setError('Passwords do not match.');
       return;
     }
-    const res = await completeFirstLoginPasswordChange(
+    const res = await runLogin(() => completeFirstLoginPasswordChange(
       pendingTempUserEmail,
       pendingTempPass,
       newPassword
-    );
+    ));
+    if (!res) return;
     if (!res.ok) {
       setError(res.error || 'Could not update password.');
       return;
@@ -143,8 +166,10 @@ export default function AuthGateway({
 
   const handleVerifyOtpSubmit = async (e) => {
     e.preventDefault();
+    onClearSessionMessage?.();
     setError('');
-    const res = await verifyEmailOtp(otpSentTo || email, otpCode, otpChallengeToken);
+    const res = await runLogin(() => verifyEmailOtp(otpSentTo || email, otpCode, otpChallengeToken));
+    if (!res) return;
     if (res.gate === 'must_change_password') {
       setPendingTempUserEmail(res.user?.email || email);
       setPendingTempPass('');
@@ -173,6 +198,8 @@ export default function AuthGateway({
   };
 
   const applyDemoCredentials = (role) => {
+    if (loginInFlight.current) return;
+    onClearSessionMessage?.();
     setMode('signin');
     setAccountGate(null);
     setError('');
@@ -189,7 +216,7 @@ export default function AuthGateway({
   };
 
   return (
-    <div className="min-h-screen bg-[#090d16] text-slate-100 flex items-center justify-center p-4 sm:p-6">
+    <div onInputCapture={onClearSessionMessage} className="min-h-screen bg-[#090d16] text-slate-100 flex items-center justify-center p-4 sm:p-6">
       <div className="w-full max-w-5xl grid grid-cols-1 lg:grid-cols-12 rounded-3xl overflow-hidden border border-slate-800 bg-slate-900/70 shadow-2xl">
         {/* Left Brand Showcase Panel */}
         <div className="hidden lg:flex lg:col-span-6 flex-col justify-between p-8 bg-gradient-to-br from-indigo-950/70 via-[#0d1220] to-slate-950 border-r border-slate-800/80">
@@ -473,7 +500,7 @@ export default function AuthGateway({
                 </button>
               </div>
 
-              {enableDemoAutofill && (
+              {enableDemoAutofill && demoAvailable && (
                 <div className="pt-3 border-t border-slate-800/80 space-y-2">
                   <p className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
                     Demo Quick-Fill (Isolated Accounts)
@@ -482,6 +509,7 @@ export default function AuthGateway({
                     <button
                       type="button"
                       onClick={() => applyDemoCredentials('student')}
+                      disabled={signingIn}
                       className="px-2.5 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-800 text-[11px] font-semibold text-slate-200 cursor-pointer"
                     >
                       Student
@@ -489,6 +517,7 @@ export default function AuthGateway({
                     <button
                       type="button"
                       onClick={() => applyDemoCredentials('teacher')}
+                      disabled={signingIn}
                       className="px-2.5 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-800 text-[11px] font-semibold text-slate-200 cursor-pointer"
                     >
                       Teacher
@@ -496,6 +525,7 @@ export default function AuthGateway({
                     <button
                       type="button"
                       onClick={() => applyDemoCredentials('admin')}
+                      disabled={signingIn}
                       className="px-2.5 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-800 text-[11px] font-semibold text-slate-200 cursor-pointer"
                     >
                       Admin

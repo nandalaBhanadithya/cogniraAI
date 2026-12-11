@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import {
   listActiveStudents,
+  listCourseAssignments,
   assignCourseToStudents,
   unassignCourseStudent,
   listEnrollmentRequests,
@@ -38,6 +39,9 @@ export default function CourseManagementDrawer({
   const [loading, setLoading] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [savingStudentId, setSavingStudentId] = useState(null);
+  const [rosterOverride, setRosterOverride] = useState(null);
+  const [rosterFeedback, setRosterFeedback] = useState('');
+  const rosterLock = React.useRef(false);
   const [pendingRequests, setPendingRequests] = useState([]);
   const [pdfProgressByStudent, setPdfProgressByStudent] = useState({});
 
@@ -46,24 +50,32 @@ export default function CourseManagementDrawer({
 
   useEffect(() => {
     setActiveTab(initialTab);
-  }, [initialTab, courseId]);
+    setRosterOverride(null);
+    setRosterFeedback('');
+  }, [initialTab, courseId, isOpen]);
 
   useEffect(() => {
     if (!isOpen || !courseId) return;
     let active = true;
     setLoading(true);
     Promise.all([
-      listActiveStudents({ includeDemo: false }),
+      listActiveStudents(),
       listEnrollmentRequests({ status: 'requested' }),
+      listCourseAssignments({ courseId, requireShared: true }).then(
+        (rows) => ({ rows }), (error) => ({ error: error.message }),
+      ),
     ])
-      .then(([activeList, reqs]) => {
+      .then(([activeList, reqs, roster]) => {
         if (!active) return;
+        if (roster.rows) setRosterOverride({ courseId, rows: roster.rows });
+        else setRosterFeedback(roster.error);
         setStudents(Array.isArray(activeList) ? activeList : []);
         const courseReqs = (Array.isArray(reqs) ? reqs : []).filter(
           (r) => r.courseId === courseId
         );
         setPendingRequests(courseReqs);
       })
+      .catch((error) => { if (active) setRosterFeedback(error.message || 'Could not refresh the roster.'); })
       .finally(() => {
         if (active) setLoading(false);
       });
@@ -72,13 +84,13 @@ export default function CourseManagementDrawer({
     };
   }, [isOpen, courseId]);
 
-  const assignedStudentIds = useMemo(() => {
-    return new Set(
-      (existingAssignments || [])
-        .filter((a) => a.courseId === courseId)
-        .map((a) => a.studentId)
-    );
-  }, [existingAssignments, courseId]);
+  const canonicalStudentId = (id) => id === 'student-alex-liu-2026' ? 'usr-student-alex' : String(id || '').trim();
+  const assignedStudentIds = useMemo(() => new Set(
+    (rosterOverride?.courseId === courseId ? rosterOverride.rows : existingAssignments)
+      .filter((entry) => entry.courseId === courseId)
+      .map((entry) => canonicalStudentId(entry.studentId)).filter(Boolean)
+  ), [existingAssignments, rosterOverride, courseId]);
+  const hasEnrollment = (id) => assignedStudentIds.has(canonicalStudentId(id));
 
   const filteredStudents = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -91,7 +103,7 @@ export default function CourseManagementDrawer({
   }, [students, searchQuery]);
 
   const assignedStudents = useMemo(
-    () => students.filter((s) => assignedStudentIds.has(s.id)),
+    () => students.filter((s) => hasEnrollment(s.id)),
     [students, assignedStudentIds]
   );
 
@@ -118,54 +130,45 @@ export default function CourseManagementDrawer({
 
   const allFilteredSelected =
     filteredStudents.length > 0 &&
-    filteredStudents.every((s) => assignedStudentIds.has(s.id));
+    filteredStudents.every((s) => hasEnrollment(s.id));
 
-  const handleToggleStudent = async (stu) => {
-    setSavingStudentId(stu.id);
+  async function changeRoster(studentKey, apply) {
+    if (rosterLock.current) return;
+    rosterLock.current = true;
+    setSavingStudentId(studentKey);
+    setRosterFeedback('');
     try {
-      if (assignedStudentIds.has(stu.id)) {
-        await unassignCourseStudent({ courseId, studentId: stu.id });
-      } else {
-        await assignCourseToStudents({
-          courseId,
-          courseTitle,
-          studentIds: [stu.id],
-          assignedBy,
-        });
-      }
-      await onAssignmentsChanged?.();
+      const result = await apply();
+      if (!result?.ok) throw new Error(result?.error || 'Could not update the roster.');
+      setRosterOverride({ courseId, rows: result.assignments });
+      if (result.syncStatus === 'local') setRosterFeedback('Roster saved on this device. Server sync is unconfirmed.');
+      await onAssignmentsChanged?.(result);
+    } catch (error) {
+      setRosterFeedback(error.message || 'Could not update the roster.');
     } finally {
       setSavingStudentId(null);
+      rosterLock.current = false;
     }
-  };
+  }
 
-  const handleToggleSelectAll = async () => {
-    if (filteredStudents.length === 0) return;
-    setSavingStudentId('__all__');
-    try {
-      if (allFilteredSelected) {
-        for (const stu of filteredStudents) {
-          if (assignedStudentIds.has(stu.id)) {
-            await unassignCourseStudent({ courseId, studentId: stu.id });
-          }
-        }
-      } else {
-        const toAssign = filteredStudents
-          .filter((s) => !assignedStudentIds.has(s.id))
-          .map((s) => s.id);
-        if (toAssign.length > 0) {
-          await assignCourseToStudents({
-            courseId,
-            courseTitle,
-            studentIds: toAssign,
-            assignedBy,
-          });
-        }
+  const handleToggleStudent = (student) => changeRoster(student.id, () => hasEnrollment(student.id)
+    ? unassignCourseStudent({ courseId, studentId: student.id })
+    : assignCourseToStudents({ courseId, courseTitle, studentIds: [student.id], assignedBy }));
+
+  const handleToggleSelectAll = () => {
+    if (!filteredStudents.length) return;
+    return changeRoster('__all__', async () => {
+      if (!allFilteredSelected) return assignCourseToStudents({
+        courseId, courseTitle, studentIds: filteredStudents.filter((student) => !hasEnrollment(student.id)).map((student) => student.id), assignedBy,
+      });
+      let result;
+      for (const student of filteredStudents) {
+        result = await unassignCourseStudent({ courseId, studentId: student.id });
+        if (!result.ok) break;
+        setRosterOverride({ courseId, rows: result.assignments });
       }
-      await onAssignmentsChanged?.();
-    } finally {
-      setSavingStudentId(null);
-    }
+      return result;
+    });
   };
 
   const handleApproveReq = async (reqId) => {
@@ -244,6 +247,7 @@ export default function CourseManagementDrawer({
 
         {/* Body */}
         <div className="flex-1 overflow-y-auto p-6 space-y-5">
+        {rosterFeedback && <p role="status" className="mx-4 my-2 rounded-lg bg-amber-50 p-3 text-sm text-amber-900 dark:bg-amber-950 dark:text-amber-200">{rosterFeedback}</p>}
           {activeTab === 'enrollment' && (
             <>
               {/* Pending Self-Service Requests for this course */}
@@ -306,7 +310,7 @@ export default function CourseManagementDrawer({
                   <input
                     type="checkbox"
                     checked={allFilteredSelected}
-                    disabled={savingStudentId === '__all__' || filteredStudents.length === 0}
+                    disabled={Boolean(savingStudentId) || filteredStudents.length === 0}
                     onChange={handleToggleSelectAll}
                     className="rounded accent-indigo-600"
                   />
@@ -326,8 +330,7 @@ export default function CourseManagementDrawer({
               ) : (
                 <div className="space-y-2">
                   {filteredStudents.map((stu) => {
-                    const isAssigned = assignedStudentIds.has(stu.id);
-                    const isBusy = savingStudentId === stu.id || savingStudentId === '__all__';
+                    const isAssigned = hasEnrollment(stu.id);
                     return (
                       <label
                         key={stu.id}
@@ -341,7 +344,7 @@ export default function CourseManagementDrawer({
                           <input
                             type="checkbox"
                             checked={isAssigned}
-                            disabled={isBusy}
+                            disabled={Boolean(savingStudentId)}
                             onChange={() => handleToggleStudent(stu)}
                             aria-label={`Assign ${stu.name}`}
                             className="rounded accent-indigo-600"

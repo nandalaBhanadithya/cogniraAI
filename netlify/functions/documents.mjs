@@ -1,3 +1,4 @@
+import { documentCourseId, normalizeDocumentChunk } from '../../src/utils/documentChunks.js';
 import { expandDocumentIds, lessonDocumentRecords, stripDocumentReferences } from '../../src/utils/documentReferences.js';
 import { enrollmentPlaybackEnabled, staffRoles, verifiedAccount } from './lib/access.mjs';
 // netlify/functions/documents.mjs
@@ -91,12 +92,14 @@ export default async (req) => {
     if (!db) {
       return Response.json({ configured: false, fallback: true }, { status: 200 });
     }
+    const actor = await verifiedAccount(req, db);
+    if (!actor || !staffRoles.includes(actor.role)) return Response.json({ error: 'An authenticated instructor is required.' }, { status: 403 });
     const chunks = await db
       .collection('document_chunks')
       .find({ document_id: documentId })
       .sort({ chunk_index: 1 })
       .toArray();
-    return Response.json({ document_id: documentId, chunks });
+    return Response.json({ document_id: documentId, chunks: chunks.map((chunk, index) => normalizeDocumentChunk(chunk, index)) });
   }
 
   let body = null;
@@ -146,6 +149,21 @@ export default async (req) => {
       if (await db.collection('deleted_documents').findOne({ _id: document_id })) {
         return Response.json({ error: 'This document was deleted. Upload it as a new document.' }, { status: 409 });
       }
+      if (body.replaceOriginal) {
+        const actor = await verifiedAccount(req, db);
+        if (!actor || !staffRoles.includes(actor.role)) {
+          return Response.json({ error: 'An authenticated instructor is required.' }, { status: 403 });
+        }
+        const { pdfUrl, fileSize, mimeType } = material || {};
+        if (typeof pdfUrl !== 'string' || !pdfUrl.startsWith('https://')) {
+          return Response.json({ error: 'A hosted replacement file is required.' }, { status: 400 });
+        }
+        await materialsCol.updateOne({ _id: document_id }, {
+          $set: { filename, pdfUrl, fileSize, mimeType, updatedAt: new Date().toISOString() },
+          $setOnInsert: { id: document_id, document_id, title: material.title || filename, courseId: material.courseId || null },
+        }, { upsert: true });
+        return Response.json({ status: 'uploaded', document_id });
+      }
       if (material) {
         await materialsCol.updateOne(
           { _id: document_id },
@@ -161,10 +179,9 @@ export default async (req) => {
           document_id,
           filename,
           uploaded_by: uploaded_by || 'teacher',
-          page_number: ch.pageNumber || ch.page_number || 1,
-          chunk_index: ch.chunkIndex ?? ch.chunk_index ?? idx,
-          pageRef: ch.pageRef || `Page ${ch.pageNumber || 1}`,
-          text: ch.text || '',
+          ...normalizeDocumentChunk(ch, idx, { document_id, courseId: documentCourseId(material),
+            moduleId: material?.moduleId || null, lectureId: material?.lectureId || null }),
+          _id: document_id + '_chunk_' + idx,
           createdAt: new Date().toISOString(),
         }));
         await chunksCol.insertMany(chunkDocs);

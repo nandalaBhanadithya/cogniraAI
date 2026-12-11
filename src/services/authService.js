@@ -110,6 +110,7 @@ export function generateSecureTempPassword(length = 12) {
 }
 
 const JWT_STORAGE_KEY = 'cogniraai_jwt';
+const AUTH_MODE_KEY = 'cogniraai_auth_mode';
 const LAST_ACTIVE_KEY = 'cogniraai_last_active_at';
 const AUDIT_LOGS_KEY = 'cogniraai_admin_audit_logs';
 const RESET_REQUESTS_KEY = 'cogniraai_password_reset_requests';
@@ -500,7 +501,7 @@ export function resetAdminAuditLogsForTests() {
 export function touchLastActive(nowMs = Date.now()) {
   memoryLastActiveAt = nowMs;
   try {
-    localStorage.setItem(LAST_ACTIVE_KEY, String(nowMs));
+    sessionStorage.setItem(LAST_ACTIVE_KEY, String(nowMs));
   } catch {
     // ignore
   }
@@ -509,7 +510,7 @@ export function touchLastActive(nowMs = Date.now()) {
 
 export function getLastActiveAt() {
   try {
-    const raw = localStorage.getItem(LAST_ACTIVE_KEY);
+    const raw = sessionStorage.getItem(LAST_ACTIVE_KEY);
     if (raw) {
       const n = Number(raw);
       if (!Number.isNaN(n) && n > 0) return n;
@@ -550,6 +551,9 @@ export function resetAuthStoreForTests() {
   try {
     localStorage.removeItem(USERS_STORAGE_KEY);
     localStorage.removeItem(STUDENT_CODES_KEY);
+    sessionStorage.removeItem(JWT_STORAGE_KEY);
+    sessionStorage.removeItem(LAST_ACTIVE_KEY);
+    sessionStorage.removeItem(AUTH_MODE_KEY);
     localStorage.removeItem(JWT_STORAGE_KEY);
     localStorage.removeItem(LAST_ACTIVE_KEY);
     localStorage.removeItem(AUDIT_LOGS_KEY);
@@ -565,9 +569,24 @@ function sanitizeUser(user) {
   return safe;
 }
 
+export function storeSessionToken(token) {
+  sessionStorage.setItem(JWT_STORAGE_KEY, token);
+  localStorage.removeItem(JWT_STORAGE_KEY);
+}
+
+export async function isDemoSignInAvailable() {
+  if (!isLocalAuthHost()) return false;
+  const config = await callAuthBackend({ action: 'auth_mode' });
+  return config?.demoAvailable ?? (!config && localAuthMode());
+}
+
 export function getStoredToken() {
   try {
-    return localStorage.getItem(JWT_STORAGE_KEY) || '';
+    const current = sessionStorage.getItem(JWT_STORAGE_KEY);
+    if (current) return current;
+    const previous = localStorage.getItem(JWT_STORAGE_KEY) || '';
+    if (previous) storeSessionToken(previous);
+    return previous;
   } catch {
     return '';
   }
@@ -583,6 +602,8 @@ export function getCurrentSession() {
 export function signOut() {
   memoryLastActiveAt = null;
   try {
+    sessionStorage.removeItem(JWT_STORAGE_KEY);
+    sessionStorage.removeItem(LAST_ACTIVE_KEY);
     localStorage.removeItem(JWT_STORAGE_KEY);
     localStorage.removeItem(LAST_ACTIVE_KEY);
   } catch {
@@ -599,15 +620,44 @@ async function callAuthBackend(payload) {
         ...(getStoredToken() ? { Authorization: `Bearer ${getStoredToken()}` } : {}),
       },
       body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(6000),
     });
     const contentType = res.headers?.get?.('content-type') || '';
     if (!contentType.includes('application/json')) return null;
     const data = await res.json();
+    const mode = res.headers?.get?.('x-cognira-data-mode') ||
+      (typeof data?.demoAvailable === 'boolean' ? (data.demoAvailable ? 'local' : 'shared') : null);
+    if (mode) {
+      try { sessionStorage.setItem(AUTH_MODE_KEY, mode); } catch { /* backend response still applies */ }
+    }
     if (data && data.fallback) return null;
     return data;
   } catch {
     return null;
   }
+}
+
+function isLocalAuthHost() {
+  return typeof window === 'undefined' || ['localhost', '127.0.0.1', '[::1]'].includes(window.location.hostname);
+}
+
+function localAuthMode() {
+  if (!isLocalAuthHost()) return false;
+  try { return sessionStorage.getItem(AUTH_MODE_KEY) !== 'shared'; } catch { return true; }
+}
+
+function cacheServerAccount(user) {
+  if (!user?.id || !user.email) return;
+  const email = normalizeEmail(user.email);
+  saveUsersStore([{ ...user, email }, ...loadUsersStore().filter((entry) => entry.id !== user.id && normalizeEmail(entry.email) !== email)]);
+}
+
+export async function refreshCurrentAccount() {
+  const token = getStoredToken();
+  if (!token) return null;
+  const result = await callAuthBackend({ action: 'current_session' });
+  if (getStoredToken() === token && result?.ok && result.user) cacheServerAccount(result.user);
+  return result;
 }
 
 function findApprovedAccessRequestByEmail(cleanEmail) {
@@ -644,14 +694,14 @@ export async function resolveAccountByEmail(email) {
 
   const localUsers = loadUsersStore();
   const localMatch = localUsers.find((u) => normalizeEmail(u.email) === cleanEmail);
-  if (localMatch) return localMatch;
 
   // 1. Check /api/auth resolve_user
   const backendRes = await callAuthBackend({ action: 'resolve_user', email: cleanEmail });
   if (backendRes?.ok && backendRes.user?.email) {
-    const merged = saveUsersStore([backendRes.user, ...localUsers]);
-    return merged.find((u) => normalizeEmail(u.email) === cleanEmail) || backendRes.user;
+    return backendRes.user;
   }
+  if (backendRes?.ok === false) return null;
+  if (localMatch) return localMatch;
 
   // 2. Check remote cloud users via dbClient (db-gateway)
   const cloudUser = await findCloudUserByEmail(cleanEmail);
@@ -683,9 +733,10 @@ export async function signIn(email, password) {
   const normalizedEmail = normalizeEmail(email);
   const serverRes = await callAuthBackend({ action: 'login', email: normalizedEmail, password });
   if (serverRes && (serverRes.token || serverRes.gate || serverRes.error)) {
+    if (serverRes.user) cacheServerAccount(serverRes.user);
     if (serverRes.ok && serverRes.token) {
       try {
-        localStorage.setItem(JWT_STORAGE_KEY, serverRes.token);
+        storeSessionToken(serverRes.token);
       } catch {
         // ignore
       }
@@ -693,6 +744,7 @@ export async function signIn(email, password) {
     }
     return serverRes;
   }
+  if (!localAuthMode()) return { ok: false, error: 'Account sync is unavailable. Reconnect and try signing in again.' };
 
   // Check localStorage ('cognira_users') + memory, hydrating from cloud if missing locally
   let users = loadUsersStore();
@@ -719,7 +771,7 @@ export async function signIn(email, password) {
   }
   const token = signJwt(user);
   try {
-    localStorage.setItem(JWT_STORAGE_KEY, token);
+    storeSessionToken(token);
   } catch {
     // ignore
   }
@@ -784,6 +836,18 @@ export async function verifyEmailOtp(email, code, challengeTokenOrNowMs = null, 
     return { ok: false, error: 'No active OTP challenge found. Please request a new code.' };
   }
 
+  const serverSession = await callAuthBackend({ action: 'login_otp', email: cleanEmail, code: cleanCode, challengeToken });
+  if (serverSession?.ok && serverSession.token) {
+    memoryOtpStore.delete(cleanEmail);
+    cacheServerAccount(serverSession.user);
+    storeSessionToken(serverSession.token);
+    touchLastActive(nowMs);
+    return serverSession;
+  }
+  if (!localAuthMode() || (serverSession?.error && !/unsupported auth action/i.test(serverSession.error))) {
+    return { ok: false, error: serverSession?.error || 'Could not start a shared session. Try signing in with your password.' };
+  }
+
   const verifyRes = await verifyServerOtp({
     email: cleanEmail,
     code: cleanCode,
@@ -810,7 +874,7 @@ export async function verifyEmailOtp(email, code, challengeTokenOrNowMs = null, 
   const otpSessionUser = { ...user, mustChangePassword: false };
   const token = signJwt(otpSessionUser);
   try {
-    localStorage.setItem(JWT_STORAGE_KEY, token);
+    storeSessionToken(token);
   } catch {
     // ignore
   }
@@ -822,6 +886,11 @@ export async function requestPasswordReset(email) {
   const cleanEmail = normalizeEmail(email);
   if (!cleanEmail) {
     return { ok: false, error: 'Please enter your email address.' };
+  }
+  const remote = await callAuthBackend({ action: 'request_password_reset', email: cleanEmail });
+  if (remote?.ok) return remote;
+  if (!localAuthMode() || (remote?.error && !/unsupported auth action/i.test(remote.error))) {
+    return { ok: false, error: remote?.error || 'The shared password reset service is unavailable.' };
   }
   const user = await resolveAccountByEmail(cleanEmail);
   if (!user) {
@@ -854,6 +923,16 @@ export function listPasswordResetRequests() {
   return loadResetRequests();
 }
 
+export async function refreshPasswordResetRequests() {
+  assertAdminCaller();
+  const result = await callAuthBackend({ action: 'list_password_resets' });
+  if (result?.ok && Array.isArray(result.requests)) saveResetRequests(result.requests);
+  else if (!localAuthMode() || (result?.error && !/unsupported auth action/i.test(result.error))) {
+    throw new Error(result?.error || 'Could not load shared password reset requests.');
+  }
+  return loadResetRequests();
+}
+
 export async function approvePasswordReset(requestId, customTempPassword = null) {
   const admin = assertAdminCaller();
   const current = loadResetRequests();
@@ -863,37 +942,48 @@ export async function approvePasswordReset(requestId, customTempPassword = null)
   }
 
   const tempPassword = customTempPassword || generateSecureTempPassword();
-  const tempHash = hashPassword(tempPassword);
-  const currentUsers = loadUsersStore();
-  let updatedTarget = null;
-  const nextUsers = currentUsers.map((u) => {
-    if (u.id === targetReq.userId || normalizeEmail(u.email) === normalizeEmail(targetReq.email)) {
-      updatedTarget = {
-        ...u,
-        passwordHash: tempHash,
-        mustChangePassword: true,
-        status: 'active',
-      };
-      delete updatedTarget.password;
-      return updatedTarget;
+  const remote = await callAuthBackend({ action: 'resolve_password_reset', requestId, status: 'approved', tempPassword });
+  if (!remote?.ok && (!localAuthMode() || (remote?.error && !/unsupported auth action/i.test(remote.error)))) {
+    return { ok: false, error: remote?.error || 'The shared database did not confirm the password reset.' };
+  }
+  let savedUsers;
+  if (remote?.ok) {
+    cacheServerAccount(remote.user);
+    savedUsers = loadUsersStore();
+  } else {
+    const tempHash = hashPassword(tempPassword);
+    const currentUsers = loadUsersStore();
+    let updatedTarget = null;
+    const nextUsers = currentUsers.map((u) => {
+      if (u.id === targetReq.userId || normalizeEmail(u.email) === normalizeEmail(targetReq.email)) {
+        updatedTarget = {
+          ...u,
+          passwordHash: tempHash,
+          mustChangePassword: true,
+          status: 'active',
+        };
+        delete updatedTarget.password;
+        return updatedTarget;
+      }
+      return u;
+    });
+    savedUsers = saveUsersStore(nextUsers);
+    if (updatedTarget) {
+      await callAuthBackend({
+        action: 'admin_reset_temp_password',
+        id: updatedTarget.id,
+        name: updatedTarget.name,
+        email: updatedTarget.email,
+        role: updatedTarget.role,
+        studentCode: updatedTarget.studentCode,
+        tempPassword,
+      }).catch(() => null);
+      await syncUserToCloud(updatedTarget).catch(() => {});
     }
-    return u;
-  });
-  const savedUsers = saveUsersStore(nextUsers);
-  if (updatedTarget) {
-    await callAuthBackend({
-      action: 'admin_reset_temp_password',
-      id: updatedTarget.id,
-      name: updatedTarget.name,
-      email: updatedTarget.email,
-      role: updatedTarget.role,
-      studentCode: updatedTarget.studentCode,
-      tempPassword,
-    }).catch(() => null);
-    await syncUserToCloud(updatedTarget).catch(() => {});
+
   }
 
-  const updatedRequests = current.map((r) =>
+  const updatedRequests = remote?.requests || current.map((r) =>
     r.id === requestId
       ? { ...r, status: 'approved', approvedBy: admin.name, approvedAt: new Date().toISOString() }
       : r
@@ -929,11 +1019,15 @@ export async function approvePasswordReset(requestId, customTempPassword = null)
   };
 }
 
-export function rejectPasswordReset(requestId) {
+export async function rejectPasswordReset(requestId) {
   const admin = assertAdminCaller();
   const current = loadResetRequests();
   const targetReq = current.find((r) => r.id === requestId);
-  const updated = current.filter((r) => r.id !== requestId);
+  const remote = await callAuthBackend({ action: 'resolve_password_reset', requestId, status: 'rejected' });
+  if (!remote?.ok && (!localAuthMode() || (remote?.error && !/unsupported auth action/i.test(remote.error)))) {
+    return { ok: false, error: remote?.error || 'The shared database did not confirm rejection.' };
+  }
+  const updated = remote?.requests || current.filter((r) => r.id !== requestId);
   saveResetRequests(updated);
   if (targetReq) {
     appendAdminAuditLog({
@@ -1016,7 +1110,7 @@ export async function completeFirstLoginPasswordChange(email, currentTempPasswor
   if (serverRes && (serverRes.token || serverRes.error)) {
     if (serverRes.ok && serverRes.token) {
       try {
-        localStorage.setItem(JWT_STORAGE_KEY, serverRes.token);
+        storeSessionToken(serverRes.token);
       } catch {
         // ignore
       }
@@ -1024,6 +1118,8 @@ export async function completeFirstLoginPasswordChange(email, currentTempPasswor
     }
     return serverRes;
   }
+
+  if (!localAuthMode()) return { ok: false, error: 'The server could not confirm your password change. Try again when connected.' };
 
   const currentUsers = loadUsersStore();
   const idx = currentUsers.findIndex((u) => normalizeEmail(u.email) === cleanEmail);
@@ -1044,7 +1140,7 @@ export async function completeFirstLoginPasswordChange(email, currentTempPasswor
 
   const token = signJwt(updated);
   try {
-    localStorage.setItem(JWT_STORAGE_KEY, token);
+    storeSessionToken(token);
   } catch {
     // ignore
   }
@@ -1083,6 +1179,9 @@ export function listAllUsers() {
 
 export async function approveUser(userId) {
   const admin = assertAdminCaller();
+  const remote = await callAuthBackend({ action: 'approve_user', userId });
+  if (remote?.ok && Array.isArray(remote.users)) return saveUsersStore(remote.users).map(sanitizeUser);
+  if (remote?.error || !localAuthMode()) throw new Error(remote?.error || 'The shared server did not confirm approval.');
   const currentUsers = loadUsersStore();
   const target = currentUsers.find((u) => u.id === userId);
   let updatedTarget = null;
@@ -1097,7 +1196,6 @@ export async function approveUser(userId) {
   if (updatedTarget) {
     await syncUserToCloud(updatedTarget).catch(() => {});
   }
-  await callAuthBackend({ action: 'approve_user', userId }).catch(() => null);
   appendAdminAuditLog({
     actorId: admin.sub,
     actorName: admin.name,
@@ -1161,6 +1259,9 @@ export async function provisionUserAccount({
   const cleanName = String(name || '').trim();
   const normalizedEmail = normalizeEmail(email);
   const normalizedRole = normalizeRole(role);
+  if (isAdminRole(normalizedRole) && getCurrentSession()?.role !== 'admin') {
+    return { ok: false, error: 'Only a full Admin can create administrator accounts.' };
+  }
   const cleanPass = String(plainPassword || '').trim() || generateSecureTempPassword();
 
   if (!cleanName || !normalizedEmail || cleanPass.length < 6) {
@@ -1168,9 +1269,7 @@ export async function provisionUserAccount({
   }
 
   const currentUsers = loadUsersStore();
-  if (currentUsers.some((u) => normalizeEmail(u.email) === normalizedEmail)) {
-    return { ok: false, error: 'A user with this email already exists.' };
-  }
+  const localAccount = currentUsers.find((user) => normalizeEmail(user.email) === normalizedEmail);
 
   const studentCode =
     normalizedRole === 'student'
@@ -1178,7 +1277,7 @@ export async function provisionUserAccount({
       : undefined;
 
   const provisioned = {
-    id: `usr-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    id: localAccount?.id || `usr-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
     name: cleanName,
     email: normalizedEmail,
     passwordHash: hashPassword(cleanPass),
@@ -1191,29 +1290,32 @@ export async function provisionUserAccount({
     createdAt: new Date().toISOString(),
   };
 
-  // Persist immediately to localStorage ('cognira_users') + memory cache
-  const savedUsers = saveUsersStore([provisioned, ...currentUsers]);
-  const storedProvisioned = savedUsers.find((u) => u.id === provisioned.id) || provisioned;
-
-  // Sync to remote cloud users (Auth backend + DB Gateway) without blocking or wiping local
+  // The auth endpoint owns account identity and must confirm hosted provisioning.
   const authBackendRes = await callAuthBackend({
     action: 'create_user_temp',
-    id: storedProvisioned.id,
+    id: provisioned.id,
     name: cleanName,
     email: normalizedEmail,
     role: normalizedRole,
-    studentCode: storedProvisioned.studentCode,
-    courseCode: storedProvisioned.courseCode,
+    studentCode: provisioned.studentCode,
+    courseCode: provisioned.courseCode,
     tempPassword: cleanPass,
   }).catch(() => null);
   if (authBackendRes && authBackendRes.ok === false) {
-    saveUsersStore(currentUsers);
     return { ok: false, error: authBackendRes.error || 'Database rejected user creation.' };
   }
-  await syncUserToCloud(storedProvisioned).catch(() => null);
+  const confirmed = Boolean(authBackendRes?.ok && authBackendRes?.user?.id);
+  if (!confirmed && !localAuthMode()) {
+    return { ok: false, error: 'Account creation could not be confirmed by the server. Refresh the user list before retrying.' };
+  }
+  if (!confirmed && localAccount) return { ok: false, error: 'A user with this email already exists on this device.' };
+  const storedProvisioned = confirmed ? { ...authBackendRes.user, email: normalizedEmail } : provisioned;
+  const savedUsers = saveUsersStore([storedProvisioned, ...(authBackendRes?.users || []), ...loadUsersStore()]);
+  if (!confirmed) await syncUserToCloud(provisioned).catch(() => null);
 
   return {
     ok: true,
+    syncStatus: confirmed ? 'synced' : 'local',
     user: sanitizeUser(storedProvisioned),
     plainPassword: cleanPass,
     tempPassword: cleanPass,
@@ -1356,6 +1458,15 @@ export async function promoteUserRole(userId, nextRole) {
   if (!target) {
     return { ok: false, error: 'User not found.' };
   }
+  if (admin.sub === userId || (admin.role !== 'admin' && (isAdminRole(cleanNextRole) || isAdminRole(target.role)))) {
+    return { ok: false, error: 'This role change is not permitted.' };
+  }
+  const remote = await callAuthBackend({ action: 'promote_user_role', userId, role: cleanNextRole });
+  if (remote?.ok && remote.user) {
+    cacheServerAccount(remote.user);
+    return { ok: true, users: loadUsersStore().map(sanitizeUser) };
+  }
+  if (remote?.error || !localAuthMode()) return { ok: false, error: remote?.error || 'The shared server did not confirm the role change.' };
   const prevRole = target.role;
   let updatedTarget = null;
   const saved = saveUsersStore(

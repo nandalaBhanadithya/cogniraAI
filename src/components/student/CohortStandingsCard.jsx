@@ -5,6 +5,7 @@ import { calculateStreakStats, computeCohortMetrics } from '../../services/strea
 import { getStreakVisualTier } from './StreakBadge';
 
 export default function CohortStandingsCard({
+  title = "Cohort Standings",
   streakDays = null,
   longestStreak = null,
   consistency30dPct = null,
@@ -105,6 +106,19 @@ export default function CohortStandingsCard({
       ? Math.round(studentScoreList.reduce((s, x) => s + x, 0) / studentScoreList.length)
       : safeBest;
   const avgRatingOutOfTen = avgScorePct !== null ? (avgScorePct / 10).toFixed(1) : null;
+
+  if (title === 'Cohort Rankings') return (
+    <section aria-label={title} className="rounded-2xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
+      <h2 className="flex items-center gap-2 text-sm font-bold"><Trophy className="size-4 text-indigo-600 dark:text-indigo-400" aria-hidden="true" />{title}</h2>
+      <p className="mt-2 text-sm text-slate-600 dark:text-slate-300">
+        {safeLeader == null ? 'Cohort-wide rankings are unavailable with the quiz data currently shared with your account.' : 'Benchmarks across your cohort.'}
+      </p>
+      <dl className="mt-4 flex flex-wrap gap-x-6 gap-y-3 text-sm">
+        <div><dt className="text-slate-600 dark:text-slate-400">Study streak</dt><dd className="font-bold">{safeStreak} {safeStreak === 1 ? 'day' : 'days'}</dd></div>
+        {safeBest != null && <div><dt className="text-slate-600 dark:text-slate-400">Your best quiz score</dt><dd className="font-bold">{safeBest}%</dd></div>}
+      </dl>
+    </section>
+  );
 
   return (
     <div

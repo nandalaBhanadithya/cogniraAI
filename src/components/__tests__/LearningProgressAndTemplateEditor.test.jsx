@@ -92,12 +92,26 @@ describe('LMS playback and certificate editing', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Edit Template' }));
     fireEvent.change(screen.getByLabelText('Certificate title'), { target: { value: 'Course Credential' } });
     expect(screen.getByRole('heading', { name: 'Course Credential' })).toBeTruthy();
-    fireEvent.click(screen.getByRole('button', { name: 'Cancel Editing' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
     expect(getCertificateTemplateConfig().copy.title).toBe('Certificate of Completion');
 
     fireEvent.click(screen.getByRole('button', { name: 'Edit Template' }));
     fireEvent.change(screen.getByLabelText('Certificate title'), { target: { value: 'Course Credential' } });
     fireEvent.click(screen.getByRole('button', { name: 'Save Template' }));
     expect(getCertificateTemplateConfig().copy.title).toBe('Course Credential');
+  });
+
+  it('inserts dynamic tokens and switches the shared renderer between sample values and tokens', () => {
+    render(<AdminCertificateSettings />);
+    fireEvent.click(screen.getByRole('button', { name: 'Edit Template' }));
+    const title = screen.getByLabelText('Certificate title');
+    fireEvent.change(title, { target: { value: 'Completed ' } });
+    fireEvent.focus(title);
+    title.setSelectionRange(title.value.length, title.value.length);
+    fireEvent.click(screen.getByRole('button', { name: '{{course_title}}' }));
+    expect(title.value).toBe('Completed {{course_title}}');
+    expect(screen.getByRole('heading', { name: 'Completed Data Structures & Algorithms' })).toBeTruthy();
+    fireEvent.change(screen.getByLabelText('Preview'), { target: { value: 'tokens' } });
+    expect(screen.getByRole('heading', { name: 'Completed {{course_title}}' })).toBeTruthy();
   });
 });

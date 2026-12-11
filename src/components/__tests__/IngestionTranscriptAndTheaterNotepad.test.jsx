@@ -130,14 +130,15 @@ describe('Multi-Page PDF Guardrails, WebVTT Transcription, Interactive Transcrip
     fireEvent.click(cue2Btn);
 
     const videoEl = document.querySelector('video');
-    expect(videoEl.currentTime).toBe(258);
+    expect(videoEl.currentTime).toBe(0);
+    expect(screen.getByText(/Playback seeking is locked for students/i)).toBeInTheDocument();
 
     // Simulate timeupdate at 260s -> cue-2 becomes active
     fireEvent.timeUpdate(videoEl, { target: { currentTime: 260 } });
     expect(screen.getByTestId('transcript-cue-cue-2')).toHaveAttribute('data-active', 'true');
 
     // Collapse sidebar in Theater Full-Width mode -> persistent Notes pill + FloatingNotepad stay mounted
-    fireEvent.click(screen.getByRole('button', { name: 'Hide Sidebar' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Focus Mode' }));
     expect(screen.getByTestId('persistent-notes-pill')).toBeInTheDocument();
     expect(screen.getByTestId('floating-notepad-panel')).toBeInTheDocument();
 

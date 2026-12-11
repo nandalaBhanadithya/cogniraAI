@@ -1,3 +1,4 @@
+import CertificateStudio from './CertificateStudio';
 import { documentIds } from '../utils/documentReferences.js';
 import AssessmentActivityReview, { CertificateSignoffReview } from './AssessmentActivityReview';
 import { getLessonDocument, isCertificatePendingSignoff } from '../services/gatingEngine';
@@ -28,8 +29,9 @@ import {
   FolderPlus,
   ArrowLeft,
   Search,
-  Activity, Award, ClipboardCheck, FileText, Inbox, Radar, Library,
+  Activity, Award, ClipboardCheck, FileText, Inbox, Radar, Library, Megaphone,
 } from 'lucide-react';
+import BroadcastMessagesPanel from './BroadcastMessagesPanel';
 import {
   validateCourseworkFile,
   MAX_ACADEMIC_CHARS,
@@ -41,6 +43,7 @@ import { auditAndPurgeInvalidPdfs } from '../services/pdfVaultService';
 import { generateKnowledgeFromChunks } from '../services/mcqGenerator';
 import {
   saveCourseMaterial,
+  hydrateCourseMaterials,
   saveQuiz,
   saveQuestionBank,
   saveFlashcards,
@@ -71,6 +74,7 @@ import {
   deletePlaylist,
   normalizeCourseModules,
   updateModuleUnlockRule,
+  matchesTeacherCourseOwnership,
 } from '../services/playlistClient';
 import {
   listPracticalAssignments,
@@ -86,6 +90,9 @@ import TeacherAssignmentsQueue from './TeacherAssignmentsQueue';
 import {
   listCourseAssignments,
   listActiveStudents,
+  listEnrollmentRequests,
+  approveEnrollmentRequest,
+  rejectEnrollmentRequest,
 } from '../services/assignmentService';
 import {
   listAllCertificates,
@@ -109,7 +116,6 @@ const getEntityId = (obj) => String(obj?.id || obj?._id || '');
 const getPlaylistRefId = (obj) =>
   String(obj?.playlist_id || obj?.playlistId || obj?.courseId || '');
 
-const demoEnrollments = new Set(['asg-alex-py', 'asg-alex-dsa', 'asg-demo-py', 'asg-demo-dsa']);
 const realMaterials = (rows) => rows.filter((row) => getEntityId(row) !== 'mat-btree-adamw-001');
 const realQuizzes = (rows) => rows.filter((row) => getEntityId(row) !== 'quiz-btree-adamw-001');
 function teacherCatalog() {
@@ -157,6 +163,7 @@ export default function TeacherStudio({
     };
   }, []);
   const [nudgedIds, setNudgedIds] = useState([]);
+  const [certificateStudioOpen, setCertificateStudioOpen] = useState(false);
   const [teacherCerts, setTeacherCerts] = useState(() => listAllCertificates());
 
   const [activeTab, setActiveTab] = useState('courses');
@@ -188,6 +195,7 @@ export default function TeacherStudio({
 
   const [playlistStore, setPlaylistStore] = useState(teacherCatalog);
   const [assignments, setAssignments] = useState([]);
+  const [pendingEnrollmentRequests, setPendingEnrollmentRequests] = useState([]);
   const [activeStudents, setActiveStudents] = useState([]);
 
   const [addLectureCourseId, setAddLectureCourseId] = useState(null);
@@ -288,18 +296,33 @@ export default function TeacherStudio({
   const refreshWorkspaceData = async () => {
     setPlaylistStore(teacherCatalog());
     setMaterials(realMaterials(getCachedMaterials()));
-    await hydratePlaylistsFromCloud().catch(() => null);
+    const catalog = await hydratePlaylistsFromCloud().catch(() => null);
+    await hydrateCourseMaterials((catalog?.playlists || []).map(getEntityId).filter(Boolean));
     setPlaylistStore(teacherCatalog());
     setMaterials(realMaterials(getCachedMaterials()));
-    const [qzRes, asgList, stuList] = await Promise.all([
+    const [qzRes, asgList, stuList, reqList] = await Promise.all([
       listQuizzesWithMaterials().catch(() => null),
       listCourseAssignments().catch(() => []),
       listActiveStudents({ includeDemo: false }).catch(() => []),
+      listEnrollmentRequests({ status: 'requested' }).catch(() => []),
     ]);
     if (qzRes?.data) setPersistedQuizzes(realQuizzes(qzRes.data));
     setMaterials(realMaterials(getCachedMaterials()));
-    if (Array.isArray(asgList)) setAssignments(asgList.filter((entry) => !demoEnrollments.has(getEntityId(entry))));
+    if (Array.isArray(asgList)) setAssignments(asgList);
     if (Array.isArray(stuList)) setActiveStudents(stuList);
+    if (Array.isArray(reqList)) {
+      const session = getCurrentSession();
+      const catPlaylists = teacherCatalog()?.playlists || [];
+      setPendingEnrollmentRequests(
+        reqList.filter((req) => {
+          const course = catPlaylists.find((c) => getEntityId(c) === String(req.courseId || ''));
+          return matchesTeacherCourseOwnership(
+            course || { teacherId: req.teacherId, instructorEmail: req.instructorEmail },
+            session
+          );
+        })
+      );
+    }
   };
 
   useEffect(() => {
@@ -310,7 +333,11 @@ export default function TeacherStudio({
       setPersistedQuizzes(realQuizzes(getCachedQuizzesWithMaterials()));
     };
     window.addEventListener('cognira-playlist-updated', onStoreUpdated);
-    return () => window.removeEventListener('cognira-playlist-updated', onStoreUpdated);
+    window.addEventListener('focus', refreshWorkspaceData);
+    return () => {
+      window.removeEventListener('cognira-playlist-updated', onStoreUpdated);
+      window.removeEventListener('focus', refreshWorkspaceData);
+    };
   }, []);
 
   const processBatchFiles = async (fileList) => {
@@ -560,7 +587,7 @@ export default function TeacherStudio({
       }
     }
 
-    if (chunks.length === 0) {
+    if (chunks.length === 0 && !(isFileObj && isPdf)) {
       const sourceText =
         extractedText ||
         `Course material ${fileName} covering core concepts, edge cases, and practice problems.`;
@@ -671,6 +698,7 @@ export default function TeacherStudio({
         pdfBuffer,
         pdfBase64,
         htmlContent,
+        pages,
         chunks,
         userRole,
       });
@@ -840,6 +868,7 @@ export default function TeacherStudio({
     { label: 'Monitor', entries: [
       { id: 'radar', label: 'Cohort Radar', icon: Radar },
       { id: 'activity', label: 'Activity Log', icon: Activity },
+      { id: 'broadcasts', label: 'Broadcast Messages', icon: Megaphone },
     ] },
   ];
   const viewTitle = materialsActive ? 'Materials' :
@@ -951,6 +980,78 @@ export default function TeacherStudio({
                 </ul> : <p className="px-2 py-3 text-sm text-slate-500 dark:text-slate-400">{playlists.length ? 'No courses match your search.' : 'No courses yet.'}</p>}
               </div>
               <div className={`min-w-0 p-4 sm:p-5 ${selectedCourse ? '' : 'hidden md:block'}`}>
+                {pendingEnrollmentRequests.length > 0 && (
+                  <div
+                    data-testid="teacher-pending-enrollment-requests"
+                    className="mb-4 rounded-2xl border border-amber-500/30 bg-amber-500/10 p-4 space-y-2.5"
+                  >
+                    <p className="text-xs font-extrabold text-amber-800 dark:text-amber-300">
+                      Pending Enrollment Requests ({pendingEnrollmentRequests.length})
+                    </p>
+                    <div className="space-y-2">
+                      {pendingEnrollmentRequests.map((req) => (
+                        <div
+                          key={req.id}
+                          className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 px-3 py-2 text-xs"
+                        >
+                          <div className="min-w-0">
+                            <span className="font-bold text-slate-900 dark:text-slate-100">{req.studentName}</span>
+                            <span className="text-slate-500 dark:text-slate-400"> ({req.studentEmail}) → </span>
+                            <span className="font-semibold text-indigo-600 dark:text-indigo-300">{req.courseTitle}</span>
+                          </div>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                const res = await approveEnrollmentRequest({
+                                  requestId: req.id,
+                                  approvedBy: teacherName,
+                                  courseId: req.courseId,
+                                  studentId: req.studentId,
+                                  studentEmail: req.studentEmail,
+                                  courseTitle: req.courseTitle,
+                                  studentName: req.studentName,
+                                });
+                                if (!res?.ok) {
+                                  setToastMessage(res?.error || 'Could not approve enrollment.');
+                                  setTimeout(() => setToastMessage(null), 4500);
+                                  return;
+                                }
+                                setPendingEnrollmentRequests((prev) => prev.filter((r) => r.id !== req.id));
+                                setToastMessage(`Approved ${req.studentName} for "${req.courseTitle}".`);
+                                setTimeout(() => setToastMessage(null), 3500);
+                                refreshWorkspaceData();
+                              }}
+                              className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold cursor-pointer"
+                            >
+                              Approve
+                            </button>
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                const res = await rejectEnrollmentRequest({
+                                  requestId: req.id,
+                                  courseId: req.courseId,
+                                  studentId: req.studentId,
+                                  studentEmail: req.studentEmail,
+                                });
+                                if (!res?.ok) {
+                                  setGuardrailAlert(res?.error || 'Could not reject enrollment.');
+                                  return;
+                                }
+                                setPendingEnrollmentRequests((prev) => prev.filter((r) => r.id !== req.id));
+                                refreshWorkspaceData();
+                              }}
+                              className="px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 font-semibold cursor-pointer"
+                            >
+                              Reject
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
                 {!selectedCourse && <TeacherEmpty icon={Library} title={playlists.length ? 'Select a course to manage its content, students, and assignments.' : 'Create a course to start publishing lessons.'} />}
         {activeTab === 'courses' && selectedCourse && (() => {
           const course = selectedCourse;
@@ -1436,8 +1537,8 @@ export default function TeacherStudio({
                 materials.map((mat) => {
                   const mid = getEntityId(mat);
                   const chunkCount =
-                    mat.topicIndex?.length ||
-                    (playlistStore?.itemChunks || []).filter((c) => c.document_id === mid).length;
+                    mat.chunkCount ?? (mat.topicIndex?.length ||
+                    (playlistStore?.itemChunks || []).filter((c) => c.document_id === mid).length);
                   const linkedLectures = allItems.filter(
                     (it) =>
                       it.attached_pdf_id === mid ||
@@ -1557,7 +1658,7 @@ export default function TeacherStudio({
                         <button
                           type="button"
                           onClick={() => {
-                            setUploadCourseId(linkedLectures[0]?.playlist_id || selectedCourseId || '');
+                            setUploadCourseId(mat.courseId || mat.playlistId || linkedLectures[0]?.playlist_id || selectedCourseId || '');
                             setUploadModuleId(linkedLectures[0]?.moduleId || '');
                             setUploadLectureId(linkedLectures[0] ? getEntityId(linkedLectures[0]) : '');
                             setUploadModalOpen(true);
@@ -1586,16 +1687,12 @@ export default function TeacherStudio({
                                     fileName: mat.title,
                                     pdfUrl: mat.pdfUrl || mat.fileUrl || '',
                                     totalPages: mat.pageCount || 1,
-                                    chunks: (mat.topicIndex || []).map((s, idx) => ({
-                                      chunk_id: `${mid}_c_${idx}`,
-                                      pageRef: s.pageRef || `Page ${idx + 1}`,
-                                      preview: s.highlightSnippet || s.sectionTitle,
-                                      text: s.highlightSnippet || s.sectionTitle,
-                                    })),
+
                                   },
                                 ],
                               },
                               initialTab: 'pdf',
+                              materialId: targetLec ? null : mid,
                               courseTitle: 'Uploaded PDF Preview',
                             });
                           }}
@@ -1691,6 +1788,15 @@ export default function TeacherStudio({
             onSelectCourseId={setDoubtCourseId}
             teacherName={teacherName}
             teacherId={session?.sub}
+            onOpenContext={(thread) => {
+              const lesson = allItems.find((entry) => getEntityId(entry) === thread.lectureId && getPlaylistRefId(entry) === thread.courseId);
+              if (!lesson) { setToastMessage('This lesson is no longer available.'); return; }
+              if (lesson.kind === 'quiz' || lesson.content_type === 'quiz') {
+                setPublishTarget({ type: 'quiz', courseId: thread.courseId, moduleId: lesson.moduleId, lesson });
+              } else {
+                setEditLessonDrawerState({ isOpen: true, mode: 'edit', courseId: thread.courseId, moduleId: lesson.moduleId, lecture: lesson });
+              }
+            }}
             onNotify={setToastMessage}
           />
         ) : <TeacherEmpty icon={Inbox} title="No course doubt threads yet." action="Create course"
@@ -1698,6 +1804,17 @@ export default function TeacherStudio({
 
         {activeTab === 'certificates' && (
           <div className="space-y-3">
+            {isTeacher && playlists.length > 0 && <button type="button"
+              onClick={() => setCertificateStudioOpen(true)}
+              className="inline-flex items-center gap-2 rounded-lg bg-indigo-600 px-3 py-2 text-xs font-bold text-white">
+              <Pencil className="h-4 w-4" aria-hidden="true" />Edit Template
+            </button>}
+            {certificateStudioOpen && <CertificateStudio courses={playlists} initialScope={selectedCourseId || undefined}
+              allowGlobal={session?.role === 'admin' || session?.role === 'co_admin'} onClose={() => setCertificateStudioOpen(false)}
+              onSaved={(_scope, _template, response) => {
+                setToastMessage(response?.ok ? 'Certificate template synced.' : 'Certificate template saved on this device.');
+                setTimeout(() => setToastMessage(null), 4000);
+              }} />}
             {teacherCerts.filter(isCertificatePendingSignoff).length === 0 && (
               <TeacherEmpty icon={Award} title="No certificates awaiting sign-off." action="Review learner activity" onAction={() => setActiveTab('activity')} />
             )}
@@ -1737,6 +1854,12 @@ export default function TeacherStudio({
           enrollments={assignments} initialCourse={selectedCourseId || ''} />}
 
         {activeTab === 'activity' && <AssessmentActivityReview students={activeStudents} courses={playlists} />}
+
+        {activeTab === 'broadcasts' && (
+          <div className="p-4 sm:p-5">
+            <BroadcastMessagesPanel userId={getCurrentSession()?.sub || ''} />
+          </div>
+        )}
           </div>}
         </section>
       </div>
@@ -2225,7 +2348,11 @@ export default function TeacherStudio({
         initialTab={drawerState.initialTab}
         existingAssignments={assignments}
         assignedBy={teacherName}
-        onAssignmentsChanged={refreshWorkspaceData}
+        onAssignmentsChanged={(result) => {
+          if (!result?.assignments) return refreshWorkspaceData();
+          const courseId = getEntityId(drawerState.course);
+          setAssignments((current) => [...current.filter((entry) => entry.courseId !== courseId), ...result.assignments]);
+        }}
       />
 
       <PublishedContentEditor
@@ -2455,6 +2582,8 @@ export default function TeacherStudio({
         lectureId={lecturePreviewState.lectureId}
         lecture={lecturePreviewState.lecture}
         initialTab={lecturePreviewState.initialTab}
+        materialId={lecturePreviewState.materialId}
+        userRole={userRole}
         courseTitle={lecturePreviewState.courseTitle}
         attachedChunks={(playlistStore?.itemChunks || []).filter(
           (c) =>

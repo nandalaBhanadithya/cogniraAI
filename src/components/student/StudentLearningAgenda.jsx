@@ -1,12 +1,6 @@
-﻿import { useState } from 'react';
-import { ArrowRight } from 'lucide-react';
+﻿import { ArrowRight, CalendarClock, BookOpen, MessageSquare } from 'lucide-react';
 import { assignmentDueAt } from '../../services/practicalAssignmentService';
 
-const views = [
-  ['due', 'Due Next'],
-  ['feedback', 'Instructor Feedback'],
-  ['plan', 'Weekly Study Plan'],
-];
 const dateFormat = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' });
 const actionClass = 'inline-flex shrink-0 items-center gap-1 rounded-lg px-2 py-1.5 text-xs font-semibold text-indigo-700 hover:bg-indigo-50 focus-visible:outline-2 focus-visible:outline-indigo-500 dark:text-indigo-300 dark:hover:bg-slate-800';
 
@@ -26,9 +20,8 @@ function ActionRow({ title, detail, action, onClick, children }) {
 }
 
 export default function StudentLearningAgenda({
-  courses, assignments, submissions, dueReviewCount, now, onAssignment, onResume, onReview,
+  courses, assignments, submissions, dueReviewCount, now, onAssignment, onResume, onReview, onAllAssignments, recommendation,
 }) {
-  const [view, setView] = useState('');
   const byCourseId = new Map(courses.flatMap((course) => {
     const source = course.gateContext?.course;
     return [...new Set([course.id, source?.id, source?._id].filter(Boolean).map(String))]
@@ -43,56 +36,62 @@ export default function StudentLearningAgenda({
   const deadlines = rows.filter(({ dueAt, submission }) => dueAt !== null && dueAt >= now && !submission)
     .sort((a, b) => a.dueAt - b.dueAt).slice(0, 3);
   const feedback = rows.filter(({ submission }) => submission?.status === 'graded')
-    .sort((a, b) => (Date.parse(b.submission.gradedAt) || 0) - (Date.parse(a.submission.gradedAt) || 0)).slice(0, 3);
+    .sort((a, b) => (Date.parse(b.submission.gradedAt) || 0) - (Date.parse(a.submission.gradedAt) || 0)).slice(0, 1);
   const plan = courses.filter(({ target, referenceTarget }) =>
     (target.status === 'in_progress' && target.lesson && ['video', 'reading', 'quiz'].includes(target.actionType)) ||
     (target.status === 'empty' && referenceTarget),
-  ).slice(0, dueReviewCount > 0 ? 2 : 3);
-  const active = view || (deadlines.length ? 'due' : feedback.length ? 'feedback' : 'plan');
-
+  ).slice(0, 1);
   return (
-    <section aria-label="Learning agenda" className="rounded-3xl border border-slate-200 bg-white px-5 py-4 shadow-sm dark:border-slate-800 dark:bg-slate-900 sm:px-6">
-      <div role="group" aria-label="Learning agenda views" className="flex flex-wrap gap-1 border-b border-slate-200 pb-2 dark:border-slate-800">
-        {views.map(([id, label]) => (
-          <button type="button" key={id} aria-pressed={active === id} onClick={() => setView(id)}
-            className="rounded-lg px-3 py-1.5 text-sm font-semibold text-slate-600 hover:bg-slate-50 focus-visible:outline-2 focus-visible:outline-indigo-500 aria-pressed:bg-indigo-50 aria-pressed:text-indigo-700 dark:text-slate-300 dark:hover:bg-slate-800 dark:aria-pressed:bg-indigo-500/15 dark:aria-pressed:text-indigo-200">
-            {label}
-          </button>
-        ))}
-      </div>
-      <ul className="divide-y divide-slate-200 dark:divide-slate-800">
-        {active === 'due' && deadlines.map(({ assignment, course, dueAt }) => (
-          <ActionRow key={assignment.id} title={assignment.title} action="Open submission"
-            detail={<>{course.title} · Due <time dateTime={new Date(dueAt).toISOString()}>{dateFormat.format(dueAt)}</time></>}
+    <div className="grid items-start gap-4 lg:grid-cols-2">
+      <AgendaPanel title="Due Next" icon={CalendarClock}
+        action={<button type="button" className={actionClass} onClick={onAllAssignments}>All assignments <ArrowRight className="size-3.5" /></button>}>
+        {deadlines.length ? deadlines.map(({ assignment, course, dueAt }) => (
+          <ActionRow key={assignment.id} title={assignment.title} action="Open assignment"
+            detail={<>{course.title} / Due <time dateTime={new Date(dueAt).toISOString()}>{dateFormat.format(dueAt)}</time></>}
             onClick={() => onAssignment(course.id, assignment.id)} />
-        ))}
-        {active === 'feedback' && feedback.map(({ assignment, course, submission }) => {
-          const score = submission.scorePct ?? submission.score;
-          return <ActionRow key={assignment.id} title={assignment.title} action="View graded work"
-            detail={course.title + (score != null ? ' · ' + score + '%' : ' · Graded')}
-            onClick={() => onAssignment(course.id, assignment.id)}>
-            {submission.feedback?.trim() && <details className="mt-2 text-xs">
-              <summary className="cursor-pointer font-semibold text-indigo-700 dark:text-indigo-300">Read feedback</summary>
-              <p className="mt-1 whitespace-pre-wrap break-words text-slate-700 dark:text-slate-200">{submission.feedback}</p>
-            </details>}
-          </ActionRow>;
-        })}
-        {active === 'plan' && dueReviewCount > 0 && (
-          <ActionRow title="Due flashcards" detail={dueReviewCount + (dueReviewCount === 1 ? ' card ready to review' : ' cards ready to review')}
-            action="Review" onClick={onReview} />
-        )}
-        {active === 'plan' && plan.map((course) => (
+        )) : <Empty>No upcoming assignment deadlines.</Empty>}
+      </AgendaPanel>
+      <AgendaPanel title="Study This Week" icon={BookOpen}>
+        {plan.map((course) => (
           <ActionRow key={course.id} title={course.target.lesson?.title || course.referenceTarget.title}
-            detail={course.title} action={course.target.status === 'empty' ? 'Resume reading' : course.target.ctaLabel}
+            detail={'Next up / ' + course.title} action={course.target.status === 'empty' ? 'Resume reading' : course.target.ctaLabel}
             onClick={() => onResume(course)} />
         ))}
-      </ul>
-      {((active === 'due' && !deadlines.length) || (active === 'feedback' && !feedback.length) ||
-        (active === 'plan' && !plan.length && !dueReviewCount)) && (
-        <p className="py-3 text-sm text-slate-600 dark:text-slate-300">
-          {active === 'due' ? 'No upcoming submissions with a deadline.' : active === 'feedback' ? 'No graded assignments yet.' : 'No lessons or flashcard reviews ready right now.'}
-        </p>
-      )}
+        {dueReviewCount > 0 && <ActionRow title="Flashcards due" detail={dueReviewCount + (dueReviewCount === 1 ? ' card ready to review' : ' cards ready to review')}
+          action="Review" onClick={onReview} />}
+        {recommendation && <ActionRow title="Recommended for You"
+          detail={<>{recommendation.isAi && <span className="mr-1 font-semibold">AI suggestion:</span>}{recommendation.title}. {recommendation.reason}</>}
+          action={recommendation.action} onClick={recommendation.onOpen} />}
+        {!plan.length && !dueReviewCount && !recommendation && <Empty>No lessons or reviews ready right now.</Empty>}
+      </AgendaPanel>
+      {feedback.length > 0 && <div className="lg:col-span-2">
+        <AgendaPanel title="Recent Feedback" icon={MessageSquare}>
+          {feedback.map(({ assignment, course, submission }) => {
+            const score = submission.scorePct ?? submission.score;
+            return <ActionRow key={assignment.id} title={assignment.title} action="View feedback"
+              detail={course.title + (score != null ? ' / ' + score + '%' : ' / Graded')}
+              onClick={() => onAssignment(course.id, assignment.id)}>
+              {submission.feedback?.trim() && <p className="mt-2 line-clamp-2 break-words text-sm text-slate-700 dark:text-slate-200">{submission.feedback}</p>}
+            </ActionRow>;
+          })}
+        </AgendaPanel>
+      </div>}
+    </div>
+  );
+}
+
+function AgendaPanel({ title, icon: Icon, action, children }) {
+  return (
+    <section aria-label={title} className="rounded-2xl border border-slate-200 bg-white px-5 py-4 shadow-sm dark:border-slate-800 dark:bg-slate-900">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3 dark:border-slate-800">
+        <h2 className="flex items-center gap-2 text-sm font-bold"><Icon className="size-4 text-indigo-600 dark:text-indigo-400" aria-hidden="true" />{title}</h2>
+        {action}
+      </div>
+      <ul className="divide-y divide-slate-100 dark:divide-slate-800">{children}</ul>
     </section>
   );
+}
+
+function Empty({ children }) {
+  return <li className="py-3 text-sm text-slate-600 dark:text-slate-300">{children}</li>;
 }

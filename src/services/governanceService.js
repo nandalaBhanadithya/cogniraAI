@@ -1,6 +1,7 @@
+import { listSupportThreads, saveSupportChange } from './supportService.js';
 // src/services/governanceService.js
 // Certificates (cohort/universal + stamps), Doubt Chat Governance, Teacher Matrix & Broadcast Banner
-import { appendAdminAuditLog, getCurrentSession } from './authService';
+import { appendAdminAuditLog, getCurrentSession, getStoredToken } from './authService';
 import { sendEmail } from './emailService';
 import { dedupeDoubts, cleanStoredDoubtKeys } from './dbClient';
 
@@ -12,6 +13,9 @@ const DOUBT_THREADS_KEY = 'cogniraai_doubt_threads';
 const COURSE_MUTED_STUDENTS_KEY = 'cogniraai_course_muted_students';
 const TEACHER_MATRIX_KEY = 'cogniraai_teacher_course_matrix';
 const BROADCAST_BANNER_KEY = 'cogniraai_broadcast_banner';
+const BROADCAST_HISTORY_KEY = 'cogniraai_broadcast_history';
+const DISMISSED_BROADCASTS_KEY = 'cogniraai_dismissed_broadcasts';
+export const BROADCASTS_CHANGED = 'cognira-broadcasts-updated';
 const ADMIN_ALERTS_KEY = 'cogniraai_admin_alerts';
 const LECTURE_FAQS_KEY = 'cogniraai_lecture_faqs';
 
@@ -24,6 +28,8 @@ let mem = {
   mutedStudents: {},
   teacherMatrix: [],
   broadcast: null,
+  broadcastHistory: [],
+  dismissedBroadcasts: {},
   adminAlerts: [],
 };
 
@@ -55,6 +61,8 @@ export function resetGovernanceStoreForTests() {
     mutedStudents: {},
     teacherMatrix: [],
     broadcast: null,
+    broadcastHistory: [],
+    dismissedBroadcasts: {},
     adminAlerts: [],
   };
   [
@@ -66,6 +74,8 @@ export function resetGovernanceStoreForTests() {
     COURSE_MUTED_STUDENTS_KEY,
     TEACHER_MATRIX_KEY,
     BROADCAST_BANNER_KEY,
+    BROADCAST_HISTORY_KEY,
+    DISMISSED_BROADCASTS_KEY,
     ADMIN_ALERTS_KEY,
     LECTURE_FAQS_KEY,
   ].forEach((k) => {
@@ -578,9 +588,19 @@ export function listDoubtMessages({ courseId, studentId = null }) {
     writeStore(DOUBT_MESSAGES_KEY, cleaned);
   }
   mem.doubtMessages = cleaned;
-  return mem.doubtMessages.filter(
-    (m) => m.courseId === courseId && (!studentId || m.studentId === studentId)
-  );
+  const messages = new Map(mem.doubtMessages.map((message) => [message.id, message]));
+  for (const thread of listSupportThreads()) {
+    if (thread.kind === 'technical' || thread.courseId !== courseId) continue;
+    const base = { ...thread, threadId: thread.id };
+    const id = thread.id.replace(/^thread-/, '');
+    if (!messages.has(id)) messages.set(id, { ...base, id, senderRole: 'student', text: thread.questionText });
+    for (const reply of thread.replies || []) {
+      if (![...messages.values()].some((entry) => entry.threadId === thread.id && entry.senderRole === reply.senderRole && entry.text === reply.text)) {
+        messages.set(reply.id, { ...base, ...reply });
+      }
+    }
+  }
+  return [...messages.values()].filter((message) => message.courseId === courseId && (!studentId || message.studentId === studentId));
 }
 
 export function getStudentDoubtActivity({ courseId, studentId, windowMs = 10 * 60 * 1000 }) {
@@ -620,7 +640,9 @@ function readDoubtThreadsStore() {
   if (cleaned.length !== arr.length) {
     writeStore(DOUBT_THREADS_KEY, cleaned);
   }
-  mem.doubtThreads = cleaned;
+  const merged = new Map(cleaned.map((thread) => [thread.id, thread]));
+  for (const thread of listSupportThreads()) if (thread.kind !== 'technical') merged.set(thread.id, thread);
+  mem.doubtThreads = [...merged.values()];
   return mem.doubtThreads;
 }
 
@@ -711,26 +733,30 @@ export function replyToDoubtThread({ threadId, courseId, senderName = 'Instructo
   const nextMsgs = dedupeDoubts([...(Array.isArray(allMsgs) ? allMsgs : []), msg]);
   mem.doubtMessages = nextMsgs;
   writeStore(DOUBT_MESSAGES_KEY, nextMsgs);
+  saveSupportChange('update', updatedThread, reply);
   emitDoubtsUpdatedEvent(target.courseId);
 
   return { ok: true, thread: updatedThread, reply, message: msg };
 }
 
-export function markDoubtThreadResolved({ threadId, resolved = true }) {
+export function markDoubtThreadResolved({ threadId, resolved = true, status, resolutionNote = '' }) {
   const threads = readDoubtThreadsStore();
   const target = threads.find((t) => t.id === threadId);
   if (!target) return { ok: false, error: 'Doubt thread not found.' };
-  const nextStatus = resolved
+  const nextStatus = status || (resolved
     ? 'resolved'
     : Array.isArray(target.replies) && target.replies.length > 0
       ? 'answered'
-      : 'open';
+      : 'open');
+  const reply = resolutionNote.trim() ? { id: crypto.randomUUID(), text: resolutionNote.trim(), senderRole: 'teacher', senderName: 'Instructor' } : null;
   const updatedThread = {
     ...target,
     status: nextStatus,
+    replies: reply ? [...(target.replies || []), reply] : target.replies,
     updatedAt: new Date().toISOString(),
   };
   writeDoubtThreadsStore(threads.map((t) => (t.id === threadId ? updatedThread : t)));
+  saveSupportChange('update', updatedThread, reply);
   emitDoubtsUpdatedEvent(target.courseId);
   return { ok: true, thread: updatedThread };
 }
@@ -747,6 +773,8 @@ export function sendDoubtMessage({
   lectureId = '',
   lectureTitle = '',
   threadId = '',
+  kind = 'doubt',
+  context = {},
 }) {
   const cleanText = String(text || '').trim();
   if (!cleanText) return { ok: false, error: 'Message cannot be empty.' };
@@ -834,7 +862,9 @@ export function sendDoubtMessage({
   let createdThread = null;
   if (senderRole === 'student') {
     createdThread = {
+      ...context,
       id: assignedThreadId,
+      kind,
       courseId,
       lectureId: lectureId || '',
       lectureTitle: lectureTitle || 'General Course',
@@ -849,6 +879,7 @@ export function sendDoubtMessage({
     };
     const threads = readDoubtThreadsStore();
     writeDoubtThreadsStore([createdThread, ...threads]);
+    saveSupportChange('create', createdThread);
   }
 
   emitDoubtsUpdatedEvent(courseId);
@@ -895,26 +926,186 @@ export function assignTeacherToCourse({
   return next;
 }
 
-export function getBroadcastBanner() {
+async function postGovernanceGateway(payload) {
+  try {
+    const token = getStoredToken?.() || '';
+    const session = getCurrentSession?.();
+    const res = await fetch('/api/db-gateway', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(session?.role ? { 'x-user-role': session.role } : {}),
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) return null;
+    return await res.json().catch(() => null);
+  } catch {
+    return null;
+  }
+}
+
+function readDismissedMap() {
+  const map = readStore(DISMISSED_BROADCASTS_KEY, mem.dismissedBroadcasts);
+  mem.dismissedBroadcasts = map && typeof map === 'object' ? map : {};
+  return mem.dismissedBroadcasts;
+}
+
+function isBroadcastDismissed(broadcast, userId) {
+  if (!broadcast) return false;
+  const uid = String(userId || getCurrentSession()?.sub || '').trim();
+  if (!uid) return false;
+  const bid = String(broadcast.id || broadcast.updatedAt || '');
+  if (!bid) return false;
+  if (Array.isArray(broadcast.dismissedBy) && broadcast.dismissedBy.includes(uid)) return true;
+  const map = readDismissedMap();
+  return Array.isArray(map[uid]) && map[uid].includes(bid);
+}
+
+function emitBroadcastsChanged() {
+  if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+    window.dispatchEvent(new Event(BROADCASTS_CHANGED));
+  }
+}
+
+export function listBroadcastHistory(userId = null) {
+  const uid = String(userId || getCurrentSession()?.sub || '').trim();
+  const stored = readStore(BROADCAST_HISTORY_KEY, mem.broadcastHistory);
+  let list = Array.isArray(stored) ? stored : [];
+  const active = readStore(BROADCAST_BANNER_KEY, mem.broadcast);
+  if (active?.message && !list.some((b) => (b.id && active.id && b.id === active.id) || (b.updatedAt === active.updatedAt && b.message === active.message))) {
+    list = [{ ...active, id: active.id || `bc-${active.updatedAt || 'active'}` }, ...list];
+  }
+  mem.broadcastHistory = list;
+  return list
+    .map((b) => {
+      const id = String(b.id || `bc-${b.updatedAt || b.message}`);
+      const dismissed = isBroadcastDismissed({ ...b, id }, uid);
+      return {
+        ...b,
+        id,
+        dismissed,
+        status: b.active ? (dismissed ? 'dismissed' : 'active') : 'archived',
+      };
+    })
+    .sort((a, b) => new Date(b.updatedAt || 0).getTime() - new Date(a.updatedAt || 0).getTime());
+}
+
+export function getBroadcastBanner(userId = null) {
   const banner = readStore(BROADCAST_BANNER_KEY, mem.broadcast);
   mem.broadcast = banner;
-  return banner;
+  if (!banner?.active || !banner?.message) return null;
+  const normalized = { ...banner, id: banner.id || `bc-${banner.updatedAt || banner.message}` };
+  if (isBroadcastDismissed(normalized, userId)) return null;
+  return normalized;
+}
+
+export function dismissBroadcastBanner(broadcastId = null, userId = null) {
+  const session = getCurrentSession();
+  const uid = String(userId || session?.sub || '').trim();
+  const active = readStore(BROADCAST_BANNER_KEY, mem.broadcast);
+  const targetId = String(broadcastId || active?.id || (active?.updatedAt ? `bc-${active.updatedAt}` : '')).trim();
+  if (uid && targetId) {
+    const map = { ...readDismissedMap() };
+    const existing = Array.isArray(map[uid]) ? map[uid] : [];
+    if (!existing.includes(targetId)) {
+      map[uid] = [...existing, targetId];
+      mem.dismissedBroadcasts = map;
+      writeStore(DISMISSED_BROADCASTS_KEY, map);
+    }
+    const history = readStore(BROADCAST_HISTORY_KEY, mem.broadcastHistory);
+    if (Array.isArray(history) && history.length > 0) {
+      const nextHistory = history.map((b) =>
+        String(b.id || '') === targetId
+          ? { ...b, dismissedBy: [...new Set([...(b.dismissedBy || []), uid])] }
+          : b
+      );
+      mem.broadcastHistory = nextHistory;
+      writeStore(BROADCAST_HISTORY_KEY, nextHistory);
+    }
+    void postGovernanceGateway({ action: 'dismiss_broadcast', broadcastId: targetId, userId: uid });
+    emitBroadcastsChanged();
+  }
+  return listBroadcastHistory(uid);
+}
+
+export async function hydrateBroadcastsFromCloud(userId = null) {
+  const uid = String(userId || getCurrentSession()?.sub || '').trim();
+  const res = await postGovernanceGateway({ action: 'list_broadcasts', userId: uid });
+  if (!res?.ok || !Array.isArray(res.broadcasts)) return listBroadcastHistory(uid);
+
+  const localHist = readStore(BROADCAST_HISTORY_KEY, mem.broadcastHistory);
+  const mergedMap = new Map();
+  [...(Array.isArray(localHist) ? localHist : []), ...res.broadcasts].forEach((b) => {
+    const id = String(b?.id || b?._id || `bc-${b?.updatedAt || ''}`);
+    if (!id || !b?.message) return;
+    const prev = mergedMap.get(id);
+    const dismissedBy = [...new Set([...(prev?.dismissedBy || []), ...(b.dismissedBy || [])])];
+    mergedMap.set(id, { ...prev, ...b, id, dismissedBy });
+  });
+  const merged = Array.from(mergedMap.values()).sort(
+    (a, b) => new Date(b.updatedAt || 0).getTime() - new Date(a.updatedAt || 0).getTime()
+  );
+  mem.broadcastHistory = merged;
+  writeStore(BROADCAST_HISTORY_KEY, merged);
+
+  const serverActive = res.activeBanner || merged.find((b) => b.active) || null;
+  mem.broadcast = serverActive;
+  writeStore(BROADCAST_BANNER_KEY, serverActive);
+  emitBroadcastsChanged();
+  return listBroadcastHistory(uid);
+}
+
+export function listBroadcastNotificationsForUser(userId = null) {
+  const history = listBroadcastHistory(userId);
+  return history.map((b) => ({
+    id: `notif-${b.id}`,
+    broadcastId: b.id,
+    type: 'broadcast',
+    targetRole: 'all',
+    title: b.status === 'active' ? 'Broadcast Announcement' : b.status === 'dismissed' ? 'Broadcast (Dismissed)' : 'Past Broadcast',
+    message: b.message,
+    tone: b.tone || 'info',
+    createdAt: b.updatedAt || new Date().toISOString(),
+    updatedBy: b.updatedBy || 'Admin',
+    read: b.dismissed || !b.active,
+    broadcastStatus: b.status,
+  }));
 }
 
 export function setBroadcastBanner({ message = '', tone = 'info', active = true }) {
   const session = getCurrentSession();
   const cleanMsg = String(message || '').trim();
+  const now = new Date().toISOString();
+  const prevHistory = Array.isArray(readStore(BROADCAST_HISTORY_KEY, mem.broadcastHistory))
+    ? readStore(BROADCAST_HISTORY_KEY, mem.broadcastHistory)
+    : [];
   const banner = cleanMsg && active
     ? {
+        id: `bc-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         message: cleanMsg,
         tone,
         active: true,
         updatedBy: session?.name || 'Admin',
-        updatedAt: new Date().toISOString(),
+        updatedAt: now,
+        dismissedBy: [],
       }
     : null;
   mem.broadcast = banner;
   writeStore(BROADCAST_BANNER_KEY, banner);
+
+  const deactivatedHistory = prevHistory.map((b) => ({ ...b, active: false }));
+  const nextHistory = banner ? [banner, ...deactivatedHistory].slice(0, 100) : deactivatedHistory;
+  mem.broadcastHistory = nextHistory;
+  writeStore(BROADCAST_HISTORY_KEY, nextHistory);
+
+  void postGovernanceGateway(
+    banner
+      ? { action: 'publish_broadcast', ...banner }
+      : { action: 'clear_broadcast' }
+  );
+  emitBroadcastsChanged();
 
   appendAdminAuditLog({
     actorId: session?.sub,

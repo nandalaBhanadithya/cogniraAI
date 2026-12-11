@@ -24,8 +24,12 @@ export async function handleCertificateTemplates(req, db, { action, courseId, te
       .project({ _id: 0 }).toArray();
     return Response.json({ ok: true, templates });
   }
-  if (!adminRoles.includes(user.role)) {
-    return Response.json({ error: 'Only administrators can save certificate templates.' }, { status: 403 });
+  const teacher = user.role === 'teacher';
+  if (!adminRoles.includes(user.role) && (!teacher || courseId === '__default__')) {
+    return Response.json({ error: 'Only administrators can edit the default template. Teachers can edit course templates.' }, { status: 403 });
+  }
+  if (teacher && !await db.collection('playlists').findOne({ _id: courseId }, { projection: { _id: 1 } })) {
+    return Response.json({ error: 'This course is unavailable.' }, { status: 404 });
   }
   if (!template || typeof template !== 'object' || !text(template.copy?.title, 80)) {
     return Response.json({ error: 'Certificate title is required.' }, { status: 400 });
@@ -45,18 +49,18 @@ export async function handleCertificateTemplates(req, db, { action, courseId, te
     name: text(template.name),
     layoutVersion: 2,
     accentTheme: template.accentTheme === 'purple' ? 'purple' : 'gold',
-    approvalMode,
-    mode: approvalMode,
+    ...(!teacher && { approvalMode, mode: approvalMode, automation: booleans(template.automation, automationFields) }),
     ...assets,
+    watermarkText: typeof template.watermarkText === 'string' ? text(template.watermarkText) : null,
     stampDataUrl: assets.stampUrl,
     copy: Object.fromEntries(copyFields.filter((key) => typeof template.copy[key] === 'string')
       .map((key) => [key, text(template.copy[key], key === 'title' ? 80 : 120)])),
     skills: (Array.isArray(template.skills) ? template.skills : []).map((skill) => text(skill, 32)).filter(Boolean).slice(0, 6),
     enabledFields: { ...booleans(template.enabledFields, enabledFields), studentName: true, courseName: true },
-    automation: booleans(template.automation, automationFields),
     updated_at: new Date().toISOString(),
     updatedBy: user.id,
   };
   await records.updateOne({ _id: courseId }, { $set: saved }, { upsert: true });
-  return Response.json({ ok: true, template: saved });
+  const current = teacher ? await records.findOne({ _id: courseId }, { projection: { _id: 0 } }) : saved;
+  return Response.json({ ok: true, template: current });
 }

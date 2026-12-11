@@ -1,3 +1,4 @@
+import { lessonChunkRows } from '../../src/utils/documentChunks.js';
 import { stripDocumentReferences } from '../../src/utils/documentReferences.js';
 import { enrollmentPlaybackEnabled, staffRoles, verifiedAccount } from './lib/access.mjs';
 import { handleCourseEnrollmentAction, replaceCourseEnrollment } from './lib/course-enrollment.mjs';
@@ -116,7 +117,13 @@ export default async (req) => {
 
   // GET /api/playlists
   if (req.method === 'GET') {
-    const studentId = url.searchParams.get('student_id') || url.searchParams.get('studentId');
+    let studentId = (url.searchParams.get('student_id') || url.searchParams.get('studentId') || '').trim();
+    if (studentId && enrollmentPlaybackEnabled()) {
+      const account = await verifiedAccount(req, db);
+      if (!account) return Response.json({ error: 'Sign in to sync enrolled courses.' }, { status: 401 });
+      if (account.role === 'student') studentId = account.id;
+      else if (!staffRoles.includes(account.role)) return Response.json({ error: 'Course sync unavailable.' }, { status: 403 });
+    }
     let playlists = await playlistsCol.find({}).sort({ created_at: -1 }).toArray();
     const [legacyAssignments, modernEnrollments] = await Promise.all([
       assignmentsCol.find({}).toArray(),
@@ -152,16 +159,24 @@ export default async (req) => {
         });
       }
     }
-    const assignments = Array.from(mergedAssignmentsMap.values());
+    const aliases = studentId ? getStudentAliasSet(studentId) : null;
+    const assignments = Array.from(mergedAssignmentsMap.values())
+      .filter((entry) => !aliases || aliases.has(entry.student_id));
 
     if (studentId) {
-      const aliases = getStudentAliasSet(studentId);
       const assignedIds = new Set(
         assignments
-          .filter((a) => aliases.has(String(a.student_id || '')))
           .map((a) => String(a.playlist_id || ''))
       );
-      playlists = playlists.filter((p) => assignedIds.has(String(p.id || p._id)));
+      playlists = playlists.filter((p) => {
+        const pid = String(p.id || p._id);
+        if (assignedIds.has(pid)) return true;
+        const inEnrolledStudents =
+          Array.isArray(p.enrolledStudents) && p.enrolledStudents.some((sid) => aliases.has(String(sid)));
+        const inEnrolledIds =
+          Array.isArray(p.enrolledIds) && p.enrolledIds.some((sid) => aliases.has(String(sid)));
+        return inEnrolledStudents || inEnrolledIds;
+      });
     }
 
     const playlistIds = playlists.map((p) => String(p.id || p._id));
@@ -403,17 +418,7 @@ export default async (req) => {
       const selectedChunks = Array.isArray(body.selected_chunks) ? body.selected_chunks : [];
       if (selectedChunks.length > 0) {
         await itemChunksCol.deleteMany({ playlist_item_id: itemId });
-        const chunkLinks = selectedChunks.map((ch, idx) => ({
-          _id: `${itemId}_chk_${idx}`,
-          id: `${itemId}_chk_${idx}`,
-          playlist_item_id: itemId,
-          document_id: ch.document_id,
-          chunk_id: ch.chunk_id || ch._id,
-          pageRef: ch.pageRef || `Page ${ch.page_number || 1}`,
-          chunk_index: ch.chunk_index ?? idx,
-          preview: String(ch.preview || ch.text || '').slice(0, 400),
-          text: String(ch.text || ch.preview || '').slice(0, 4000),
-        }));
+        const chunkLinks = lessonChunkRows(selectedChunks, itemDoc);
         await itemChunksCol.insertMany(chunkLinks);
       }
 
@@ -451,15 +456,8 @@ export default async (req) => {
       if (Array.isArray(body.attachedChunks)) {
         await itemChunksCol.deleteMany({ playlist_item_id: itemId });
         if (body.attachedChunks.length > 0) {
-          await itemChunksCol.insertMany(
-            body.attachedChunks.map((c, idx) => ({
-              ...c,
-              _id: c.id || c._id || `${itemId}_chk_${idx}`,
-              id: c.id || c._id || `${itemId}_chk_${idx}`,
-              playlist_item_id: itemId,
-              chunk_index: c.chunk_index ?? idx,
-            }))
-          );
+          const lesson = await itemsCol.findOne({ _id: itemId });
+          await itemChunksCol.insertMany(lessonChunkRows(body.attachedChunks, lesson));
         }
       }
       return Response.json({ configured: true, ok: true });

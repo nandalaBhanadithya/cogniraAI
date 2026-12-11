@@ -11,9 +11,9 @@ import {
 import { downloadCertificatePdf } from '../utils/certificatePdfGenerator';
 import { getCertificatePresentation } from '../utils/certificatePresentation';
 
-export function A4CertificatePreview({ certificate, template = null, compact = false }) {
+export function A4CertificatePreview({ certificate, template = null, compact = false, showTokens = false, editing = false }) {
   if (!certificate) return null;
-  const design = getCertificatePresentation(certificate, template);
+  const design = getCertificatePresentation(certificate, template, showTokens);
   const hasIssueDetails = design.completionDate || design.signoffDate || design.showId;
   const footerColumns = Number(Boolean(hasIssueDetails)) + Number(Boolean(design.verifyUrl)) + Number(design.showSigner);
   return (
@@ -23,29 +23,30 @@ export function A4CertificatePreview({ certificate, template = null, compact = f
       <div aria-hidden="true" className="absolute inset-y-0 left-0 w-[1.2%] bg-[var(--certificate-accent)]" />
       <div aria-hidden="true" className="absolute inset-[2.7%] border border-[var(--certificate-accent)]/30" />
       <div aria-hidden="true" className="absolute right-0 top-0 h-[33%] w-[29%] bg-[var(--certificate-paper)] [clip-path:polygon(0_0,100%_0,100%_100%)]" />
-      {design.watermark && <p aria-hidden="true"
-        className="pointer-events-none absolute inset-x-[9%] top-[42%] select-none text-center font-serif text-[8cqw] font-bold text-slate-900/[0.045]">
+      {design.watermark && <p aria-hidden="true" data-certificate-field="watermarkText"
+        className={`${editing ? 'cursor-pointer' : 'pointer-events-none'} absolute inset-x-[9%] top-[42%] select-none text-center font-serif text-[8cqw] font-bold text-slate-900/[0.045]`}>
         {design.watermark}
       </p>}
       <div className="absolute inset-x-[7%] inset-y-[6%] grid grid-rows-[auto_1fr_auto] gap-[2cqw]">
         <header className="flex min-h-[6cqw] items-start justify-between gap-[3cqw]">
           <div className="flex min-w-0 items-center gap-[1.3cqw]">
             {design.logos.map((logo, index) => <img key={index} src={logo} alt={index ? 'Secondary issuer logo' : 'Issuer logo'}
+              data-certificate-field={index ? 'secondaryLogoUrl' : 'logoUrl'}
               className="h-[5.5cqw] max-w-[13cqw] object-contain" />)}
-            {design.copy.issuer && <p className="max-w-[24cqw] break-words text-[1.65cqw] font-bold leading-tight text-[var(--certificate-accent)]">{design.copy.issuer}</p>}
+            {design.copy.issuer && <p data-certificate-field="issuer" className="max-w-[24cqw] break-words text-[1.65cqw] font-bold leading-tight text-[var(--certificate-accent)]">{design.copy.issuer}</p>}
           </div>
-          {design.stamp && <img src={design.stamp} alt="Institutional stamp" className="h-[11cqw] w-[11cqw] shrink-0 object-contain" />}
+          {design.stamp && <img data-certificate-field="stampUrl" src={design.stamp} alt="Institutional stamp" className="h-[11cqw] w-[11cqw] shrink-0 object-contain" />}
         </header>
         <section aria-label="Certificate achievement" className="flex min-h-0 flex-col items-center justify-center gap-[1.15cqw] text-center">
-          <h3 className="max-w-full break-words font-serif text-[4.7cqw] font-bold leading-none tracking-tight">{design.title}</h3>
-          {design.copy.introduction && <p className="text-[1.8cqw] leading-tight text-slate-600">{design.copy.introduction}</p>}
-          <p className="max-w-full break-words font-serif text-[5.5cqw] font-bold leading-none text-[var(--certificate-accent)]">{design.recipient}</p>
+          <h3 data-certificate-field="title" className="max-w-full break-words font-serif text-[4.7cqw] font-bold leading-none tracking-tight">{design.title}</h3>
+          {design.copy.introduction && <p data-certificate-field="introduction" className="text-[1.8cqw] leading-tight text-slate-600">{design.copy.introduction}</p>}
+          <p data-certificate-field="introduction" className="max-w-full break-words font-serif text-[5.5cqw] font-bold leading-none text-[var(--certificate-accent)]">{design.recipient}</p>
           <div aria-hidden="true" className="w-3/5 border-t border-[var(--certificate-accent)]/40" />
-          {design.copy.completion && <p className="text-[1.7cqw] leading-tight text-slate-600">{design.copy.completion}</p>}
-          <p className="max-w-full break-words text-[3cqw] font-extrabold leading-tight">{design.course}</p>
+          {design.copy.completion && <p data-certificate-field="completion" className="text-[1.7cqw] leading-tight text-slate-600">{design.copy.completion}</p>}
+          <p data-certificate-field="completion" className="max-w-full break-words text-[3cqw] font-extrabold leading-tight">{design.course}</p>
           {design.courseDetails.length > 0 && <p className="text-[1.5cqw] text-slate-600">{design.courseDetails.join(' / ')}</p>}
           {design.skills.length > 0 && (
-            <ul aria-label="Certificate skills" className="flex flex-wrap justify-center gap-[0.6cqw] text-[1.4cqw] font-semibold text-[var(--certificate-accent)]">
+            <ul data-certificate-field="skills" aria-label="Certificate skills" className="flex flex-wrap justify-center gap-[0.6cqw] text-[1.4cqw] font-semibold text-[var(--certificate-accent)]">
               {design.skills.map((skill) => <li key={skill} className="rounded-full bg-[var(--certificate-paper)] px-[1.1cqw] py-[0.35cqw]">{skill}</li>)}
             </ul>
           )}
@@ -55,18 +56,18 @@ export function A4CertificatePreview({ certificate, template = null, compact = f
             style={{ gridTemplateColumns: `repeat(${footerColumns}, minmax(0, 1fr))` }}>
             {hasIssueDetails && (
               <div className="min-w-0 break-words">
-                {design.completionDate && <p><span className="text-slate-600">Completed </span><strong>{design.completionDate}</strong></p>}
+                {design.completionDate && <p data-certificate-field="completionDate"><span className="text-slate-600">Completed </span><strong>{design.completionDate}</strong></p>}
                 {design.signoffDate && <p><span className="text-slate-600">Signed off </span><strong>{design.signoffDate}</strong></p>}
-                {design.showId && <p className="font-mono text-slate-600">{design.code}</p>}
+                {design.showId && <p data-certificate-field="certificateId" className="font-mono text-slate-600">{design.code}</p>}
               </div>
             )}
-            {design.verifyUrl && <a href={design.verifyUrl}
-              className="justify-self-center text-center font-bold text-[var(--certificate-accent)] underline underline-offset-2">Verify certificate</a>}
+            {design.verifyUrl && (editing ? <span data-certificate-field="qrCode" className="justify-self-center text-center">Verify certificate</span> : <a href={design.verifyUrl}
+              className="justify-self-center text-center font-bold text-[var(--certificate-accent)] underline underline-offset-2">Verify certificate</a>)}
             {design.showSigner && (
               <div className="min-w-0 justify-self-end break-words text-right">
-                {design.signature && <img src={design.signature} alt="Signature" className="ml-auto h-[4.2cqw] max-w-full object-contain" />}
-                <p className="font-bold">{design.signer}</p>
-                {design.signerRole && <p className="text-slate-600">{design.signerRole}</p>}
+                {design.signature && <img data-certificate-field="signatureUrl" src={design.signature} alt="Signature" className="ml-auto h-[4.2cqw] max-w-full object-contain" />}
+                <p data-certificate-field="signerName" className="font-bold">{design.signer}</p>
+                {design.signerRole && <p data-certificate-field="signerRole" className="text-slate-600">{design.signerRole}</p>}
               </div>
             )}
           </footer>
@@ -93,7 +94,14 @@ export default function CourseCompletionModal({
     hydrateCertificateTemplates(courseId).then((value) => {
       if (active) setRemoteTemplate({ courseId, value });
     });
-    return () => { active = false; };
+    const refresh = () => { if (active) setRemoteTemplate({ courseId, value: getCertificateTemplateConfig(courseId) }); };
+    window.addEventListener('cognira-cert-template-updated', refresh);
+    window.addEventListener('storage', refresh);
+    return () => {
+      active = false;
+      window.removeEventListener('cognira-cert-template-updated', refresh);
+      window.removeEventListener('storage', refresh);
+    };
   }, [isOpen, courseId]);
 
   React.useEffect(() => {

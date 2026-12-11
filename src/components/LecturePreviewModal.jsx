@@ -1,3 +1,5 @@
+import { extractPdfLossless } from '../services/documentExtractor';
+import { documentIds } from '../utils/documentReferences';
 // src/components/LecturePreviewModal.jsx
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import {
@@ -17,8 +19,9 @@ import {
   getLectureById,
   normalizeLectureRecord,
   attachExistingPdfToLecture,
+  updateLectureItem,
 } from '../services/playlistClient';
-import { getCachedMaterials, getQuestionBank, renameUploadedPdf } from '../services/dbClient';
+import { getCachedMaterials, getQuestionBank, renameUploadedPdf, saveCourseMaterial, savePdfBinaryToVault } from '../services/dbClient';
 import { getLessonDocument } from '../services/gatingEngine';
 import { stripQuizMetadata } from '../services/quizEngine';
 import FloatingNotepad from './FloatingNotepad';
@@ -37,6 +40,10 @@ export default function LecturePreviewModal({
   courseTitle = 'Course Preview',
   attachedChunks = EMPTY_CHUNKS,
   onEditLecture,
+  materialId,
+  userRole = 'teacher',
+  initialPdfPage = 1,
+  initialTimestamp,
   onOpenMcqGenerator,
 }) {
   const effectiveLectureId = propLectureId || propLecture?.id || propLecture?._id || '';
@@ -61,6 +68,9 @@ export default function LecturePreviewModal({
   const [expandedPdfId, setExpandedPdfId] = useState(null);
   const [readingDocument, setReadingDocument] = useState(null);
   const [switchPdfId, setSwitchPdfId] = useState('');
+  const [attachmentStatus, setAttachmentStatus] = useState('');
+  const [savingAttachment, setSavingAttachment] = useState(false);
+  const attachmentLock = React.useRef(false);
 
   useEffect(() => {
     setPreviewTab(initialTab);
@@ -99,7 +109,7 @@ export default function LecturePreviewModal({
   const primaryDoc = getLessonDocument(liveLecture);
   const videoExists = Boolean(embed.embedUrl) && !['document', 'quiz'].includes(liveLecture.content_type);
   const cues = parseVttToCues(liveLecture.subtitlesVtt || liveLecture.subtitles_vtt || '', liveLecture.transcriptSegments || [], liveLecture.transcriptText || '');
-  const available = { video: videoExists, pdf: Boolean(primaryDoc || attachedPdfs.length || liveLecture.lectureNotes), quiz: Boolean(sampledMcqs.length), transcript: videoExists && Boolean(cues.length) };
+  const available = { video: videoExists, pdf: Boolean(primaryDoc || attachedPdfs.length || liveLecture.lectureNotes || (onEditLecture && initialTab === 'pdf' && getLectureById(effectiveLectureId))), quiz: Boolean(sampledMcqs.length), transcript: videoExists && Boolean(cues.length) };
   const visibleTab = available[previewTab] ? previewTab : Object.keys(available).find((tab) => available[tab]);
   const firstPdf = attachedPdfs[0];
   const readerDoc = (readingDocument && (materials.find((mat) => (mat.id || mat._id) === readingDocument) || attachedPdfs.find((pdf) => pdf.id === readingDocument))) || primaryDoc || materials.find((mat) => (mat.id || mat._id) === firstPdf?.id) ||
@@ -114,17 +124,117 @@ export default function LecturePreviewModal({
     setLiveLecture(resolveLiveLecture());
   };
 
-  const handleSwitchAttachPdf = async () => {
-    const mat = materials.find((m) => (m._id || m.id) === switchPdfId);
-    if (!mat || !effectiveLectureId) return;
-    await attachExistingPdfToLecture({
-      itemId: effectiveLectureId,
-      material: mat,
-      userRole: 'teacher',
+  const standaloneMaterial = materialId && !getLectureById(effectiveLectureId)
+    ? materials.find((material) => documentIds(material).includes(String(materialId))) : null;
+  const canEdit = Boolean(onEditLecture && getLectureById(effectiveLectureId));
+  const canRepair = canEdit || Boolean(standaloneMaterial);
+  async function updateAttachment(save) {
+    if (attachmentLock.current || !canRepair) return;
+    attachmentLock.current = true;
+    setSavingAttachment(true);
+    setAttachmentStatus('');
+    try {
+      const result = await save();
+      if (!result.ok) throw new Error(result.error || 'Could not update this attachment.');
+      setLiveLecture(resolveLiveLecture());
+      setAttachmentStatus(result.syncStatus === 'synced' ? 'Attachment saved and synced.' : 'Attachment saved locally. Cloud sync is pending.');
+    } catch (error) {
+      setAttachmentStatus(error.message);
+    } finally {
+      attachmentLock.current = false;
+      setSavingAttachment(false);
+    }
+  }
+
+  function handleSwitchAttachPdf() {
+    const material = materials.find((entry) => (entry._id || entry.id) === switchPdfId);
+    if (!material) return;
+    void updateAttachment(async () => {
+      const result = await attachExistingPdfToLecture({ itemId: effectiveLectureId, material, userRole, makePrimary: true });
+      if (result.ok) {
+        setReadingDocument(switchPdfId);
+        setSwitchPdfId('');
+      }
+      return result;
     });
-    setSwitchPdfId('');
-    setLiveLecture(resolveLiveLecture());
-  };
+  }
+
+  function handleReplacement(file) {
+    if (!file) return;
+    void updateAttachment(async () => {
+      const type = file.name.toLowerCase().split('.').pop().replace('pptx', 'ppt');
+      if (!['pdf', 'ppt', 'docx'].includes(type) || !file.size || file.size > 4 * 1024 * 1024) {
+        throw new Error('Choose a PDF, PPT, PPTX, or DOCX file smaller than 4 MB.');
+      }
+      const id = 'doc-' + crypto.randomUUID();
+      const buffer = await file.arrayBuffer();
+      if (type === 'pdf' && !new TextDecoder().decode(buffer.slice(0, 1024)).includes('%PDF-')) {
+        throw new Error('This file is not a readable PDF.');
+      }
+      const extracted = type === 'pdf' ? await extractPdfLossless(file) : null;
+      if (standaloneMaterial) {
+        if (type !== 'pdf') throw new Error('Choose a PDF file for this library item.');
+        const result = await saveCourseMaterial({
+          documentId: materialId, replaceOriginal: true, title: standaloneMaterial.title, subject: standaloneMaterial.subject,
+          courseId: standaloneMaterial.courseId || standaloneMaterial.playlistId,
+          moduleId: standaloneMaterial.moduleId, lectureId: standaloneMaterial.lectureId,
+          pageCount: extracted.pageCount, pages: extracted.pages, chunks: extracted.chunks, topicIndex: [],
+          extractedText: extracted.text, fileName: file.name, fileSize: file.size,
+          pdfBuffer: buffer, userRole,
+        });
+        if (!result.data) return { ok: false, error: result.error };
+        setMaterials(getCachedMaterials());
+        setReadingDocument(materialId);
+        return { ok: true, syncStatus: result.source === 'mongodb' ? 'synced' : 'local' };
+      }
+      const dataUrl = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result);
+        reader.onerror = () => reject(new Error('Could not read the selected file.'));
+        reader.readAsDataURL(file);
+      });
+      await savePdfBinaryToVault(id, buffer, {
+        title: file.name, fileName: file.name, totalPages: extracted?.pageCount, pages: extracted?.pages,
+        chunks: extracted?.chunks, courseId: liveLecture.courseId, lectureId: effectiveLectureId,
+        mimeType: file.type || (type === 'pdf' ? 'application/pdf' : 'application/octet-stream'),
+      });
+      const previous = new Set(documentIds(readerDoc));
+      const keep = (entry) => !documentIds(entry).some((key) => previous.has(key));
+      const result = await updateLectureItem({
+        itemId: effectiveLectureId, userRole,
+        primary_document: { id, type, title: file.name, fileName: file.name, dataUrl, pageCount: extracted?.pageCount, pages: extracted?.pages, chunks: extracted?.chunks, downloadOnly: type !== 'pdf' },
+        attachedPdfId: id, attachedPdfTitle: file.name,
+        attachedPdfs: attachedPdfs.filter(keep),
+        assets: (liveLecture.assets || []).filter((asset) => asset.type === 'video' || keep(asset)),
+        attachedChunks: [...attachedChunks.filter((chunk) => !previous.has(String(chunk.document_id || ''))),
+          ...(extracted?.chunks || []).map((chunk) => ({ ...chunk, document_id: id }))],
+      });
+      if (result.ok) setReadingDocument(null);
+      return result;
+    });
+  }
+  const recoveryActions = canRepair ? (
+    <div className="flex flex-wrap items-center gap-2 text-sm">
+      <label className="cursor-pointer rounded-lg bg-indigo-600 px-3 py-2 font-semibold text-white focus-within:outline-2">
+        {savingAttachment ? 'Saving attachment...' : 'Re-Upload / Replace File'}
+        <input type="file" className="sr-only" disabled={savingAttachment} accept=".pdf,.ppt,.pptx,.docx"
+          onChange={(event) => { handleReplacement(event.target.files?.[0]); event.target.value = ''; }} />
+      </label>
+      {canEdit && <button type="button" className="rounded-lg border border-slate-300 px-3 py-2 font-semibold dark:border-slate-700"
+        onClick={() => onEditLecture(effectiveLectureId)}>Edit Lecture</button>}
+      {canEdit && materials.filter((mat) => mat.pdfUrl || mat.fileUrl || mat.sourceType === 'pdf').length > 0 && <>
+        <select aria-label="Switch or Attach PDF" value={switchPdfId} onChange={(event) => setSwitchPdfId(event.target.value)}
+          className="max-w-full rounded-lg border border-slate-300 bg-white p-2 dark:border-slate-700 dark:bg-slate-950">
+          <option value="">Choose an uploaded file</option>
+          {materials.filter((mat) => mat.pdfUrl || mat.fileUrl || mat.sourceType === 'pdf').map((mat) =>
+            <option key={mat.id || mat._id} value={mat._id || mat.id}>{mat.title}</option>)}
+        </select>
+        <button type="button" disabled={!switchPdfId || savingAttachment} onClick={handleSwitchAttachPdf}
+          className="font-semibold text-indigo-600 disabled:opacity-50 dark:text-indigo-300">Switch file</button>
+      </>}
+      {attachmentStatus && <p role="status" className="w-full">{attachmentStatus}</p>}
+    </div>
+  ) : null;
 
   return (
     <div
@@ -253,6 +363,7 @@ export default function LecturePreviewModal({
               ) : embed.type === 'video' ? (
                 <video
                   ref={previewVideoRef}
+                  onLoadedMetadata={(event) => { if (Number.isFinite(initialTimestamp)) event.currentTarget.currentTime = Math.min(event.currentTarget.duration, initialTimestamp); }}
                   controls
                   controlsList="nodownload"
                   disablePictureInPicture
@@ -338,47 +449,42 @@ export default function LecturePreviewModal({
         {visibleTab === 'pdf' && (
           <div className="space-y-5">
             <PDFReferenceReader
-              key={readerDoc.id || readerDoc._id || effectiveLectureId}
+              key={`${readerDoc.id || readerDoc._id || effectiveLectureId}-${readerDoc.createdAt || ''}`}
               pdfId={readerDoc.id || readerDoc._id || effectiveLectureId}
               title={readerDoc.title || liveLecture.title}
               courseId={liveLecture.courseId}
               assetType={readerDoc.type || 'pdf'}
-              pdfUrl={readerDoc.dataUrl || readerDoc.pdfUrl || readerDoc.url || ''}
+              pdfUrl={readerDoc.dataUrl || readerDoc.pdfUrl || readerDoc.fileUrl || readerDoc.url || ''}
+              documentChunks={readerDoc.chunks || attachedChunks.filter((chunk) => chunk.document_id === readerDoc.id)}
               totalPages={readerDoc.pageCount || readerDoc.totalPages || readerDoc.pages?.length || 1}
               slides={readerDoc.slides?.length ? readerDoc.slides : (readerDoc.pages || []).map((page) => ({ body: page.text }))}
-              conceptIndex={(readerDoc.pages?.length ? readerDoc.pages : readerDoc.chunks?.length ? readerDoc.chunks : [{ text: readerDoc.text }]).map((page, index) => ({ startPage: page.pageNumber || index + 1, highlightSnippet: page.text || page.preview }))}
+              conceptIndex={
+                readerDoc.type === 'notes'
+                  ? (readerDoc.pages || [{ text: readerDoc.text }]).map((page, index) => ({
+                      startPage: page.pageNumber || index + 1,
+                      highlightSnippet: page.text,
+                    }))
+                  : Array.isArray(readerDoc.chunks) && readerDoc.chunks.length > 0
+                  ? readerDoc.chunks
+                  : Array.isArray(readerDoc.pages) && readerDoc.pages.length > 0
+                  ? readerDoc.pages.map((page, index) => ({
+                      sectionTitle: `Section ${page.pageNumber || index + 1}`,
+                      pageRef: `Page ${page.pageNumber || index + 1}`,
+                      startPage: page.pageNumber || index + 1,
+                      highlightSnippet: page.text || '',
+                    }))
+                  : []
+              }
               downloadUrl={readerDoc.dataUrl || readerDoc.url || ''}
               allowStudentDownload={readerDoc.downloadOnly === true}
+              downloadOnly={readerDoc.downloadOnly === true}
+              userRole={canRepair ? userRole : 'student'}
+              initialPage={initialPdfPage || 1}
+              recoveryActions={recoveryActions}
               previewOnly
               embedded
             />
-            {/* Switch / Attach PDF Bar */}
-            {materials.length > 0 && (
-              <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4 flex flex-wrap items-center gap-3">
-                <select
-                  aria-label="Switch or Attach PDF"
-                  value={switchPdfId}
-                  onChange={(e) => setSwitchPdfId(e.target.value)}
-                  className="flex-1 min-w-[200px] px-3 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs text-slate-200"
-                >
-                  <option value="">Switch / Attach Uploaded PDF...</option>
-                  {materials.map((m) => (
-                    <option key={m._id || m.id} value={m._id || m.id}>
-                      {m.title} ({m.pageCount || 1} pages)
-                    </option>
-                  ))}
-                </select>
-                <button
-                  type="button"
-                  disabled={!switchPdfId}
-                  onClick={handleSwitchAttachPdf}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold disabled:opacity-40 cursor-pointer"
-                >
-                  <Link2 className="w-3.5 h-3.5" />
-                  <span>Attach PDF</span>
-                </button>
-              </div>
-            )}
+
 
             {/* Attached PDF Header Cards */}
             {attachedPdfs.length > 0 ? (
@@ -509,6 +615,20 @@ export default function LecturePreviewModal({
             topicTitle={liveLecture.title}
             questions={sampledMcqs}
             isPreviewMode={true}
+            onBack={() => {
+              const fallbackTab = available.video
+                ? 'video'
+                : available.pdf
+                  ? 'pdf'
+                  : available.transcript
+                    ? 'transcript'
+                    : null;
+              if (fallbackTab) {
+                setPreviewTab(fallbackTab);
+              } else {
+                onClose?.();
+              }
+            }}
           />
         )}
       </div>

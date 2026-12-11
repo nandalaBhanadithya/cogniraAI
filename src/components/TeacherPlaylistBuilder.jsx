@@ -93,6 +93,7 @@ export default function TeacherPlaylistBuilder({ userRole = 'teacher' }) {
       return [
         ...prev,
         {
+          ...chunk,
           document_id: chunk.document_id || chunkDocId,
           chunk_id: cid,
           pageRef: chunk.pageRef || `Page ${chunk.page_number || 1}`,
@@ -574,7 +575,7 @@ export default function TeacherPlaylistBuilder({ userRole = 'teacher' }) {
                           <span className="font-bold text-indigo-700 dark:text-indigo-300">
                             Chunk {(ch.chunk_index ?? 0) + 1} • {ch.pageRef || `Page ${ch.page_number}`}
                           </span>
-                          <p className="text-slate-600 dark:text-slate-400 line-clamp-3">
+                          <p className="whitespace-pre-wrap break-words text-slate-600 dark:text-slate-400 line-clamp-3">
                             {ch.preview || ch.text}
                           </p>
                         </div>

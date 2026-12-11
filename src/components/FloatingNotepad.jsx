@@ -56,6 +56,8 @@ export default function FloatingNotepad({
   courseId = 'general',
   lectureId = 'general',
   docked = false,
+  compactDocked = false,
+  showTimestampAction = true,
   onToggleDocked = null,
   onDraggingChange = null,
   appendQuoteRequest = null,
@@ -816,7 +818,7 @@ export default function FloatingNotepad({
       }}
       className={
         isDockedInline
-          ? 'w-full h-[460px] rounded-3xl border flex flex-col overflow-hidden'
+          ? 'w-full rounded-2xl border flex flex-col overflow-hidden ' + (compactDocked ? 'h-64' : 'h-[460px]')
           : 'fixed z-[70] max-w-[90dvw] max-h-[82dvh] rounded-2xl border flex flex-col overflow-hidden animate-in zoom-in-95 fade-in duration-200'
       }
     >
@@ -843,6 +845,7 @@ export default function FloatingNotepad({
         </div>
 
         <div className="flex items-center space-x-1 shrink-0">
+          {showTimestampAction && (
           <button
             type="button"
             onClick={handlePinTimestamp}
@@ -852,6 +855,7 @@ export default function FloatingNotepad({
             <Clock className="w-3 h-3" />
             <span>+ Pin [{formatTime(currentVideoTime)}]</span>
           </button>
+          )}
 
           {onToggleDocked && !isFullscreenVideo && (
             <button

@@ -245,6 +245,8 @@ export default function MCQStudioModal({
   // Bulk Paste / CSV state
   const [bulkText, setBulkText] = useState('');
   const [bulkFileNotice, setBulkFileNotice] = useState('');
+  const [bankPage, setBankPage] = useState(1);
+  const [saving, setSaving] = useState(false);
 
   const handleSpreadsheetUpload = async (e) => {
     const file = e.target.files?.[0];
@@ -386,62 +388,67 @@ export default function MCQStudioModal({
   const persistBank = useCallback(
     async (nextBank, nextTitle = quizTitle) => {
       if (!target) return;
-      const normalized = nextBank.map(normalizeMcqRecord);
-      setQuestions(normalized);
+      setSaving(true);
+      try {
+        const normalized = nextBank.map(normalizeMcqRecord);
+        setQuestions(normalized);
 
-      if (target.kind === 'lecture') {
-        const lecId = target.id || target.lecture?.id || target.lecture?._id;
-        if (lecId) {
-          await updateLectureItem({
-            itemId: lecId,
-            quizTitle: nextTitle,
-            cached_mcqs: normalized,
-            mcqBank: normalized,
-            userRole,
-          });
-        }
-      } else if (target.kind === 'pdf') {
-        const matId = target.materialId || target.id;
-        if (matId) {
-          await saveQuestionBank(matId, normalized);
-          if (target.quizId) {
-            await updatePublishedQuizAndMaterial({
-              quizId: target.quizId,
-              materialId: matId,
-              title: nextTitle,
-              questions: normalized,
-            });
-          } else {
-            await saveQuiz({
-              materialId: matId,
-              title: nextTitle,
-              questionsCount: normalized.length,
+        if (target.kind === 'lecture') {
+          const lecId = target.id || target.lecture?.id || target.lecture?._id;
+          if (lecId) {
+            await updateLectureItem({
+              itemId: lecId,
+              quizTitle: nextTitle,
+              cached_mcqs: normalized,
+              mcqBank: normalized,
+              userRole,
             });
           }
+        } else if (target.kind === 'pdf') {
+          const matId = target.materialId || target.id;
+          if (matId) {
+            await saveQuestionBank(matId, normalized);
+            if (target.quizId) {
+              await updatePublishedQuizAndMaterial({
+                quizId: target.quizId,
+                materialId: matId,
+                title: nextTitle,
+                questions: normalized,
+              });
+            } else {
+              await saveQuiz({
+                materialId: matId,
+                title: nextTitle,
+                questionsCount: normalized.length,
+              });
+            }
+          }
+        } else if (target.kind === 'module') {
+          if (createdModuleItemId) {
+            await updateLectureItem({
+              itemId: createdModuleItemId,
+              title: nextTitle || 'Module Quiz',
+              cached_mcqs: normalized,
+              mcqBank: normalized,
+              userRole,
+            });
+          } else if (target.courseId && target.moduleId) {
+            const res = await addPlaylistItem({
+              playlistId: target.courseId,
+              moduleId: target.moduleId,
+              title: nextTitle || 'Module Quiz',
+              cached_mcqs: normalized,
+              userRole,
+            });
+            const newId = res?.item?.id || res?.item?._id || '';
+            if (newId) setCreatedModuleItemId(newId);
+          }
         }
-      } else if (target.kind === 'module') {
-        if (createdModuleItemId) {
-          await updateLectureItem({
-            itemId: createdModuleItemId,
-            title: nextTitle || 'Module Quiz',
-            cached_mcqs: normalized,
-            mcqBank: normalized,
-            userRole,
-          });
-        } else if (target.courseId && target.moduleId) {
-          const res = await addPlaylistItem({
-            playlistId: target.courseId,
-            moduleId: target.moduleId,
-            title: nextTitle || 'Module Quiz',
-            cached_mcqs: normalized,
-            userRole,
-          });
-          const newId = res?.item?.id || res?.item?._id || '';
-          if (newId) setCreatedModuleItemId(newId);
-        }
-      }
 
-      onSaved?.(normalized);
+        onSaved?.(normalized);
+      } finally {
+        setSaving(false);
+      }
     },
     [target, quizTitle, userRole, createdModuleItemId, onSaved]
   );
@@ -822,39 +829,105 @@ export default function MCQStudioModal({
                 </div>
               </form>
 
-              {/* Saved Question Bank List */}
-              <div className="space-y-2.5">
-                <h4 className="text-xs font-extrabold text-slate-800 dark:text-slate-200">
-                  Saved Question Bank ({questions.length})
-                </h4>
-                {questions.length === 0 ? (
-                  <p className="text-xs text-slate-500 dark:text-slate-400 py-4 text-center rounded-2xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
-                    No questions saved yet. Add a question above or import via Bulk Paste / AI Generate.
-                  </p>
-                ) : (
-                  <div className="space-y-2.5">
-                    {questions.map((mcq, idx) => (
-                      <MCQItemCard
-                        key={mcq.id}
-                        mcq={mcq}
-                        index={idx}
-                        onUpdate={(id, patch) => {
-                          const next = questions.map((q) => (q.id === id ? { ...q, ...patch } : q));
-                          persistBank(next, quizTitle);
-                        }}
-                        onDuplicate={(item) => {
-                          const copy = normalizeMcqRecord({ ...item, id: undefined });
-                          persistBank([...questions, copy], quizTitle);
-                        }}
-                        onDelete={(id) => {
-                          const next = questions.filter((q) => q.id !== id);
-                          persistBank(next, quizTitle);
-                        }}
-                      />
-                    ))}
+              {/* Saved Question Bank List (10 per page + sticky Save Quiz) */}
+              {(() => {
+                const perPage = 10;
+                const totalBankPages = Math.max(1, Math.ceil(questions.length / perPage));
+                const safeBankPage = Math.min(Math.max(1, bankPage), totalBankPages);
+                const bankStart = (safeBankPage - 1) * perPage;
+                const pagedBank = questions.slice(bankStart, bankStart + perPage);
+
+                const renderBankBar = (pos) => (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50/95 dark:bg-slate-950/95 px-3 py-2 text-xs">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-extrabold text-slate-800 dark:text-slate-200">
+                        Saved Question Bank ({questions.length})
+                      </span>
+                      {totalBankPages > 1 && (
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            disabled={safeBankPage <= 1}
+                            onClick={() => setBankPage((p) => Math.max(1, p - 1))}
+                            className="px-2 py-1 rounded-lg border border-slate-200 dark:border-slate-700 disabled:opacity-40 font-semibold cursor-pointer"
+                          >
+                            Previous
+                          </button>
+                          <span className="font-mono text-[11px]">
+                            Page {safeBankPage} of {totalBankPages}
+                          </span>
+                          <button
+                            type="button"
+                            disabled={safeBankPage >= totalBankPages}
+                            onClick={() => setBankPage((p) => Math.min(totalBankPages, p + 1))}
+                            className="px-2 py-1 rounded-lg border border-slate-200 dark:border-slate-700 disabled:opacity-40 font-semibold cursor-pointer"
+                          >
+                            Next
+                          </button>
+                          <select
+                            aria-label={`Jump to bank page (${pos})`}
+                            value={safeBankPage}
+                            onChange={(e) => setBankPage(Number(e.target.value))}
+                            className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-1.5 py-1 text-[11px]"
+                          >
+                            {Array.from({ length: totalBankPages }, (_, i) => (
+                              <option key={i + 1} value={i + 1}>
+                                Page {i + 1}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      disabled={saving || questions.length === 0}
+                      onClick={() => persistBank(questions, quizTitle)}
+                      className="px-3 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-40 text-white font-bold cursor-pointer"
+                    >
+                      {saving ? 'Saving...' : 'Save Quiz'}
+                    </button>
                   </div>
-                )}
-              </div>
+                );
+
+                return (
+                  <div className="space-y-2.5">
+                    <div className="sticky top-0 z-10 backdrop-blur-xs">
+                      {renderBankBar('top')}
+                    </div>
+                    {questions.length === 0 ? (
+                      <p className="text-xs text-slate-500 dark:text-slate-400 py-4 text-center rounded-2xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                        No questions saved yet. Add a question above or import via Bulk Paste / AI Generate.
+                      </p>
+                    ) : (
+                      <>
+                        <div className="space-y-2.5">
+                          {pagedBank.map((mcq, idx) => (
+                            <MCQItemCard
+                              key={mcq.id}
+                              mcq={mcq}
+                              index={bankStart + idx}
+                              onUpdate={(id, patch) => {
+                                const next = questions.map((q) => (q.id === id ? { ...q, ...patch } : q));
+                                persistBank(next, quizTitle);
+                              }}
+                              onDuplicate={(item) => {
+                                const copy = normalizeMcqRecord({ ...item, id: undefined });
+                                persistBank([...questions, copy], quizTitle);
+                              }}
+                              onDelete={(id) => {
+                                const next = questions.filter((q) => q.id !== id);
+                                persistBank(next, quizTitle);
+                              }}
+                            />
+                          ))}
+                        </div>
+                        {renderBankBar('bottom')}
+                      </>
+                    )}
+                  </div>
+                );
+              })()}
             </div>
           )}
 

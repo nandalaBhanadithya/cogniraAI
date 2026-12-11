@@ -1,8 +1,11 @@
+import { lessonChunkRows, normalizeDocumentChunk, documentCourseId } from '../../src/utils/documentChunks.js';
 import { handleLearningReview, isLearningReviewAction } from './lib/learning-review.mjs';
+import { handleSupport } from './lib/support.mjs';
 import { handleCertificateTemplates, isCertificateTemplateAction } from './lib/certificate-templates.mjs';
 import { handlePracticalAssignments, isPracticalAssignmentAction } from './lib/practical-assignments.mjs';
+import { handleBroadcastOrNotification, isBroadcastOrNotificationAction } from './lib/broadcasts.mjs';
 import { enrollmentPlaybackEnabled, staffRoles, verifiedAccount } from './lib/access.mjs';
-import { handleCourseEnrollmentAction, replaceCourseEnrollment } from './lib/course-enrollment.mjs';
+import { handleCourseEnrollmentAction, isEnrollmentAction, replaceCourseEnrollment } from './lib/course-enrollment.mjs';
 // netlify/functions/playlists.mjs
 import { MongoClient } from 'mongodb';
 import { GoogleGenAI, Type } from '@google/genai';
@@ -51,6 +54,68 @@ function normalizeDriveUrl(rawUrl = '') {
   return trimmed;
 }
 
+const materialActions = new Set(['save_material', 'list_course_materials', 'get_pdf_by_material']);
+const courseQuery = (ids) => ({ $or: ['courseId', 'course_id', 'playlistId', 'playlist_id']
+  .map((key) => ({ [key]: { $in: ids } })) });
+
+export async function handleCourseMaterials(req, db, body) {
+  const actor = await verifiedAccount(req, db);
+  if (!actor) return Response.json({ error: 'Sign in to access course materials.' }, { status: 401 });
+  const staff = staffRoles.includes(actor.role);
+  const materials = db.collection('materials');
+  const vault = db.collection('pdf_vault');
+  const chunks = db.collection('document_chunks');
+  if (body.action === 'save_material') {
+    if (!staff) return Response.json({ error: 'Instructor required.' }, { status: 403 });
+    const material = body.material;
+    const courseId = documentCourseId(material);
+    const id = material?.id || material?._id;
+    if (!courseId || !id) return Response.json({ error: 'Course and document are required.' }, { status: 400 });
+    if (await db.collection('deleted_documents').findOne({ _id: id })) {
+      return Response.json({ error: 'This document was deleted.' }, { status: 409 });
+    }
+    const scope = { document_id: id, courseId, moduleId: material.moduleId || null, lectureId: material.lectureId || null };
+    const { _id, ...record } = material;
+    if (body.pdfVaultDoc) {
+      const { _id: vaultId, ...payload } = body.pdfVaultDoc;
+      await vault.updateOne({ _id: id }, { $set: { ...payload, ...scope, pdfId: id, materialId: id } }, { upsert: true });
+    }
+    if (Array.isArray(body.chunks)) {
+      const ids = [];
+      for (const [index, chunk] of body.chunks.entries()) {
+        const { _id: incomingId, ...content } = chunk;
+        const chunkId = id + '_chunk_' + index;
+        ids.push(chunkId);
+        await chunks.updateOne({ _id: chunkId }, { $set: normalizeDocumentChunk(content, index, scope) }, { upsert: true });
+      }
+      await chunks.deleteMany({ document_id: id, _id: { $nin: ids } });
+    }
+    await materials.updateOne({ _id: id }, { $set: { ...record, ...scope, id } }, { upsert: true });
+    return Response.json({ configured: true, ok: true });
+  }
+
+  const material = body.action === 'get_pdf_by_material' && typeof body.materialId === 'string'
+    ? await materials.findOne({ _id: body.materialId }) : null;
+  const requested = body.action === 'list_course_materials' && Array.isArray(body.courseIds)
+    ? body.courseIds.filter((id) => typeof id === 'string').slice(0, 200) : [documentCourseId(material)].filter(Boolean);
+  let allowed = requested;
+  if (!staff && requested.length) {
+    const aliases = [...getStudentAliasSet(actor.id || actor._id), actor.email].filter(Boolean);
+    const query = { $or: ['studentId', 'student_id', 'studentEmail'].map((key) => ({ [key]: { $in: aliases } })) };
+    const enrollments = await Promise.all(['enrollments', 'playlist_assignments']
+      .map((name) => db.collection(name).find(query).toArray()));
+    const enrolledIds = new Set(enrollments.flat().map(documentCourseId));
+    allowed = requested.filter((id) => enrolledIds.has(id));
+  }
+  if (body.action === 'list_course_materials') {
+    const rows = allowed.length ? await materials.find(courseQuery(allowed), { projection: { extractedText: 0 } }).toArray() : [];
+    return Response.json({ configured: true, materials: rows });
+  }
+  if (!material || !allowed.length) return Response.json({ configured: true, found: false });
+  const pdfVault = await vault.findOne({ $or: [{ _id: body.materialId }, { materialId: body.materialId }, { pdfId: body.materialId }] });
+  return Response.json({ configured: true, found: Boolean(pdfVault), pdfVault });
+}
+
 export default async (req) => {
   if (req.method === 'OPTIONS') {
     return new Response(null, {
@@ -76,7 +141,7 @@ export default async (req) => {
       body = {};
     }
     const role = getRequesterRole(req, body);
-    if (!isLearningReviewAction(body?.action) && !isCertificateTemplateAction(body?.action) && !isPracticalAssignmentAction(body?.action) && !enrollmentPlaybackEnabled() && !staffRoles.includes(role)) {
+    if (!materialActions.has(body?.action) && body?.action !== 'support_threads' && !isEnrollmentAction(body?.action) && !isLearningReviewAction(body?.action) && !isCertificateTemplateAction(body?.action) && !isPracticalAssignmentAction(body?.action) && !isBroadcastOrNotificationAction(body?.action) && !enrollmentPlaybackEnabled() && !staffRoles.includes(role)) {
       return Response.json(
         { error: 'Forbidden: Teacher role required.' },
         { status: 403 }
@@ -89,11 +154,29 @@ export default async (req) => {
     db = await getDb();
   } catch (err) {
     console.error('MongoDB error:', err?.message || err);
+    if (isEnrollmentAction(body?.action)) {
+      return Response.json({ managedEnrollment: true, ok: false, error: 'Shared enrollment database is temporarily unavailable.' }, { status: 503 });
+    }
     return Response.json({ configured: false, fallback: true }, { status: 200 });
   }
 
   if (!db) {
+    if (isEnrollmentAction(body?.action)) {
+      return Response.json({ managedEnrollment: true, ok: false, error: 'Shared enrollment database is not configured.' }, { status: 503 });
+    }
     return Response.json({ configured: false, fallback: true }, { status: 200 });
+  }
+
+  if (materialActions.has(body?.action)) return handleCourseMaterials(req, db, body);
+
+  if (req.method === 'POST' && body?.action === 'support_threads') return handleSupport(req, db, body);
+  if (req.method === 'POST' && isEnrollmentAction(body?.action)) {
+    try {
+      return await handleCourseEnrollmentAction(req, db, body);
+    } catch (error) {
+      console.error('Enrollment operation failed', body.action, error?.name);
+      return Response.json({ managedEnrollment: true, ok: false, error: 'The enrollment change could not be confirmed. Refresh and retry.' }, { status: 503 });
+    }
   }
 
   if (req.method === 'POST' && isLearningReviewAction(body?.action)) {
@@ -108,10 +191,12 @@ export default async (req) => {
     return handlePracticalAssignments(req, db, body);
   }
 
+  if (req.method === 'POST' && isBroadcastOrNotificationAction(body?.action)) {
+    return handleBroadcastOrNotification(req, db, body);
+  }
+
   let actor = null;
   if (enrollmentPlaybackEnabled() && req.method !== 'GET') {
-    const result = await handleCourseEnrollmentAction(req, db, body);
-    if (result) return result;
     actor = await verifiedAccount(req, db);
     if (!actor || !staffRoles.includes(actor.role)) {
       return Response.json({ error: 'An authenticated teacher or administrator is required.' }, { status: 403 });
@@ -406,17 +491,7 @@ export default async (req) => {
       const selectedChunks = Array.isArray(body.selected_chunks) ? body.selected_chunks : [];
       if (selectedChunks.length > 0) {
         await itemChunksCol.deleteMany({ playlist_item_id: itemId });
-        const chunkLinks = selectedChunks.map((ch, idx) => ({
-          _id: `${itemId}_chk_${idx}`,
-          id: `${itemId}_chk_${idx}`,
-          playlist_item_id: itemId,
-          document_id: ch.document_id,
-          chunk_id: ch.chunk_id || ch._id,
-          pageRef: ch.pageRef || `Page ${ch.page_number || 1}`,
-          chunk_index: ch.chunk_index ?? idx,
-          preview: String(ch.preview || ch.text || '').slice(0, 400),
-          text: String(ch.text || ch.preview || '').slice(0, 4000),
-        }));
+        const chunkLinks = lessonChunkRows(selectedChunks, itemDoc);
         await itemChunksCol.insertMany(chunkLinks);
       }
 
@@ -454,15 +529,8 @@ export default async (req) => {
       if (Array.isArray(body.attachedChunks)) {
         await itemChunksCol.deleteMany({ playlist_item_id: itemId });
         if (body.attachedChunks.length > 0) {
-          await itemChunksCol.insertMany(
-            body.attachedChunks.map((c, idx) => ({
-              ...c,
-              _id: c.id || c._id || `${itemId}_chk_${idx}`,
-              id: c.id || c._id || `${itemId}_chk_${idx}`,
-              playlist_item_id: itemId,
-              chunk_index: c.chunk_index ?? idx,
-            }))
-          );
+          const lesson = await itemsCol.findOne({ _id: itemId });
+          await itemChunksCol.insertMany(lessonChunkRows(body.attachedChunks, lesson));
         }
       }
       return Response.json({ configured: true, ok: true });

@@ -39,7 +39,7 @@ export default function DoubtThreadCard({
         }
       : status === 'answered'
         ? {
-            label: 'Answered',
+            label: 'In Review',
             cls: 'bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 border-indigo-500/30',
           }
         : {

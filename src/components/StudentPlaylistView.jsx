@@ -3,7 +3,7 @@ import React, { useState, useEffect } from 'react';
 import { BookOpen, Play, ArrowRight, Award, Video } from 'lucide-react';
 import {
   listAssignedPlaylistsForStudent,
-  listTeacherPlaylists,
+  hydratePlaylistsFromCloud,
   getStudentLessonProgress,
 } from '../services/playlistClient';
 import { listCourseAssignments } from '../services/assignmentService';
@@ -22,39 +22,76 @@ export default function StudentPlaylistView({
   onLaunchCourse,
   assignmentBadges = {},
   onOpenAssignments,
+  onOpenCourse,
+  onBrowse,
+  courses,
 }) {
   const authenticatedStudentId = studentId || DEFAULT_STUDENT_ID;
   const [data, setData] = useState(() => listAssignedPlaylistsForStudent(authenticatedStudentId));
   const [progressMap] = useState(() => getStudentLessonProgress(authenticatedStudentId));
 
+  const hasCourseSummaries = Array.isArray(courses);
   useEffect(() => {
+    if (hasCourseSummaries) return undefined;
     let active = true;
-    listCourseAssignments({ studentId: authenticatedStudentId })
-      .then((asgs) => {
-        if (!active || !Array.isArray(asgs)) return;
-        const fullStore = listTeacherPlaylists();
-        const assignedIds = new Set(asgs.map((a) => a.courseId));
-        const syncedPlaylists = (fullStore?.playlists || []).filter((p) =>
-          assignedIds.has(p.id || p._id)
-        );
-        if (asgs.length > 0 || syncedPlaylists.length > 0) {
-          setData((prev) => ({
-            ...prev,
-            playlists: syncedPlaylists,
-            items: (fullStore?.items || []).filter((it) =>
-              assignedIds.has(it.playlist_id || it.playlistId)
-            ),
-          }));
-        }
-      })
-      .catch(() => {});
-    return () => {
-      active = false;
+    const refresh = async () => {
+      await hydratePlaylistsFromCloud(authenticatedStudentId, { force: true }).catch(() => null);
+      await listCourseAssignments({ studentId: authenticatedStudentId }).catch(() => []);
+      if (active) setData(listAssignedPlaylistsForStudent(authenticatedStudentId));
     };
-  }, [authenticatedStudentId]);
+    void refresh();
+    window.addEventListener('focus', refresh);
+    return () => { active = false; window.removeEventListener('focus', refresh); };
+  }, [authenticatedStudentId, hasCourseSummaries]);
 
   const playlists = Array.isArray(data?.playlists) ? data.playlists : [];
   const allItems = Array.isArray(data?.items) ? data.items : [];
+
+  if (courses) return (
+    <section aria-labelledby="my-courses-heading" className="space-y-4">
+      <header className="flex flex-wrap items-center justify-between gap-3">
+        <h1 id="my-courses-heading" className="text-2xl font-extrabold tracking-tight">My Courses</h1>
+        <button type="button" onClick={onBrowse} className="rounded-lg px-3 py-2 text-sm font-semibold text-indigo-700 hover:bg-indigo-50 dark:text-indigo-300 dark:hover:bg-indigo-950">Browse Courses</button>
+      </header>
+      {courses.length === 0 ? (
+        <p className="rounded-2xl border border-dashed border-slate-300 p-6 text-sm text-slate-600 dark:border-slate-700 dark:text-slate-300">
+          Your enrolled courses will appear here.
+        </p>
+      ) : (
+        <div data-testid="my-courses-grid" className="grid grid-cols-1 gap-5 sm:grid-cols-2 xl:grid-cols-3">
+          {courses.map((course, index) => {
+            const nextLesson = course.target.lesson?.title || course.referenceTarget?.title;
+            const pending = assignmentBadges[course.id] || 0;
+            return (
+              <article key={course.id} aria-label={'Course card ' + course.title}
+                className="flex min-w-0 flex-col overflow-hidden rounded-3xl border border-slate-200 bg-white shadow-sm transition-all duration-150 hover:-translate-y-0.5 hover:shadow-md dark:border-slate-800 dark:bg-slate-900">
+                <div className={'flex min-h-28 items-end bg-gradient-to-br px-5 py-5 text-white ' + COVER_GRADIENTS[index % COVER_GRADIENTS.length]}>
+                  <h2 className="break-words text-lg font-extrabold tracking-tight">{course.title}</h2>
+                </div>
+                <div className="flex flex-1 flex-col gap-4 p-5">
+                  <p className="break-words text-sm text-slate-600 dark:text-slate-300">
+                    {nextLesson || (course.target.allCompleted ? 'Course complete' : 'No lesson ready')}
+                  </p>
+                  <div className="space-y-3">
+                    <CourseMetric label="Completion" courseTitle={course.title} value={course.completionPct} />
+                    {course.masteryPct != null && <CourseMetric label="Quiz mastery" courseTitle={course.title} value={course.masteryPct} mastery />}
+                  </div>
+                  {pending > 0 && onOpenAssignments && <button type="button" onClick={() => onOpenAssignments(course.id)}
+                    className="self-start rounded-full bg-amber-100 px-3 py-1.5 text-xs font-semibold text-amber-950 hover:bg-amber-200 dark:bg-amber-950 dark:text-amber-200">
+                    {pending} pending {pending === 1 ? 'assignment' : 'assignments'}
+                  </button>}
+                  <button type="button" onClick={() => onOpenCourse(course.id)}
+                    className="mt-auto inline-flex w-full items-center justify-center gap-2 rounded-2xl bg-indigo-700 px-4 py-2.5 text-sm font-bold text-white hover:bg-indigo-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600">
+                    View Course <ArrowRight className="size-4" aria-hidden="true" />
+                  </button>
+                </div>
+              </article>
+            );
+          })}
+        </div>
+      )}
+    </section>
+  );
 
   return (
     <div className="space-y-6">
@@ -207,6 +244,23 @@ export default function StudentPlaylistView({
           })}
         </div>
       )}
+    </div>
+  );
+}
+
+
+function CourseMetric({ label, courseTitle, value, mastery = false }) {
+  const percent = Math.max(0, Math.min(100, Number(value) || 0));
+  return (
+    <div className="space-y-1.5">
+      <div className="flex justify-between gap-2 text-xs font-semibold">
+        <span className="text-slate-600 dark:text-slate-300">{label}</span>
+        <span className="tabular-nums">{percent}%</span>
+      </div>
+      <div role="progressbar" aria-label={courseTitle + ' ' + label.toLowerCase()} aria-valuenow={percent}
+        className="h-1.5 overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800">
+        <div className={'h-full rounded-full ' + (mastery ? 'bg-emerald-500' : 'bg-indigo-500')} style={{ width: percent + '%' }} />
+      </div>
     </div>
   );
 }

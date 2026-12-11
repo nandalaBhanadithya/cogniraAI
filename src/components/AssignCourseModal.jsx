@@ -134,6 +134,10 @@ export default function AssignCourseModal({
 
       setSelectedStudentIds([]);
       await onAssigned?.(res.assignments || [], activeCourseTitle);
+      if (res.syncStatus === 'local') {
+        setError('Roster saved on this device. Server sync is unconfirmed.');
+        return;
+      }
       onClose?.();
     } catch (err) {
       setError(err?.message || 'Unable to assign course right now.');

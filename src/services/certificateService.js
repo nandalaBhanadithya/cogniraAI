@@ -62,6 +62,7 @@ export function getDefaultCertificateTemplate(courseId = DEFAULT_TEMPLATE_ID) {
     stampUrl: '',
     logoUrl: '',
     signatureUrl: '',
+    watermarkText: null,
     copy: { ...CERTIFICATE_COPY },
     approvalMode: 'universal', // 'universal' | 'cohort'
     enabledFields: {
@@ -160,13 +161,14 @@ async function certificateTemplateRequest(action, courseId, template) {
   }
 }
 
-function cacheRemoteCertificateTemplates(templates) {
+function cacheRemoteCertificateTemplates(templates, confirmedLocalTimestamp) {
   const map = readJson(TEMPLATES_KEY, {});
   const accepted = [];
   for (const template of templates) {
     if (!template?.courseId || !template.updated_at) continue;
     const existing = map[template.courseId];
-    if ((existing?.updated_at || existing?.updatedAt || '') >= template.updated_at) continue;
+    const timestamp = existing?.updated_at || existing?.updatedAt || '';
+    if (timestamp !== confirmedLocalTimestamp && timestamp >= template.updated_at) continue;
     map[template.courseId] = template;
     accepted.push(template);
   }
@@ -187,7 +189,7 @@ export async function hydrateCertificateTemplates(courseId = DEFAULT_TEMPLATE_ID
 
 export async function syncCertificateTemplate(template) {
   const result = await certificateTemplateRequest('save_certificate_template', template.courseId, template);
-  if (result?.ok && result.template) cacheRemoteCertificateTemplates([result.template]);
+  if (result?.ok && result.template) cacheRemoteCertificateTemplates([result.template], template.updated_at);
   return result;
 }
 

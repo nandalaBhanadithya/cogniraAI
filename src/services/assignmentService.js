@@ -1,9 +1,12 @@
 // src/services/assignmentService.js
-import { getSeededUsers, getStoredToken, loadUsersStore } from './authService';
+import { getCurrentSession, getSeededUsers, getStoredToken, loadUsersStore } from './authService';
 
 const ENROLLMENTS_CACHE_KEY = 'cognira_enrollments_cache_v1';
 const ENROLLMENT_REQUESTS_CACHE_KEY = 'cognira_enrollment_requests_cache_v1';
 const PLAYLIST_STORAGE_KEY = 'cogniraai_playlists_v1';
+const ENROLLMENT_MODE_KEY = 'cognira_enrollment_data_mode';
+const enrollmentWritesAndReads = new Set(['assign_course_students', 'unassign_course_student', 'get_enrollments',
+  'save_enrollment_request', 'resolve_enrollment_request']);
 
 function expandStudentIds(studentId) {
   const clean = String(studentId || '').trim();
@@ -47,8 +50,7 @@ function syncPlaylistStoreAssignments(assignmentsList) {
     if (!raw) return;
     const store = JSON.parse(raw);
     if (!store || typeof store !== 'object') return;
-    const now = new Date().toISOString();
-    store.assignments = (assignmentsList || []).map((a) => ({
+    const assignments = (assignmentsList || []).map((a) => ({
       _id: a.id || `${a.courseId}_${a.studentId}`,
       id: a.id || `${a.courseId}_${a.studentId}`,
       playlist_id: a.courseId,
@@ -56,8 +58,10 @@ function syncPlaylistStoreAssignments(assignmentsList) {
       student_id: a.studentId,
       studentId: a.studentId,
       assigned_by: a.assignedBy || 'teacher',
-      assigned_at: a.assignedAt || now,
+      assigned_at: a.assignedAt || '',
     }));
+    if (JSON.stringify(store.assignments || []) === JSON.stringify(assignments)) return;
+    store.assignments = assignments;
     localStorage.setItem(PLAYLIST_STORAGE_KEY, JSON.stringify(store));
     if (typeof window !== 'undefined') {
       window.dispatchEvent(new CustomEvent('cognira-playlist-updated'));
@@ -111,7 +115,19 @@ let memoryEnrollmentRequests = [];
 
 function getCurrentAssignmentsList() {
   const cached = readCachedList(ENROLLMENTS_CACHE_KEY);
-  return Array.isArray(cached) ? cached : memoryAssignments;
+  const records = [...(cached || memoryAssignments)];
+  try {
+    const playlist = JSON.parse(localStorage.getItem(PLAYLIST_STORAGE_KEY) || '{}');
+    for (const entry of playlist.assignments || []) {
+      const courseId = entry.courseId || entry.playlist_id || entry.playlistId;
+      const studentId = entry.studentId || entry.student_id;
+      if (!courseId || !studentId || records.some((row) => row.courseId === courseId && matchesStudentFilter(row.studentId, studentId))) continue;
+      records.push({ id: entry.id || entry._id, courseId, studentId, assignedBy: entry.assigned_by, assignedAt: entry.assigned_at });
+    }
+  } catch {
+    // Keep the enrollment cache usable when the playlist cache is unreadable.
+  }
+  return records;
 }
 
 function getCurrentRequestsList() {
@@ -143,17 +159,27 @@ export function resetAssignmentStoreForTests() {
 
 async function callDbGateway(payload) {
   try {
+    const sessionRole = getCurrentSession()?.role;
     const res = await fetch('/api/db-gateway', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
+        ...(sessionRole ? { 'x-user-role': sessionRole } : {}),
         ...(getStoredToken() ? { Authorization: `Bearer ${getStoredToken()}` } : {}),
       },
       body: JSON.stringify(payload),
     });
     const contentType = res.headers?.get?.('content-type') || '';
+    const shared = res.headers?.get?.('x-cognira-data-mode') === 'shared';
     if (!contentType.includes('application/json')) return null;
     const data = await res.json();
+    if (enrollmentWritesAndReads.has(payload.action) && (shared || data?.managedEnrollment || res.headers?.get?.('x-cognira-data-mode') === 'local')) {
+      try { localStorage.setItem(ENROLLMENT_MODE_KEY, shared || data?.managedEnrollment ? 'shared' : 'local'); }
+      catch { /* network responses still carry the mode */ }
+    }
+    if (shared && !data?.ok && enrollmentWritesAndReads.has(payload.action)) {
+      return { managedEnrollment: true, ok: false, error: data?.error || 'The shared enrollment service did not confirm this request.' };
+    }
     if (data && data.fallback) return null;
     if (!res.ok && !data?.managedEnrollment && data?.ok !== true) return null;
     return data;
@@ -188,26 +214,15 @@ export async function listActiveStudents({ includeDemo = true } = {}) {
     .map(({ password: _pw, passwordHash: _ph, ...safe }) => safe);
 }
 
-export async function listCourseAssignments({ courseId = '', studentId = '' } = {}) {
+export async function listCourseAssignments({ courseId = '', studentId = '', requireShared = false } = {}) {
   const res = await callDbGateway({ action: 'get_enrollments', courseId, studentId });
   const serverList = res?.ok ? (res.enrollments || res.assignments) : null;
   const localList = getCurrentAssignmentsList();
 
   if (Array.isArray(serverList)) {
-    const mergedAll =
-      !courseId && !studentId
-        ? serverList
-        : [
-            ...serverList,
-            ...localList.filter(
-              (a) =>
-                !serverList.some(
-                  (s) =>
-                    (s.id && a.id && s.id === a.id) ||
-                    (s.courseId === a.courseId && s.studentId === a.studentId)
-                )
-            ),
-          ];
+    const mergedAll = [...serverList, ...localList.filter((entry) =>
+      (courseId && entry.courseId !== courseId) ||
+      (studentId && !matchesStudentFilter(entry.studentId, studentId)))];
     memoryAssignments = mergedAll;
     writeCachedList(ENROLLMENTS_CACHE_KEY, mergedAll);
     syncPlaylistStoreAssignments(mergedAll);
@@ -217,6 +232,7 @@ export async function listCourseAssignments({ courseId = '', studentId = '' } = 
         matchesStudentFilter(a.studentId, studentId)
     );
   }
+  if (requireShared) throw new Error(res?.error || 'Could not refresh the shared roster.');
 
   return localList.filter(
     (a) =>
@@ -225,6 +241,17 @@ export async function listCourseAssignments({ courseId = '', studentId = '' } = 
   );
 }
 
+const sharedWriteFailure = (res) => {
+  if (res?.managedEnrollment && !res.ok) return res;
+  const host = typeof window === 'undefined' ? '' : window.location.hostname;
+  let shared = Boolean(host && !['localhost', '127.0.0.1', '[::1]'].includes(host));
+  try { shared ||= localStorage.getItem(ENROLLMENT_MODE_KEY) === 'shared'; } catch { /* use host */ }
+  if (!res?.ok && shared) {
+    return { ok: false, error: 'The shared database did not confirm this roster change. Refresh the roster before retrying.' };
+  }
+  return null;
+};
+
 export async function assignCourseToStudents({
   courseId,
   courseTitle,
@@ -232,6 +259,7 @@ export async function assignCourseToStudents({
   assignedBy = 'Dr. Aris Thorne',
   dueDate = '',
 }) {
+  studentIds = [...new Set(studentIds.map((id) => String(id || '').trim()).filter(Boolean))];
   const res = await callDbGateway({
     action: 'assign_course_students',
     courseId,
@@ -240,18 +268,19 @@ export async function assignCourseToStudents({
     assignedBy,
     dueDate,
   });
-  if (res?.managedEnrollment && !res.ok) return res;
+  const failure = sharedWriteFailure(res);
+  if (failure) return failure;
 
 
   const existingAll = getCurrentAssignmentsList();
   const now = new Date().toISOString();
   const createdNotifs = [];
-  const nextForCourse = [];
+  const nextForCourse = existingAll.filter((entry) => entry.courseId === courseId);
 
   for (const sid of studentIds) {
-    const prev = existingAll.find((a) => a.courseId === courseId && a.studentId === sid);
-    nextForCourse.push(
-      prev || {
+    const prev = nextForCourse.find((a) => matchesStudentFilter(a.studentId, sid));
+    if (!prev) {
+      nextForCourse.push({
         id: `asg-${sid}-${courseId}-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
         studentId: sid,
         courseId,
@@ -259,9 +288,7 @@ export async function assignCourseToStudents({
         assignedBy,
         assignedAt: now,
         dueDate,
-      }
-    );
-    if (!prev) {
+      });
       createdNotifs.push({
         id: `notif-${sid}-${Date.now()}`,
         recipientId: sid,
@@ -279,9 +306,8 @@ export async function assignCourseToStudents({
     }
   }
 
-  const serverAssignments = res?.ok ? (res.assignments || res.enrollments || []) : [];
-  const effectiveCourseAssignments =
-    serverAssignments.length > 0 ? serverAssignments : nextForCourse;
+  const serverAssignments = res?.ok ? (res.assignments || res.enrollments) : null;
+  const effectiveCourseAssignments = Array.isArray(serverAssignments) ? serverAssignments : nextForCourse;
 
   const mergedAll = [
     ...effectiveCourseAssignments,
@@ -297,6 +323,7 @@ export async function assignCourseToStudents({
 
   return {
     ok: true,
+    syncStatus: res?.ok ? 'synced' : 'local',
     assignments: mergedAll.filter((a) => !courseId || a.courseId === courseId),
     notificationsCreated: createdNotifs.length,
   };
@@ -308,7 +335,8 @@ export async function unassignCourseStudent({ courseId, studentId }) {
     courseId,
     studentId,
   });
-  if (res?.managedEnrollment && !res.ok) return res;
+  const failure = sharedWriteFailure(res);
+  if (failure) return failure;
 
   const existingAll = getCurrentAssignmentsList();
   const filteredLocal = existingAll.filter(
@@ -331,6 +359,7 @@ export async function unassignCourseStudent({ courseId, studentId }) {
 
   return {
     ok: true,
+    syncStatus: res?.ok ? 'synced' : 'local',
     assignments: mergedAll.filter((a) => !courseId || a.courseId === courseId),
   };
 }
@@ -408,7 +437,13 @@ export async function requestCourseEnrollment({
     studentEmail,
     courses,
   });
-  if (res?.managedEnrollment && !res.ok) return res;
+  const failure = sharedWriteFailure(res);
+  if (failure) return failure;
+  if (res?.ok && Array.isArray(res.requests)) {
+    const requested = courses.every((course) => res.requests.some((entry) =>
+      String(entry.courseId) === String(course.id || course._id) && entry.status === 'requested'));
+    if (!requested) return { ok: false, error: 'A new request was not recorded. Refresh to check the current enrollment status.' };
+  }
 
 
   const existingAll = [...getCurrentRequestsList()];
@@ -425,12 +460,15 @@ export async function requestCourseEnrollment({
     );
     if (!already) {
       existingAll.unshift({
-        id: `enr-${studentId}-${cId}-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+        id: `${cId}_${studentId}`,
         studentId,
         studentName,
-        studentEmail,
+        studentEmail: String(studentEmail || '').trim().toLowerCase(),
         courseId: cId,
         courseTitle: c?.title || 'Course',
+        teacherId: c?.teacherId || c?.createdBy || c?.ownerId || '',
+        teacherName: c?.teacherName || c?.instructor || '',
+        routedTo: ['teacher', 'admin'],
         status: 'requested',
         requestedAt: now,
       });
@@ -472,12 +510,7 @@ export async function listEnrollmentRequests({ studentId = '', status = '' } = {
           ...res.requests,
           ...localList.filter(
             (r) =>
-              !res.requests.some(
-                (sr) =>
-                  (sr.id && r.id && sr.id === r.id) ||
-                  (sr.courseId === r.courseId &&
-                    matchesStudentFilter(r.studentId, sr.studentId))
-              )
+              (studentId && !matchesStudentFilter(r.studentId, studentId)) && !res.requests.some((sr) => sr.id === r.id)
           ),
         ]
       : localList;
@@ -492,21 +525,49 @@ export async function listEnrollmentRequests({ studentId = '', status = '' } = {
   );
 }
 
-export async function approveEnrollmentRequest({ requestId, approvedBy = 'Instructor' }) {
+export async function approveEnrollmentRequest({
+  requestId,
+  approvedBy = 'Instructor',
+  courseId = '',
+  studentId = '',
+  studentEmail = '',
+  courseTitle = '',
+  studentName = '',
+}) {
+  const existingLocal = getCurrentRequestsList().find(
+    (r) =>
+      r.id === requestId ||
+      (courseId && studentId && r.courseId === courseId && matchesStudentFilter(r.studentId, studentId))
+  );
   const res = await callDbGateway({
     action: 'resolve_enrollment_request',
     requestId,
     status: 'approved',
     approvedBy,
+    courseId: courseId || existingLocal?.courseId || '',
+    studentId: studentId || existingLocal?.studentId || '',
+    studentEmail: String(studentEmail || existingLocal?.studentEmail || '').trim().toLowerCase(),
+    courseTitle: courseTitle || existingLocal?.courseTitle || '',
+    studentName: studentName || existingLocal?.studentName || '',
   });
-  if (res?.managedEnrollment && !res.ok) return res;
+  const failure = sharedWriteFailure(res);
+  if (failure) return failure;
+  if (!res?.ok && !existingLocal) return { ok: false, error: 'Pending request unavailable. Refresh the queue.' };
+  if (!res?.ok && existingLocal.status === 'rejected') return { ok: false, error: 'This request was rejected.' };
 
 
   const now = new Date().toISOString();
   let targetReq = null;
   const nextReqs = getCurrentRequestsList().map((r) => {
     if (r.id === requestId) {
-      targetReq = { ...r, status: 'approved', approvedBy, approvedAt: now };
+      targetReq = {
+        ...r,
+        status: 'approved',
+        approvedBy,
+        approvedAt: now,
+        resolvedBy: approvedBy,
+        resolvedAt: now,
+      };
       return targetReq;
     }
     return r;
@@ -514,11 +575,14 @@ export async function approveEnrollmentRequest({ requestId, approvedBy = 'Instru
 
   const mergedReqs =
     res?.ok && Array.isArray(res.requests) ? res.requests : nextReqs;
+  if (!targetReq) {
+    targetReq = mergedReqs.find((r) => r.id === requestId) || null;
+  }
   memoryEnrollmentRequests = mergedReqs;
   writeCachedList(ENROLLMENT_REQUESTS_CACHE_KEY, mergedReqs);
 
   const existingAsgs = [...getCurrentAssignmentsList()];
-  if (targetReq) {
+  if (targetReq && !res?.ok) {
     const idsToEnroll = Array.from(expandStudentIds(targetReq.studentId));
     for (const sid of idsToEnroll) {
       if (!existingAsgs.some((a) => a.studentId === sid && a.courseId === targetReq.courseId)) {
@@ -550,32 +614,57 @@ export async function approveEnrollmentRequest({ requestId, approvedBy = 'Instru
   }
 
   const serverAssignments = res?.ok ? (res.assignments || res.enrollments) : null;
-  const mergedAsgs = Array.isArray(serverAssignments)
-    ? [
-        ...serverAssignments,
-        ...existingAsgs.filter(
-          (a) =>
-            !serverAssignments.some(
-              (sa) => sa.courseId === a.courseId && sa.studentId === a.studentId
-            )
-        ),
-      ]
-    : existingAsgs;
+  const mergedAsgs = Array.isArray(serverAssignments) ? serverAssignments : existingAsgs;
 
   memoryAssignments = mergedAsgs;
   writeCachedList(ENROLLMENTS_CACHE_KEY, mergedAsgs);
   syncPlaylistStoreAssignments(mergedAsgs);
+  try {
+    if (typeof window !== 'undefined') {
+      if (targetReq) {
+        const rawPl = localStorage.getItem(PLAYLIST_STORAGE_KEY);
+        if (rawPl) {
+          const plStore = JSON.parse(rawPl);
+          const idsToEnroll = Array.from(expandStudentIds(targetReq.studentId));
+          const nextPlaylists = (plStore.playlists || []).map((pl) => {
+            const pid = String(pl.id || pl._id || '');
+            if (pid !== String(targetReq.courseId || '')) return pl;
+            return {
+              ...pl,
+              enrolledStudents: [...new Set([...(pl.enrolledStudents || []), ...idsToEnroll])],
+              enrolledIds: [...new Set([...(pl.enrolledIds || []), ...idsToEnroll])],
+            };
+          });
+          localStorage.setItem(PLAYLIST_STORAGE_KEY, JSON.stringify({ ...plStore, playlists: nextPlaylists }));
+        }
+      }
+      window.dispatchEvent(new Event('cognira-playlist-updated'));
+    }
+  } catch {
+    // ignore storage errors
+  }
 
-  return { ok: true, requests: mergedReqs, assignments: mergedAsgs };
+  return { ok: true, requests: mergedReqs, assignments: mergedAsgs,
+    alreadyResolved: Boolean(res?.alreadyResolved || existingLocal?.status === 'approved') };
 }
 
-export async function rejectEnrollmentRequest({ requestId }) {
+export async function rejectEnrollmentRequest({
+  requestId,
+  courseId = '',
+  studentId = '',
+  studentEmail = '',
+}) {
+  const existingLocal = getCurrentRequestsList().find((r) => r.id === requestId);
   const res = await callDbGateway({
     action: 'resolve_enrollment_request',
     requestId,
     status: 'rejected',
+    courseId: courseId || existingLocal?.courseId || '',
+    studentId: studentId || existingLocal?.studentId || '',
+    studentEmail: String(studentEmail || existingLocal?.studentEmail || '').trim().toLowerCase(),
   });
-  if (res?.managedEnrollment && !res.ok) return res;
+  const failure = sharedWriteFailure(res);
+  if (failure) return failure;
 
   const nextReqs = getCurrentRequestsList().map((r) =>
     r.id === requestId ? { ...r, status: 'rejected' } : r

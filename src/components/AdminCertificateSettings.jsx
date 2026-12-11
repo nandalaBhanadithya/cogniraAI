@@ -1,3 +1,4 @@
+import CertificateStudio from './CertificateStudio';
 import { CertificateSignoffReview } from './AssessmentActivityReview';
 import { hydrateLearningReview } from '../services/learningReviewService';
 import { isCertificatePendingSignoff, isCertificateSigned } from '../services/gatingEngine';
@@ -14,7 +15,6 @@ import {
   Ban,
   Plus,
   X,
-  UploadCloud,
 } from 'lucide-react';
 import {
   getCertificateTemplateConfig,
@@ -29,7 +29,7 @@ import {
 import { downloadCertificatePdf } from '../utils/certificatePdfGenerator';
 import CourseCompletionModal, { A4CertificatePreview } from './CourseCompletionModal';
 import CrushDeleteButton from './CrushDeleteButton';
-import { listTeacherPlaylists } from '../services/playlistClient';
+import { hydratePlaylistsFromCloud, listTeacherPlaylists } from '../services/playlistClient';
 
 const FIELD_DEFS = [
   { key: 'studentName', label: 'Student Full Name', locked: true },
@@ -45,7 +45,6 @@ const FIELD_DEFS = [
 export default function AdminCertificateSettings({ users = [], onNotify }) {
   const [template, setTemplate] = useState(() => getCertificateTemplateConfig('__default__'));
   const [templateCourseId, setTemplateCourseId] = useState('__default__');
-  const [draft, setDraft] = useState(null);
   const [templateError, setTemplateError] = useState('');
   const [savingTemplate, setSavingTemplate] = useState(false);
   useEffect(() => {
@@ -55,7 +54,6 @@ export default function AdminCertificateSettings({ users = [], onNotify }) {
     });
     return () => { active = false; };
   }, [templateCourseId]);
-  const [uploading, setUploading] = useState(false);
   const [editingTemplate, setEditingTemplate] = useState(false);
   const [certs, setCerts] = useState(() => listCertificates());
   const [searchQuery, setSearchQuery] = useState('');
@@ -73,7 +71,14 @@ export default function AdminCertificateSettings({ users = [], onNotify }) {
   const [manualStudentId, setManualStudentId] = useState('');
   const [manualCourseId, setManualCourseId] = useState('');
 
-  const courses = listTeacherPlaylists()?.playlists || [];
+  const [courses, setCourses] = useState(() => listTeacherPlaylists()?.playlists || []);
+  useEffect(() => {
+    let active = true;
+    hydratePlaylistsFromCloud().then((catalog) => {
+      if (active) setCourses(catalog?.playlists || []);
+    });
+    return () => { active = false; };
+  }, []);
   const students = users.filter((u) => u.role === 'student' || !u.role);
 
   const refreshCerts = () => setCerts(listCertificates());
@@ -117,36 +122,6 @@ export default function AdminCertificateSettings({ users = [], onNotify }) {
         [key]: !template.automation[key],
       },
     });
-  };
-
-  const uploadAsset = async (event, key) => {
-    const file = event.target.files?.[0];
-    event.target.value = '';
-    if (!file) return;
-    if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type) || file.size > 5 * 1024 * 1024) {
-      setTemplateError('Choose a PNG, JPEG or WebP image up to 5 MB.');
-      return;
-    }
-    setUploading(true);
-    const url = URL.createObjectURL(file);
-    try {
-      const image = new Image();
-      image.src = url;
-      await image.decode();
-      const scale = Math.min(1, 500 / Math.max(image.naturalWidth, image.naturalHeight));
-      const canvas = document.createElement('canvas');
-      canvas.width = Math.max(1, Math.round(image.naturalWidth * scale));
-      canvas.height = Math.max(1, Math.round(image.naturalHeight * scale));
-      canvas.getContext('2d').drawImage(image, 0, 0, canvas.width, canvas.height);
-      const dataUrl = canvas.toDataURL('image/webp', 0.88);
-      setDraft((current) => ({ ...current, [key]: dataUrl }));
-      setTemplateError('');
-    } catch {
-      setTemplateError('This image could not be opened. Choose another file.');
-    } finally {
-      URL.revokeObjectURL(url);
-      setUploading(false);
-    }
   };
 
   const handleManualIssueSubmit = async (e) => {
@@ -234,15 +209,11 @@ export default function AdminCertificateSettings({ users = [], onNotify }) {
             </h3>
             <button
               type="button"
-              disabled={uploading}
-              onClick={() => {
-                setDraft(editingTemplate ? null : template);
-                setTemplateError('');
-                setEditingTemplate(!editingTemplate);
-              }}
+              disabled={savingTemplate}
+              onClick={() => { setTemplateError(''); setEditingTemplate(true); }}
               className="px-3 py-1 rounded-lg bg-indigo-500/10 hover:bg-indigo-500/20 text-indigo-600 dark:text-indigo-300 text-xs font-bold cursor-pointer"
             >
-              {editingTemplate ? 'Cancel Editing' : 'Edit Template'}
+              Edit Template
             </button>
           </div>
 
@@ -264,110 +235,16 @@ export default function AdminCertificateSettings({ users = [], onNotify }) {
               ))}
             </select>
           </label>
-          <A4CertificatePreview certificate={sampleCert} template={draft || template} compact />
+          <A4CertificatePreview certificate={sampleCert} template={template} compact />
           {templateError && <p role="alert" className="text-xs text-rose-600">{templateError}</p>}
 
-          {editingTemplate && (
-            <div className="p-3.5 rounded-2xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-3 text-xs">
-              <div className="flex items-center justify-between gap-2">
-                <span className="font-bold text-slate-700 dark:text-slate-300">Accent Theme</span>
-                <div className="inline-flex gap-1.5">
-                  {['gold', 'purple'].map((theme) => (
-                    <button
-                      key={theme}
-                      type="button"
-                      onClick={() => setDraft({ ...draft, accentTheme: theme })}
-                      className={`px-3 py-1 rounded-lg font-bold capitalize cursor-pointer ${
-                        draft.accentTheme === theme
-                          ? 'bg-indigo-600 text-white'
-                          : 'bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
-                      }`}
-                    >
-                      {theme}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              <div className="flex items-center justify-between gap-2">
-                <span className="font-bold text-slate-700 dark:text-slate-300">Approval Mode</span>
-                <select
-                  aria-label="Approval Mode"
-                  value={draft.approvalMode}
-                  onChange={(e) => setDraft({ ...draft, approvalMode: e.target.value })}
-                  className="px-2.5 py-1 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs font-semibold"
-                >
-                  <option value="universal">Universal (Auto-Issue)</option>
-                  <option value="cohort">Cohort (Teacher Signature Required)</option>
-                </select>
-              </div>
-
-              {[
-                ['issuer', 'Issuer name'],
-                ['title', 'Certificate title'],
-                ['introduction', 'Text before learner name'],
-                ['completion', 'Text before course name'],
-                ['signatureLabel', 'Default signer role'],
-                ['signerName', 'Signer name override'],
-                ['signerRole', 'Signer role or organization'],
-              ].map(([key, label]) => (
-                <label key={key} className="block font-semibold">
-                  {label}
-                  <input
-                    value={draft.copy[key]}
-                    maxLength={key === 'title' ? 80 : 120}
-                    onChange={(event) => setDraft({ ...draft, copy: { ...draft.copy, [key]: event.target.value } })}
-                    className="mt-1 w-full rounded-lg border border-slate-300 bg-transparent p-2 dark:border-slate-700"
-                  />
-                </label>
-              ))}
-              <label className="block font-semibold">
-                Skills (comma-separated, up to six)
-                <input
-                  value={draft.skillsText ?? (draft.skills || []).join(', ')}
-                  maxLength={200}
-                  onChange={(event) => {
-                    const skillsText = event.target.value;
-                    const skills = skillsText.split(',').map((skill) => skill.trim().slice(0, 32)).filter(Boolean).slice(0, 6);
-                    setDraft({ ...draft, skillsText, skills });
-                  }}
-                  className="mt-1 w-full rounded-lg border border-slate-300 bg-transparent p-2 dark:border-slate-700"
-                />
-              </label>
-              {[
-                ['logoUrl', 'Primary logo'],
-                ['secondaryLogoUrl', 'Secondary logo'],
-                ['signatureUrl', 'Signature image'],
-                ['stampUrl', 'Institutional stamp'],
-              ].map(([key, label]) => (
-                <div key={key} className="flex items-center gap-2">
-                  <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-300 px-3 py-2 font-semibold dark:border-slate-700">
-                    <UploadCloud className="w-3.5 h-3.5 text-indigo-500" />
-                    Upload {label}
-                    <input type="file" disabled={uploading} accept="image/png,image/jpeg,image/webp" className="sr-only"
-                      onChange={(event) => uploadAsset(event, key)} />
-                  </label>
-                  {draft[key] && (
-                    <button type="button" disabled={uploading} aria-label={`Remove ${label}`}
-                      className="rounded-lg px-2 py-1 text-rose-600" onClick={() => setDraft({ ...draft, [key]: '' })}>
-                      Remove
-                    </button>
-                  )}
-                </div>
-              ))}
-              <button type="button" disabled={uploading || savingTemplate || !draft.copy.title.trim()}
-                className="rounded-lg bg-indigo-600 px-3 py-2 font-bold text-white disabled:opacity-50"
-                onClick={() => {
-                  const { copy, logoUrl, secondaryLogoUrl, signatureUrl, stampUrl, accentTheme, approvalMode, skills } = draft;
-                  if (updateTemplate({ copy, logoUrl, secondaryLogoUrl, signatureUrl, stampUrl, accentTheme, approvalMode, skills })) {
-                    setDraft(null);
-                    setEditingTemplate(false);
-                  }
-                }}>
-                Save Template
-              </button>
-            </div>
-          )}
+          {editingTemplate && <CertificateStudio courses={courses} initialScope={templateCourseId}
+            onClose={() => setEditingTemplate(false)} onSaved={(scope, _updated, response) => {
+              setTemplateCourseId(scope);
+              setTemplate(getCertificateTemplateConfig(scope));
+              setTemplateError(!response?.ok ? response?.error || 'Template saved in this browser. Database sync is unavailable.' : '');
+              if (response?.ok) onNotify?.('Certificate template saved to the database.');
+            }} />}
         </section>
 
         {/* 2. Automation Settings */}
@@ -403,6 +280,7 @@ export default function AdminCertificateSettings({ users = [], onNotify }) {
                   <input
                     type="checkbox"
                     checked={checked}
+                    disabled={savingTemplate}
                     onChange={() => toggleAutomation(item.key)}
                     className="w-4 h-4 rounded accent-indigo-600 mt-0.5 shrink-0"
                   />
@@ -433,7 +311,7 @@ export default function AdminCertificateSettings({ users = [], onNotify }) {
                   <input
                     type="checkbox"
                     checked={checked}
-                    disabled={f.locked}
+                    disabled={f.locked || savingTemplate}
                     onChange={() => toggleField(f.key)}
                     className="w-4 h-4 rounded accent-indigo-600 shrink-0"
                   />

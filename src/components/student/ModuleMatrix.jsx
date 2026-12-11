@@ -27,7 +27,7 @@ function TopicList({ rows, onLaunchModule, onOpenNotes }) {
               </p>
             </div>
             {row.isLocked ? (
-              <span role="img" aria-label={row.title + ' locked'} title={row.lockReason}
+              <span role="img" aria-label={row.title + ' locked' + (row.lockReason ? '. ' + row.lockReason : '')} tabIndex={row.lockReason ? 0 : undefined} title={row.lockReason}
                 className="rounded-lg bg-slate-100 p-2 text-slate-600 dark:bg-slate-800 dark:text-slate-300">
                 <Lock className="h-4 w-4" aria-hidden="true" />
               </span>
@@ -50,10 +50,39 @@ function TopicList({ rows, onLaunchModule, onOpenNotes }) {
   );
 }
 
-export default function ModuleMatrix({ modules, courseGroups, initialCourseId = '', isLoading, onLaunchModule, onOpenNotes }) {
+export default function ModuleMatrix({ modules, courseGroups, initialCourseId = '', view, isLoading, onLaunchModule, onOpenNotes }) {
   const [expandedId, setExpandedId] = useState(initialCourseId);
   const [showLocked, setShowLocked] = useState(false);
   const groups = courseGroups || (modules?.length ? [{ id: 'topics', rows: modules.filter(Boolean) }] : []);
+
+  if (view) {
+    const rows = groups.flatMap((course) => course.rows);
+    const resources = view === 'Resources';
+    const selectedRows = resources ? rows.flatMap((row) => {
+      if (isReference(row) || row.lessonAction === 'reading') return [row];
+      if (!row.hasDocument) return [];
+      return [{ ...row, isReadingOnly: true, lessonAction: 'reading',
+        launchLabel: row.documentLabel, lastPage: row.documentLastPage }];
+    }) : rows.filter((row) => !isReference(row));
+    const byModule = new Map();
+    for (const row of selectedRows) {
+      const name = resources ? 'Course materials' : row.subtitle || 'Course lessons';
+      if (!byModule.has(name)) byModule.set(name, []);
+      byModule.get(name).push(row);
+    }
+    return (
+      <section aria-label={view} className="space-y-3 rounded-2xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
+        {!selectedRows.length && <p className="text-sm text-slate-600 dark:text-slate-300">{resources ? 'No resources published for this course yet.' : 'No matching lessons.'}</p>}
+        {[...byModule].map(([name, moduleRows]) => (
+          <details key={name} open={resources || moduleRows.some((row) => !row.isLocked)}
+            className="rounded-xl border border-slate-200 px-4 dark:border-slate-800">
+            <summary className="cursor-pointer py-3 text-sm font-bold">{name} <span className="ml-2 text-xs font-normal text-slate-500">({moduleRows.length})</span></summary>
+            <TopicList rows={moduleRows} onLaunchModule={onLaunchModule} onOpenNotes={onOpenNotes} />
+          </details>
+        ))}
+      </section>
+    );
+  }
 
   return (
     <section aria-labelledby="course-progress-heading"

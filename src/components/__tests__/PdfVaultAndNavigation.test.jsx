@@ -3,9 +3,12 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, waitFor, cleanup } from '@testing-library/react';
 import '@testing-library/jest-dom/vitest';
 
+import DocumentChunkInspector from '../student/DocumentChunkInspector';
+import { collectCourseLibraryMaterials, getDocumentChunks } from '../../services/playlistClient';
 import StudySideDrawer from '../StudySideDrawer';
 import {
   buildSemanticChunks,
+  reconstructPageTextFromItems,
   extractDocxLossless,
 } from '../../services/documentExtractor';
 import {
@@ -23,6 +26,61 @@ describe('Lossless Multi-Page PDF Vault, Invalid PDF Purge & 1->100 Study Drawer
   afterEach(() => {
     cleanup();
     vi.restoreAllMocks();
+  });
+
+  it('preserves indentation, table gaps, and paragraph spacing from PDF text runs', () => {
+    const run = (str, x, y, height = 10, width = 30) => ({ str, width, transform: [height, 0, 0, height, x, y] });
+    const page = reconstructPageTextFromItems([
+      run('Section heading', 24, 720, 16), run('Column A', 24, 690), run('Column B', 180, 690),
+      run('return 42;', 56, 676),
+    ]);
+    expect(page.headings).toEqual(['Section heading']);
+    expect(page.text).toBe('Section heading\n\nColumn A\tColumn B\n    return 42;');
+  });
+
+  it('keeps eight short PDF pages distinct across the vault, indexed preview, and course library', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: false }));
+    try {
+      const pages = Array.from({ length: 8 }, (_, index) => ({
+        pageNumber: index + 1, headings: ['Heading ' + (index + 1)],
+        text: 'Heading ' + (index + 1) + '\n\n    return 42;\nColumn A\tColumn B',
+      }));
+      const scope = { courseId: 'course-os', moduleId: 'module-os', lectureId: 'lesson-os' };
+      const doc = await dbClient.saveCourseMaterial({
+        ...scope, documentId: 'eight-page-pdf', title: 'Operating Systems PDF', pageCount: 8, pages,
+      });
+      const { chunks } = await getDocumentChunks({ documentId: 'eight-page-pdf' });
+      expect(chunks).toHaveLength(8);
+      expect(chunks[7]).toMatchObject({ ...scope, pageStart: 8, pageEnd: 8, pageNumber: 8, chunkIndex: 7, heading: 'Heading 8' });
+      expect((await getPdfFromVault('eight-page-pdf')).pages[7].text).toEqual(pages[7].text);
+      render(<DocumentChunkInspector chunks={chunks} />);
+      fireEvent.click(screen.getByRole('button', { name: 'Next' }));
+      expect(screen.getByRole('heading', { name: 'Heading 2' })).toBeInTheDocument();
+      fireEvent.change(screen.getByRole('combobox', { name: 'Jump to section' }), { target: { value: '7' } });
+      expect(screen.getByRole('heading', { name: 'Heading 8' })).toBeInTheDocument();
+      expect(screen.getByRole('heading', { name: 'Heading 8' }).nextElementSibling.textContent).toContain('    return 42;');
+      fireEvent.click(screen.getByRole('button', { name: 'Previous' }));
+      expect(screen.getByRole('heading', { name: 'Heading 7' })).toBeInTheDocument();
+      cleanup();
+
+      const store = {
+        playlists: [{ id: 'course-os', title: 'Operating Systems' }],
+        modules: [{ id: 'module-os', playlist_id: 'course-os', title: 'Basics' }],
+        items: [{ id: 'lesson-os', moduleId: 'module-os', playlist_id: 'course-os', title: 'Lesson',
+          primary_document: { id: 'lesson-pdf', title: 'Lesson PDF', pages, type: 'pdf' } }],
+      };
+      const materials = collectCourseLibraryMaterials(store, [
+        doc.data, { id: 'standalone', courseId: 'course-os', title: 'Course reference' },
+        { id: 'other', courseId: 'course-other', title: 'Unenrolled PDF' },
+      ]);
+      render(<StudySideDrawer isOpen activeTab="cheatsheets" materials={materials} />);
+      expect(screen.getByRole('button', { name: /Operating Systems PDF/ })).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: /Lesson PDF/ })).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: /Course reference/ })).toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: /Unenrolled PDF/ })).not.toBeInTheDocument();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it('persists all 150 pages and overlapping semantic chunks in IndexedDB without localStorage truncation, and extracts .docx cleanly', async () => {
@@ -134,8 +192,9 @@ describe('Lossless Multi-Page PDF Vault, Invalid PDF Purge & 1->100 Study Drawer
 
     const remaining = dbClient.getCachedMaterials();
     expect(remaining.some((m) => m.title === 'ReactNativeNotesForProfessionals')).toBe(true);
-    expect(remaining.some((m) => m.title === 'AlgorithmsNotesForProfessionals')).toBe(false);
-    expect(remaining.some((m) => m.title === 'ReactJSNotesForProfessionals')).toBe(false);
+    // A cold local vault does not prove a shared material was deleted.
+    expect(remaining.some((m) => m.title === 'AlgorithmsNotesForProfessionals')).toBe(true);
+    expect(remaining.some((m) => m.title === 'ReactJSNotesForProfessionals')).toBe(true);
   });
 
   it('navigates cleanly from page 1 to page 100 in StudySideDrawer and isolates annotations per page', async () => {

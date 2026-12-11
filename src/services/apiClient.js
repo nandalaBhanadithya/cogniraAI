@@ -5,6 +5,7 @@ const ALEX_CANONICAL_ID = 'student-alex-liu-2026';
 const ALEX_LEGACY_ID = 'usr-student-alex';
 
 export function getApiBaseUrl() {
+  if (import.meta.env?.MODE === 'demo') return '';
   const raw =
     typeof import.meta !== 'undefined' ? import.meta.env?.VITE_API_BASE_URL : '';
   return String(raw || '').trim().replace(/\/+$/, '');

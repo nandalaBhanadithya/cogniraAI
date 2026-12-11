@@ -1,5 +1,6 @@
 // netlify/functions/progress.mjs
 import { MongoClient } from 'mongodb';
+import { enrollmentPlaybackEnabled, staffRoles, verifiedAccount } from './lib/access.mjs';
 
 const DB_NAME = 'cogniraai_lms';
 let cachedClient = null;
@@ -67,10 +68,16 @@ export default async (req) => {
   const itemsCol = db.collection('playlist_items');
 
   if (req.method === 'GET') {
-    const rawStudentId =
+    let rawStudentId =
       url.searchParams.get('student_id') ||
       url.searchParams.get('studentId') ||
       'student-alex-liu-2026';
+    if (enrollmentPlaybackEnabled()) {
+      const account = await verifiedAccount(req, db);
+      if (!account) return Response.json({ error: 'Sign in to sync learning progress.' }, { status: 401 });
+      if (account.role === 'student') rawStudentId = account.id;
+      else if (!staffRoles.includes(account.role)) return Response.json({ error: 'Progress sync unavailable.' }, { status: 403 });
+    }
     const aliases = getStudentAliasList(rawStudentId);
     const [docs, pdfDocs] = await Promise.all([
       progressCol.find({ student_id: { $in: aliases } }).toArray(),

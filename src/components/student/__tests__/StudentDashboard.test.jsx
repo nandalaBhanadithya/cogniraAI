@@ -265,34 +265,19 @@ describe('DashboardErrorBoundary', () => {
   });
 });
 
-it('pauses course rotation on hover and focus and gives manual navigation a fresh interval', () => {
+it('keeps the course stable until the student navigates and wraps the manual controls', () => {
   vi.useFakeTimers();
   try {
     const courses = ['Python', 'DSA', 'Operating Systems'].map((title) => ({
       id: title, title, completionPct: 0, masteryPct: null, assignmentCounts: {}, target: { status: 'empty' },
     }));
     render(<StudentHomeCourses courses={courses} onResume={vi.fn()} />);
-    const card = screen.getByRole('region', { name: 'Continue Learning' });
-    const next = screen.getByRole('button', { name: 'Next course' });
-    const tick = (ms) => act(() => vi.advanceTimersByTime(ms));
-    tick(6000);
-    expect(screen.getByRole('article', { name: 'DSA' })).toBeInTheDocument();
-    fireEvent.mouseEnter(card);
-    tick(7000);
-    expect(screen.getByRole('article', { name: 'DSA' })).toBeInTheDocument();
-    fireEvent.focus(next);
-    fireEvent.mouseLeave(card);
-    tick(7000);
-    expect(screen.getByRole('article', { name: 'DSA' })).toBeInTheDocument();
-    fireEvent.click(next);
-    expect(screen.getByRole('article', { name: 'Operating Systems' })).toBeInTheDocument();
-    fireEvent.blur(next);
-    tick(4000);
+    act(() => vi.advanceTimersByTime(12000));
+    expect(screen.getByRole('article', { name: 'Python' })).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Previous course' }));
-    tick(2000);
-    expect(screen.getByRole('article', { name: 'DSA' })).toBeInTheDocument();
-    tick(4000);
     expect(screen.getByRole('article', { name: 'Operating Systems' })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Next course' }));
+    expect(screen.getByRole('article', { name: 'Python' })).toBeInTheDocument();
   } finally {
     vi.useRealTimers();
   }
@@ -332,14 +317,24 @@ describe('StudentWorkspace (Student Dashboard)', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Previous course' }));
     expect(screen.getByRole('article', { name: python.title })).toBeInTheDocument();
 
-    const progress = within(screen.getByRole('region', { name: 'Course Progress' }));
-    fireEvent.click(progress.getByRole('button', { name: /Python home test/ }));
-    expect(progress.getByRole('button', { name: /Design home test/ })).toHaveAttribute('aria-expanded', 'false');
-    fireEvent.click(progress.getByRole('button', { name: 'Launch Lecture' }));
-    expect(progress.queryByRole('img', { name: 'List and sequences locked' })).toBeNull();
-    fireEvent.click(progress.getByRole('button', { name: 'Show 1 locked lesson' }));
-    const locked = within(progress.getByRole('img', { name: 'List and sequences locked' }).closest('li'));
+    fireEvent.click(screen.getByRole('button', { name: 'My Courses' }));
+    expect(await screen.findByRole('region', { name: 'Cohort Rankings' })).toBeInTheDocument();
+    const quickLinks = screen.getByRole('button', { name: 'Quick course links' });
+    fireEvent.click(quickLinks);
+    const courseLinks = within(quickLinks.parentElement.parentElement).getByRole('list');
+    expect(within(courseLinks).getByRole('button', { name: python.title })).toBeInTheDocument();
+    expect(quickLinks).toHaveAttribute('aria-expanded', 'true');
+    fireEvent.keyDown(quickLinks, { key: 'Escape' });
+    expect(quickLinks).toHaveAttribute('aria-expanded', 'false');
+    fireEvent.click(within(screen.getByRole('article', { name: 'Course card Python home test' })).getByRole('button', { name: 'View Course' }));
+    const lessons = within(screen.getByRole('region', { name: 'Lessons' }));
+    fireEvent.click(lessons.getByRole('button', { name: 'Launch Lecture' }));
+    const locked = within(lessons.getByRole('img', { name: /List and sequences locked/ }).closest('li'));
     expect(locked.queryByRole('button')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Resources' }));
+    expect(within(screen.getByRole('region', { name: 'Resources' })).getByRole('img', { name: /List and sequences locked/ })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Progress' }));
+    expect(screen.getByRole('progressbar', { name: 'Course completion' })).toBeInTheDocument();
     expect(onLaunchTheater).toHaveBeenLastCalledWith(python.id, expect.objectContaining({ itemId: pythonLesson.id }));
   });
 
@@ -366,28 +361,38 @@ describe('StudentWorkspace (Student Dashboard)', () => {
       srsStage: 0,
     }]);
     const onLaunchTheater = vi.fn();
-    render(<StudentWorkspace studentId={studentId} allVideos={[]} onLaunchTheater={onLaunchTheater} />);
-    const agenda = within(await screen.findByRole('region', { name: 'Learning agenda' }));
-    expect(agenda.getAllByRole('listitem').map((row) => row.textContent)).toEqual([
+    const onSelectVideo = vi.fn();
+    const recommendation = { id: 'review-lesson', title: 'Review boundaries' };
+    render(<StudentWorkspace studentId={studentId} allVideos={[recommendation]} onLaunchTheater={onLaunchTheater}
+      onSelectVideo={onSelectVideo} onSeekTime={vi.fn()} formatTime={String}
+      aiRecommendations={[{ title: recommendation.title, targetVideoId: recommendation.id, reason: 'Practice the missed topic.' }]} />);
+    const due = within(await screen.findByRole('region', { name: 'Due Next' }));
+    expect(due.getAllByRole('listitem').map((row) => row.textContent)).toEqual([
       expect.stringContaining('Nearest deadline'), expect.stringContaining('Later deadline'),
     ]);
-    fireEvent.click(agenda.getByRole('button', { name: 'Open submission Nearest deadline' }));
+    fireEvent.click(due.getByRole('button', { name: 'Open assignment Nearest deadline' }));
     expect(onLaunchTheater).toHaveBeenLastCalledWith(playlist.id, { actionType: 'assignment', assignmentId: nearest.id });
 
-    fireEvent.click(agenda.getByRole('button', { name: 'Instructor Feedback' }));
-    fireEvent.click(agenda.getByText('Read feedback'));
-    expect(agenda.getByText('Add one more boundary case.')).toBeInTheDocument();
-    fireEvent.click(agenda.getByRole('button', { name: 'View graded work Reviewed assignment' }));
+    const feedback = within(screen.getByRole('region', { name: 'Recent Feedback' }));
+    expect(feedback.getByText('Add one more boundary case.')).toBeInTheDocument();
+    fireEvent.click(feedback.getByRole('button', { name: 'View feedback Reviewed assignment' }));
     expect(onLaunchTheater).toHaveBeenLastCalledWith(playlist.id, { actionType: 'assignment', assignmentId: reviewed.id });
 
-    fireEvent.click(agenda.getByRole('button', { name: 'Weekly Study Plan' }));
-    fireEvent.click(agenda.getByRole('button', { name: /Resume Video Plan lesson/i }));
+    const plan = within(screen.getByRole('region', { name: 'Study This Week' }));
+    fireEvent.click(plan.getByRole('button', { name: /Resume Video Plan lesson/i }));
     expect(onLaunchTheater).toHaveBeenLastCalledWith(playlist.id, expect.objectContaining({ itemId: lesson.id, actionType: 'video' }));
-    fireEvent.click(await agenda.findByRole('button', { name: 'Review Due flashcards' }));
-    expect(await screen.findByText(/Due Flashcards/i)).toBeInTheDocument();
+    fireEvent.click(plan.getByRole('button', { name: 'Watch Recommended for You' }));
+    expect(onSelectVideo).toHaveBeenCalledWith(recommendation);
+    fireEvent.click(screen.getByRole('button', { name: 'Home' }));
+    const study = within(await screen.findByRole('region', { name: 'Study This Week' }));
+    fireEvent.click(study.getByRole('button', { name: 'Review Flashcards due' }));
+    const library = within(await screen.findByRole('region', { name: 'Study Library' }));
+    expect(library.getByRole('button', { name: 'Flashcards' })).toHaveAttribute('aria-pressed', 'true');
+    fireEvent.click(library.getByRole('button', { name: 'My Notes' }));
+    expect(library.getByRole('heading', { name: 'My Notes' })).toBeInTheDocument();
   });
 
-  it('renders the Bento Grid overview without crashing with valid props', () => {
+  it('renders Home without crashing with valid props', () => {
     render(
       <StudentWorkspace
         activeVideo={{ id: 'v1', title: 'Intro to Deep Learning', instructor: 'Prof. Ng', duration: 600, chapters: [] }}
@@ -408,9 +413,8 @@ describe('StudentWorkspace (Student Dashboard)', () => {
       />
     );
 
-    expect(screen.getByRole('region', { name: 'Course Progress' })).toBeInTheDocument();
-    expect(screen.getAllByText('0 Days').length).toBeGreaterThanOrEqual(1);
-    expect(screen.getByText('Course Progress')).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: 'Home' })).toBeInTheDocument();
+    expect(screen.queryByRole('region', { name: 'Cohort Rankings' })).not.toBeInTheDocument();
   });
 
   it('renders safely when optional props are null/undefined/empty', () => {
@@ -434,9 +438,8 @@ describe('StudentWorkspace (Student Dashboard)', () => {
       />
     );
 
-    expect(screen.getByText(/Continue Learning/i)).toBeInTheDocument();
-    expect(screen.getAllByText('0 Days').length).toBeGreaterThanOrEqual(1);
-    expect(screen.getByText(/Course Progress/i)).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: 'Home' })).toBeInTheDocument();
+    expect(screen.getByRole('navigation', { name: 'Student navigation' })).toBeInTheDocument();
   });
 
   it('renders Left Sidebar on dashboard, hides in Quiz Arena, and scopes strictly by selectedPlaylistId', async () => {
@@ -459,15 +462,11 @@ describe('StudentWorkspace (Student Dashboard)', () => {
       />
     );
 
-    // Left Sidebar visible on Overview & strictly scoped to DSA
     expect(screen.getByLabelText('Student Workspace Sidebar')).toBeInTheDocument();
-    const progress = within(screen.getByRole('region', { name: 'Course Progress' }));
-    expect(progress.getByRole('button', { name: /^DSA/ })).toHaveAttribute('aria-expanded', 'true');
-    expect(progress.getByRole('button', { name: /^Python/ })).toHaveAttribute('aria-expanded', 'false');
-
-    // Navigate to Flashcards via Left Sidebar
-    fireEvent.click(screen.getByRole('button', { name: /Start Flashcard Drill/i }));
-    expect(screen.getByText(/Due Flashcards/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Study Library' }));
+    const library = within(screen.getByRole('region', { name: 'Study Library' }));
+    fireEvent.click(library.getByRole('button', { name: 'Flashcards' }));
+    expect(library.getByRole('button', { name: 'Flashcards' })).toHaveAttribute('aria-pressed', 'true');
 
     // An assessment view hides the sidebar during focused work.
     rerender(<StudentWorkspace allVideos={[]} requestedView={{ tab: 'assessments' }} />);

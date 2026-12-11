@@ -1,3 +1,4 @@
+import { SupportContext, useSupportSync } from './SupportDesk';
 import React, { useEffect, useMemo, useState } from 'react';
 import { Search, Volume2, ShieldAlert } from 'lucide-react';
 import DoubtThreadCard from './DoubtThreadCard';
@@ -21,7 +22,7 @@ import {
 const FILTER_OPTIONS = [
   { id: 'all', label: 'All' },
   { id: 'open', label: 'Unanswered' },
-  { id: 'answered', label: 'Answered' },
+  { id: 'answered', label: 'In Review' },
   { id: 'resolved', label: 'Resolved' },
 ];
 
@@ -32,11 +33,13 @@ export default function DoubtInbox({
   teacherName = 'Instructor',
   teacherId = '',
   onNotify,
+  onOpenContext,
 }) {
   // Unconditional top-level hooks
   const [statusFilter, setStatusFilter] = useState('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [version, setVersion] = useState(0);
+  useSupportSync(true, React.useCallback(() => setVersion((value) => value + 1), []));
   const [faqPromoteDraft, setFaqPromoteDraft] = useState(null);
 
   const activeCid = activeCourseId || playlists[0]?.id || playlists[0]?._id || 'general';
@@ -404,8 +407,16 @@ export default function DoubtInbox({
           </div>
         ) : (
           filteredThreads.map((thread) => (
-            <DoubtThreadCard
-              key={thread.id}
+            <div key={thread.id} className="space-y-2">
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                {thread.kind === 'inconsistency' && <span className="font-semibold">Content inconsistency</span>}
+                {thread.pendingSync && <span className="text-amber-700 dark:text-amber-300">Pending sync</span>}
+                <SupportContext row={thread} />
+                {thread.lectureId && onOpenContext && <button type="button" className="font-semibold text-indigo-600 underline" onClick={() => onOpenContext(thread)}>Edit lesson</button>}
+                {thread.status === 'open' && <button type="button" className="font-semibold text-indigo-600 underline"
+                  onClick={() => { markDoubtThreadResolved({ threadId: thread.id, status: 'answered' }); bump(); }}>Mark in review</button>}
+              </div>
+              <DoubtThreadCard
               thread={thread}
               activity={getStudentDoubtActivity({
                 courseId: activeCid,
@@ -417,7 +428,8 @@ export default function DoubtInbox({
               onPromoteToFaq={handlePromoteToFaq}
               onToggleMute={handleToggleMute}
               onReportSpam={handleReportSpam}
-            />
+              />
+            </div>
           ))
         )}
       </div>

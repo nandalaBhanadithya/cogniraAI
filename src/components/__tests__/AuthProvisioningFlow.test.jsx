@@ -74,6 +74,7 @@ describe('End-to-End User Provisioning, Password Hashing & Cross-Session Email O
       'Bhanadithya Nandala,bhanadithyanandala@gmail.com,STUDENT,DSA101',
     ].join('\n');
 
+    fireEvent.click(screen.getByRole('button', { name: 'Import Users' }));
     const fileInput = document.querySelector('input[type="file"][accept=".csv,.xlsx"]');
     const file = new File([csv], 'onboarding.csv', { type: 'text/csv' });
     Object.defineProperty(file, 'text', { value: async () => csv });
@@ -211,6 +212,7 @@ describe('End-to-End User Provisioning, Password Hashing & Cross-Session Email O
       'Bhanadithya Nandala,bhanadithyanandala@gmail.com,STUDENT,DSA101',
     ].join('\n');
 
+    fireEvent.click(screen.getByRole('button', { name: 'Import Users' }));
     const fileInput = document.querySelector('input[type="file"][accept=".csv,.xlsx"]');
     const file = new File([csv], 'onboarding.csv', { type: 'text/csv' });
     Object.defineProperty(file, 'text', { value: async () => csv });

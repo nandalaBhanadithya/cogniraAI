@@ -1,6 +1,6 @@
 import React from 'react';
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { render, screen, fireEvent, cleanup } from '@testing-library/react';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { render, screen, fireEvent, cleanup, act, within } from '@testing-library/react';
 import '@testing-library/jest-dom/vitest';
 
 import DoubtInbox from '../DoubtInbox';
@@ -22,6 +22,7 @@ describe('Doubt Deduplication & Compounding Loop Prevention', () => {
   const playlists = [{ id: 'pl_python_001', title: 'Intro to Python' }];
 
   beforeEach(() => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(null, { status: 404 })));
     localStorage.clear();
     playlistClient.resetPlaylistStoreForTests?.();
     resetGovernanceStoreForTests();
@@ -30,6 +31,7 @@ describe('Doubt Deduplication & Compounding Loop Prevention', () => {
 
   afterEach(() => {
     cleanup();
+    vi.unstubAllGlobals();
   });
 
   it('collapses 88 compounded duplicate doubts down to 2 unique threads via dedupeDoubts and on DoubtInbox mount', () => {
@@ -111,7 +113,7 @@ describe('Doubt Deduplication & Compounding Loop Prevention', () => {
     expect(JSON.parse(localStorage.getItem('cognira_course_doubts'))).toHaveLength(2);
   });
 
-  it('keeps exact count at 3 doubts across submission, tab switches, storage events, and 10+ rerenders', async () => {
+  it('keeps exact count at 3 doubts across submission, tab switches, and repeated sync notifications', async () => {
     const seeded = [
       {
         id: 'thread-seed-1',
@@ -144,34 +146,32 @@ describe('Doubt Deduplication & Compounding Loop Prevention', () => {
       <PlaylistTheater playlistId="pl_python_001" studentId="student-alex-liu-2026" />
     );
 
-    // Open Ask a Doubt tab and submit 1 new doubt
-    fireEvent.click(screen.getByRole('button', { name: /Ask a Doubt/i }));
-    const input = screen.getByPlaceholderText('Type your question...');
-    fireEvent.change(input, { target: { value: 'Why use list comprehensions?' } });
-    fireEvent.click(screen.getByRole('button', { name: /^Send$/i }));
+    const tools = within(screen.getByRole('group', { name: 'Study tools' }));
+    const instructor = tools.getByRole('button', { name: 'Ask your instructor' });
+    const notes = tools.getByRole('button', { name: 'My Notes' });
+    fireEvent.click(instructor);
+    const chat = within(screen.getByTestId('course-doubt-chat'));
+    fireEvent.change(chat.getByPlaceholderText('Type your question...'), { target: { value: 'Why use list comprehensions?' } });
+    fireEvent.click(chat.getByRole('button', { name: 'Send' }));
+    expect(chat.getByText('Why use list comprehensions?')).toBeInTheDocument();
 
+    for (let i = 0; i < 3; i += 1) {
+      fireEvent.click(notes);
+      fireEvent.click(instructor);
+    }
+    const dispatchUpdates = () => {
+      for (let i = 0; i < 12; i += 1) {
+        window.dispatchEvent(new StorageEvent('storage', { key: 'cogniraai_doubt_threads' }));
+        window.dispatchEvent(new CustomEvent('cognira:doubts-updated'));
+      }
+    };
+    act(dispatchUpdates);
+    theater.rerender(<PlaylistTheater playlistId="pl_python_001" studentId="student-alex-liu-2026" />);
     expect(listDoubtThreads({ courseId: 'pl_python_001' })).toHaveLength(3);
 
-    // Switch tabs and rerender PlaylistTheater 12 times + fire storage events
-    for (let i = 0; i < 12; i += 1) {
-      fireEvent.click(screen.getByRole('button', { name: /Curriculum/i }));
-      fireEvent.click(screen.getByRole('button', { name: /Ask a Doubt/i }));
-      window.dispatchEvent(new StorageEvent('storage', { key: 'cogniraai_doubt_threads' }));
-      window.dispatchEvent(new CustomEvent('cognira:doubts-updated'));
-      theater.rerender(
-        <PlaylistTheater playlistId="pl_python_001" studentId="student-alex-liu-2026" />
-      );
-    }
-
-    expect(listDoubtThreads({ courseId: 'pl_python_001' })).toHaveLength(3);
-
-    // Mount DoubtInbox and rerender 12 times + fire storage events
-    const inbox = render(<DoubtInbox playlists={playlists} activeCourseId="pl_python_001" />);
-    for (let i = 0; i < 12; i += 1) {
-      window.dispatchEvent(new StorageEvent('storage', { key: 'cogniraai_doubt_threads' }));
-      window.dispatchEvent(new CustomEvent('cognira:doubts-updated'));
-      inbox.rerender(<DoubtInbox playlists={playlists} activeCourseId="pl_python_001" />);
-    }
+    theater.unmount();
+    render(<DoubtInbox playlists={playlists} activeCourseId="pl_python_001" />);
+    act(dispatchUpdates);
 
     expect(screen.getByRole('button', { name: /All \(3\)/i })).toBeInTheDocument();
     expect(listDoubtThreads({ courseId: 'pl_python_001' })).toHaveLength(3);

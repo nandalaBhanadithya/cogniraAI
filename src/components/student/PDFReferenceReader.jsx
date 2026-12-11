@@ -1,3 +1,4 @@
+import SinglePagePdf from './SinglePagePdf';
 // src/components/student/PDFReferenceReader.jsx
 import React, { useState, useEffect } from 'react';
 import {
@@ -19,7 +20,8 @@ import {
   DEFAULT_STUDENT_ID,
 } from '../../services/dbClient';
 import { sanitizeStudyText } from '../../utils/sanitizeStudyText';
-import { getCourseBrandingConfig } from '../../services/playlistClient';
+import DocumentChunkInspector from './DocumentChunkInspector';
+import { getCourseBrandingConfig, getDocumentChunks } from '../../services/playlistClient';
 
 function parseStartPage(pageRef = '') {
   const m = String(pageRef).match(/(\d+)/);
@@ -53,6 +55,7 @@ export default function PDFReferenceReader({
   pdfUrl: propPdfUrl = '',
   totalPages = 4,
   conceptIndex = [],
+  documentChunks,
   initialPage = 1,
   userId = DEFAULT_STUDENT_ID,
   courseId = 'general',
@@ -61,13 +64,27 @@ export default function PDFReferenceReader({
   slides = [],
   downloadUrl = '',
   allowStudentDownload = false,
+  downloadOnly = false,
   previewOnly = false,
   embedded = false,
   onBack,
+  onReportIssue,
+  recoveryActions,
 }) {
   const isPrivileged = userRole === 'teacher' || userRole === 'admin';
   const isNotes = ['notes', 'txt', 'text', 'md'].includes(assetType);
   const courseBranding = getCourseBrandingConfig(courseId);
+  const [inspectChunks, setInspectChunks] = useState(false);
+  const [indexedChunks, setIndexedChunks] = useState([]);
+  useEffect(() => {
+    if (!inspectChunks || !isPrivileged || documentChunks?.length) return undefined;
+    let active = true;
+    getDocumentChunks({ documentId: pdfId, userRole }).then(({ chunks }) => {
+      if (active) setIndexedChunks(chunks || []);
+    });
+    return () => { active = false; };
+  }, [inspectChunks, isPrivileged, documentChunks, pdfId, userRole]);
+  const [pdfPageCount, setPdfPageCount] = useState(0);
   const [vaultTotalPages, setVaultTotalPages] = useState(0);
   const [vaultPages, setVaultPages] = useState([]);
   const [vaultBlobUrl, setVaultBlobUrl] = useState('');
@@ -79,10 +96,10 @@ export default function PDFReferenceReader({
     1,
     assetType === 'ppt' || assetType === 'docx'
       ? Number(slides?.length || totalPages || 1)
-      : Number(vaultTotalPages || totalPages || conceptIndex.length || 1)
+      : Number(pdfPageCount || vaultTotalPages || totalPages || conceptIndex.length || 1)
   );
   const [activePage, setActivePage] = useState(
-    Math.min(safeTotal, Math.max(1, Number(initialPage || 1)))
+    Math.max(1, Number(initialPage || 1))
   );
   const [zoomPct, setZoomPct] = useState(100);
   const [readPages, setReadPages] = useState([1]);
@@ -91,8 +108,8 @@ export default function PDFReferenceReader({
   const cleanTitle = sanitizeStudyText(title) || title || 'Reference Material';
 
   useEffect(() => {
-    setActivePage((prev) => Math.min(safeTotal, Math.max(1, prev)));
-  }, [safeTotal]);
+    if (!pdfUrl || pdfPageCount) setActivePage((prev) => Math.min(safeTotal, Math.max(1, prev)));
+  }, [safeTotal, pdfUrl, pdfPageCount]);
 
   useEffect(() => {
     if (isPrivileged) return undefined;
@@ -114,8 +131,9 @@ export default function PDFReferenceReader({
     let active = true;
     let createdUrl = '';
     setPdfLoadError('');
+    setVaultBlobUrl('');
 
-    // Convert base64 data: URLs directly into Blob URLs so <iframe> renders reliably with #page fragments
+    // Convert embedded PDFs into object URLs for the page renderer.
     if (propPdfUrl && String(propPdfUrl).startsWith('data:')) {
       try {
         const parts = String(propPdfUrl).split(',');
@@ -277,11 +295,11 @@ export default function PDFReferenceReader({
   const normalizedConcepts = (Array.isArray(conceptIndex) ? conceptIndex : []).map(
     (c, idx) => {
       const pageRef = c.pageRef || `Page ${idx + 1}`;
-      const startPage = c.startPage || parseStartPage(pageRef);
+      const startPage = c.pageStart || c.startPage || c.pageNumber || c.page_number || parseStartPage(pageRef);
       const rawBody = c.highlightSnippet || c.preview || c.text || '';
       return {
         id: c.chunk_id || c.id || `concept-${idx}`,
-        title: sanitizeStudyText(c.sectionTitle || c.title || `Section ${idx + 1}`),
+        title: sanitizeStudyText(c.sectionTitle || c.heading || c.title || `Section ${idx + 1}`),
         pageRef,
         startPage,
         summary: formatReadablePageText(rawBody),
@@ -472,6 +490,17 @@ export default function PDFReferenceReader({
             </div>
           )}
 
+          {onReportIssue && <button type="button" onClick={() => onReportIssue(activePage)}
+            className="self-start text-xs font-semibold text-indigo-600 underline dark:text-indigo-300">
+            Report a document issue
+          </button>}
+          {recoveryActions && <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 dark:border-slate-800 dark:bg-slate-900">
+            {(pdfLoadError || (!pdfUrl && !slides.length && !isNotes)) && (
+              <p className="mb-2 text-sm font-semibold">Original file unavailable for inline preview.</p>
+            )}
+            {recoveryActions}
+          </div>}
+
           {pdfLoadError && (
             <div
               role="alert"
@@ -494,7 +523,16 @@ export default function PDFReferenceReader({
             </div>
           )}
 
-          {assetType === 'ppt' || assetType === 'docx' ? (
+          {isPrivileged && assetType === 'pdf' && <details className="rounded-xl border border-slate-200 p-3 dark:border-slate-800"
+            onToggle={(event) => setInspectChunks(event.currentTarget.open)}>
+            <summary className="cursor-pointer text-sm font-semibold">Inspect indexed text for MCQs</summary>
+            {inspectChunks && <div className="mt-3"><DocumentChunkInspector key={pdfId} chunks={documentChunks?.length ? documentChunks : indexedChunks} /></div>}
+          </details>}
+          {downloadOnly && !slides.length ? (
+            <p className="rounded-xl border border-slate-200 p-4 text-sm dark:border-slate-800">
+              This document is available as an original download.
+            </p>
+          ) : assetType === 'ppt' || assetType === 'docx' ? (
             <div
               data-testid={assetType === 'docx' ? 'docx-readonly-viewer' : 'ppt-slide-viewer'}
               style={{ fontSize: `${Math.round((zoomPct / 100) * 15)}px` }}
@@ -522,20 +560,8 @@ export default function PDFReferenceReader({
               </p>
             </div>
           ) : pdfUrl ? (
-            <div
-              data-testid="pdf-binary-viewer"
-              className="flex-1 min-h-[480px] rounded-3xl overflow-hidden border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950"
-            >
-              <iframe
-                title={cleanTitle}
-                src={
-                  isPrivileged
-                    ? `${pdfUrl}#page=${activePage}&zoom=${zoomPct}`
-                    : `${pdfUrl}#page=${activePage}&zoom=${zoomPct}&toolbar=0&navpanes=0`
-                }
-                className="w-full h-full min-h-[520px] border-0"
-              />
-            </div>
+            <SinglePagePdf key={pdfUrl} url={pdfUrl} title={cleanTitle}
+              pageNumber={activePage} zoom={zoomPct} onPageCount={setPdfPageCount} />
           ) : assetType === 'notes' ? (
             <div
               data-testid="pdf-curated-summary"
@@ -581,16 +607,36 @@ export default function PDFReferenceReader({
           ) : (
             <div
               data-testid="pdf-original-unavailable"
-              className="flex-1 min-h-[420px] bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-8 flex flex-col items-center justify-center text-center space-y-3"
+              className="flex-1 min-h-[420px] bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-6 sm:p-8 flex flex-col items-center justify-center text-center space-y-4 overflow-y-auto"
             >
-              <p className="text-sm font-bold text-slate-800 dark:text-slate-200">
-                Original PDF file is unavailable for inline preview.
-              </p>
-              <p className="text-xs text-slate-500 dark:text-slate-400 max-w-md">
-                {isPrivileged
-                  ? 'Re-upload this PDF to restore its original binary view. Extracted text is reserved for MCQ generation.'
-                  : 'Please ask your instructor to re-upload the original PDF file.'}
-              </p>
+              <div className="space-y-1.5 max-w-md">
+                <p className="text-sm font-bold text-slate-800 dark:text-slate-200">
+                  Original PDF binary is not cached in this browser/session.
+                </p>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  {recoveryActions
+                    ? 'Re-upload or replace the PDF below to restore inline binary preview and sync it.'
+                    : 'You can inspect available section metadata in the Concept Index or ask your instructor to re-upload the original file.'}
+                </p>
+              </div>
+              {recoveryActions && <div className="w-full max-w-md text-left">{recoveryActions}</div>}
+              {activeConcept && (
+                <div className="w-full max-w-lg text-left rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-4 space-y-1.5">
+                  <div className="flex items-center justify-between gap-2 text-xs">
+                    <span className="font-bold text-indigo-600 dark:text-indigo-400">
+                      {activeConcept.title || `Section ${activePage}`}
+                    </span>
+                    <span className="font-mono text-[11px] text-amber-600 dark:text-amber-300">
+                      {activeConcept.pageRef || `Page ${activePage}`}
+                    </span>
+                  </div>
+                  {activeConcept.summary && (
+                    <p className="text-xs text-slate-600 dark:text-slate-300 whitespace-pre-wrap line-clamp-6">
+                      {activeConcept.summary}
+                    </p>
+                  )}
+                </div>
+              )}
             </div>
           )}
         </div>

@@ -1,3 +1,5 @@
+import { normalizeDocumentChunk } from '../utils/documentChunks';
+import { buildSemanticChunks } from './documentExtractor';
 import { documentIds, expandDocumentIds, lessonDocumentRecords, stripDocumentReferences } from '../utils/documentReferences.js';
 import { getStoredToken } from './authService.js';
 import { getStudentAliasIds } from './apiClient.js';
@@ -612,7 +614,7 @@ async function postDbGateway(body) {
       typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
         ? AbortSignal.timeout(4000)
         : undefined;
-    const token = body.action === 'save_attempt' ? getStoredToken() : '';
+    const token = ['save_attempt', 'save_material', 'list_course_materials', 'get_pdf_by_material'].includes(body.action) ? getStoredToken() : '';
     const res = await fetch(DB_GATEWAY_URL, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
@@ -820,6 +822,7 @@ export async function initHydrateFromDb(studentId = DEFAULT_STUDENT_ID) {
 
 export async function saveCourseMaterial({
   documentId = null,
+  replaceOriginal = false,
   title,
   subject,
   sourceType = 'pdf',
@@ -841,13 +844,18 @@ export async function saveCourseMaterial({
   moduleId = null,
   lectureId = null,
 }) {
-  if (userRole !== 'teacher') {
+  if (userRole !== 'teacher' && !(replaceOriginal && userRole === 'admin')) {
     return { error: 'Forbidden: Teacher role required.', status: 403 };
   }
 
   const id = documentId || generateId('mat');
   const resolvedCourseId = courseId || playlistId || null;
-  const normalizedPages = Array.isArray(pages) ? pages : [];
+  const prior = replaceOriginal ? await getPdfBinaryFromVault(id) : null;
+  const normalizedPages = Array.isArray(pages) && pages.length ? pages : prior?.pages || [];
+  const scope = { document_id: id, courseId: resolvedCourseId, moduleId, lectureId };
+  const sourceChunks = normalizedPages.length && sourceType === 'pdf'
+    ? buildSemanticChunks(normalizedPages) : chunks;
+  chunks = (sourceChunks || []).map((chunk, index) => normalizeDocumentChunk(chunk, index, scope));
   const resolvedPageCount = Math.max(1, Number(pageCount || normalizedPages.length || 1));
   const record = {
     _id: id,
@@ -862,7 +870,7 @@ export async function saveCourseMaterial({
     totalPages: resolvedPageCount,
     storedPageCount: normalizedPages.length,
     fileSize: Number(fileSize || 0),
-    chunkCount: chunks.length || 1,
+    chunkCount: chunks.length,
     mimeType,
     courseId: resolvedCourseId,
     playlistId: resolvedCourseId,
@@ -881,19 +889,11 @@ export async function saveCourseMaterial({
   if (resolvedCourseId) {
     db.coursePdfs = [record, ...(db.coursePdfs || []).filter((p) => (p._id || p.id) !== id)];
   }
-  if (Array.isArray(chunks) && chunks.length > 0) {
+  if (!replaceOriginal || normalizedPages.length) {
     const existingChunks = (db.documentChunks || []).filter((c) => c.document_id !== id);
-    const newChunks = chunks.map((ch, idx) => ({
-      _id: `${id}_chunk_${idx}`,
-      document_id: id,
-      filename: record.filename,
-      uploaded_by: uploadedBy,
-      page_number: ch.pageNumber || ch.page_number || 1,
-      chunk_index: ch.chunkIndex ?? ch.chunk_index ?? idx,
-      pageRef: ch.pageRef || `Page ${ch.pageNumber || 1}`,
-      text: ch.text || '',
-    }));
-    db.documentChunks = [...newChunks, ...existingChunks];
+    db.documentChunks = [...chunks.map((chunk, idx) => ({
+      ...chunk, _id: id + '_chunk_' + idx, filename: record.filename, uploaded_by: uploadedBy,
+    })), ...existingChunks];
   }
   writeFallbackDb(db);
 
@@ -907,9 +907,10 @@ export async function saveCourseMaterial({
     if (resolvedPdfUrl) {
       record.pdfUrl = resolvedPdfUrl;
       const latestDb = readFallbackDb();
-      latestDb.materials = latestDb.materials.map((m) =>
-        m.id === id ? { ...m, pdfUrl: resolvedPdfUrl } : m
-      );
+      for (const key of ['materials', 'libraryPdfs', 'coursePdfs']) {
+        latestDb[key] = (latestDb[key] || []).map((record) =>
+          (record.id || record._id) === id ? { ...record, pdfUrl: resolvedPdfUrl } : record);
+      }
       writeFallbackDb(latestDb);
     }
   }
@@ -957,34 +958,32 @@ export async function saveCourseMaterial({
     }
   }
 
-  try {
-    if (Array.isArray(chunks) && chunks.length > 0) {
-      await fetch('/api/documents/upload', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-user-role': userRole,
+  // Store the original in Supabase/IndexedDB and send serializable page data to the shared store.
+  const remoteVault = pdfVaultDoc && { ...pdfVaultDoc, arrayBuffer: undefined, pdfBuffer: undefined,
+    pdfBase64: !resolvedPdfUrl && pdfBase64?.length < 3_000_000 ? pdfBase64 : undefined };
+  let remote = await postDbGateway({
+    action: 'save_material', material: record, pdfVaultDoc: remoteVault,
+    chunks: replaceOriginal && !normalizedPages.length ? null : chunks, userRole,
+  });
+  if (replaceOriginal && record.pdfUrl) {
+    try {
+      const token = getStoredToken();
+      const response = await fetch('/api/documents/upload', {
+        method: 'POST', headers: {
+          'Content-Type': 'application/json', 'x-user-role': userRole,
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
         body: JSON.stringify({
-          document_id: id,
-          filename: record.filename,
-          uploaded_by: uploadedBy,
-          chunks,
-          material: record,
-          userRole,
+          document_id: id, filename: record.filename, material: record, replaceOriginal: true,
         }),
-      }).catch(() => {});
+        signal: AbortSignal.timeout(5000),
+      });
+      const result = await response.json();
+      if (response.ok && result.status === 'uploaded') remote = result;
+    } catch {
+      // The original stays in the local vault until the remote record can sync.
     }
-  } catch {
-    // ignore in offline/local mode
   }
-
-  const remote = await postDbGateway({
-    action: 'save_material',
-    material: record,
-    pdfVaultDoc,
-    userRole,
-  });
   if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
     window.dispatchEvent(
       new CustomEvent('cognira-materials-updated', { detail: { materialId: id } })
@@ -1224,12 +1223,7 @@ export async function savePdfBinaryToVault(pdfId, arrayBuffer, meta = {}) {
 export async function getPdfBinaryFromVault(pdfId) {
   if (!pdfId) return null;
   const idbDoc = await idbGetPdfVault(pdfId);
-  if (
-    idbDoc &&
-    (idbDoc.arrayBuffer || idbDoc.pdfBuffer || idbDoc.pdfBase64 || idbDoc.htmlContent)
-  ) {
-    return idbDoc;
-  }
+  if (idbDoc) return idbDoc;
   const vault = readPdfVaultFallback();
   return vault[pdfId] || idbDoc || null;
 }
@@ -1247,7 +1241,8 @@ export async function getOrFetchPdfBinary(pdfId, pdfUrlFallback = null, meta = {
   const mat = getCachedMaterials().find((m) => (m.id || m._id) === pdfId);
   const remoteUrl = pdfUrlFallback || local?.pdfUrl || mat?.pdfUrl || null;
   if (!remoteUrl) {
-    return { record: local || null, source: 'none' };
+    const shared = await getPdfByMaterial(pdfId);
+    return { record: shared || local || null, source: shared ? 'shared' : 'none' };
   }
 
   const res = await fetch(remoteUrl);
@@ -1256,6 +1251,7 @@ export async function getOrFetchPdfBinary(pdfId, pdfUrlFallback = null, meta = {
   }
   const arrayBuffer = await res.arrayBuffer();
   const cached = await savePdfBinaryToVault(pdfId, arrayBuffer, {
+    ...local,
     ...meta,
     title: meta.title || local?.title || mat?.title || 'Course PDF',
     totalPages: meta.totalPages || local?.totalPages || mat?.pageCount || 1,
@@ -1264,10 +1260,25 @@ export async function getOrFetchPdfBinary(pdfId, pdfUrlFallback = null, meta = {
   return { record: cached, source: 'cloud_cached' };
 }
 
+export async function hydrateCourseMaterials(courseIds) {
+  if (!courseIds.length) return [];
+  const remote = await postDbGateway({ action: 'list_course_materials', courseIds });
+  if (!Array.isArray(remote?.materials)) return [];
+  const db = readFallbackDb();
+  const deleted = getDeletedDocumentIds();
+  const incoming = new Map(remote.materials.filter((record) => !deleted.has(String(record.id || record._id)))
+    .map((record) => [record.id || record._id, record]));
+  for (const key of ['materials', 'libraryPdfs', 'coursePdfs']) {
+    db[key] = [...(db[key] || []).filter((record) => !incoming.has(record.id || record._id)), ...incoming.values()];
+  }
+  writeFallbackDb(db);
+  return remote.materials;
+}
+
 export async function getPdfByMaterial(materialId) {
   if (!materialId) return null;
   const idbDoc = await idbGetPdfVault(materialId);
-  if (idbDoc) return idbDoc;
+  if (idbDoc?.arrayBuffer || idbDoc?.pdfBuffer || idbDoc?.pdfBase64 || idbDoc?.htmlContent) return idbDoc;
 
   const remote = await postDbGateway({ action: 'get_pdf_by_material', materialId });
   if (remote?.found && remote.pdfVault) {
@@ -1275,7 +1286,7 @@ export async function getPdfByMaterial(materialId) {
     return remote.pdfVault;
   }
   const localVault = readPdfVaultFallback();
-  return localVault[materialId] || null;
+  return idbDoc || localVault[materialId] || null;
 }
 
 export async function savePdfAnnotations(materialId, annotationsJson) {

@@ -40,8 +40,8 @@ describe('StudentPlaylistView Privacy Isolation & 3x3 Cover-Card Grid', () => {
   });
 });
 
-describe('Hover-Only Left Sidebar', () => {
-  it('starts collapsed at w-16, expands to w-56 on hover, and collapses back on mouseLeave', () => {
+describe('Student navigation', () => {
+  it('keeps named desktop links and toggles the mobile menu', () => {
     render(
       <StudentWorkspace
         activeVideo={{ id: 'v1', title: 'Intro', instructor: 'Prof', duration: 300, chapters: [] }}
@@ -61,17 +61,14 @@ describe('Hover-Only Left Sidebar', () => {
     );
 
     const sidebar = screen.getByLabelText('Student Workspace Sidebar');
-    expect(sidebar).toHaveClass('w-16');
-    expect(sidebar).not.toHaveClass('w-56');
-    expect(screen.queryByText('Courses Enrolled')).not.toBeInTheDocument();
-
-    fireEvent.mouseEnter(sidebar);
-    expect(sidebar).toHaveClass('w-56');
-    expect(screen.getByText('Courses Enrolled')).toBeInTheDocument();
-    expect(screen.getByText('Quiz Analytics')).toBeInTheDocument();
-
-    fireEvent.mouseLeave(sidebar);
-    expect(sidebar).toHaveClass('w-16');
-    expect(screen.queryByText('Courses Enrolled')).not.toBeInTheDocument();
+    expect(sidebar).toHaveClass('md:flex', 'hidden');
+    const menu = screen.getByRole('button', { name: 'Menu' });
+    fireEvent.click(menu);
+    expect(menu).toHaveAttribute('aria-expanded', 'true');
+    expect(sidebar).toHaveClass('flex');
+    expect(screen.getByRole('button', { name: 'My Courses' })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Quiz Results' }));
+    expect(menu).toHaveAttribute('aria-expanded', 'false');
+    expect(sidebar).toHaveClass('hidden');
   });
 });

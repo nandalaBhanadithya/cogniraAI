@@ -124,6 +124,7 @@ describe('PDFReferenceReader Full-Screen Workspace, Concept Index & Shared Notep
     render(
       <PDFReferenceReader
         pdfId="pdf-dsa-1"
+        assetType="notes"
         title="Algorithms & Data Structures"
         totalPages={14}
         conceptIndex={[
@@ -178,9 +179,7 @@ describe('PDFReferenceReader Full-Screen Workspace, Concept Index & Shared Notep
       />
     );
     expect(screen.getByTestId('pdf-binary-viewer')).toBeInTheDocument();
-    expect(screen.getByTitle('CSS Layout Guide')).toHaveAttribute(
-      'src',
-      'https://example.com/sample.pdf#page=1&zoom=100'
-    );
+    expect(screen.getByTestId('pdf-binary-viewer').querySelector('canvas')).toHaveAttribute('aria-label', 'CSS Layout Guide, page 1');
+    expect(screen.getByTestId('pdf-binary-viewer').querySelector('iframe')).toBeNull();
   });
 });

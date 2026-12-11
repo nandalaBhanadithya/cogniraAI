@@ -26,11 +26,9 @@ function preserveLinesWithoutFlattening(rawText = '') {
   const cleanedLines = normalized
     .split('\n')
     .map((line) => {
-      const leading = line.match(/^[ \t]*/)?.[0] || '';
       const trimmed = line.trim();
       if (!trimmed) return '';
-      const cleaned = stripBoilerplateText(trimmed);
-      return cleaned ? `${leading}${cleaned}` : '';
+      return stripBoilerplateText(trimmed) ? line.trimEnd() : '';
     })
     .filter((line, idx, arr) => line !== '' || (idx > 0 && arr[idx - 1] !== ''));
   return cleanedLines.join('\n').replace(/\n+$/, '');
@@ -52,6 +50,7 @@ export function reconstructPageTextFromItems(items = []) {
         str,
         x: Number(tr[4] || 0),
         y: Number(tr[5] || 0),
+        width: Number(item?.width || 0),
         height: Math.abs(Number(tr[3] || item?.height || 10)),
       };
     })
@@ -59,13 +58,7 @@ export function reconstructPageTextFromItems(items = []) {
 
   if (normalized.length === 0) return { text: '', headings: [] };
 
-  // Sort top-to-bottom (descending PDF Y), then left-to-right (ascending X) within 3px tolerance
-  normalized.sort((a, b) => {
-    if (Math.abs(a.y - b.y) > 3) {
-      return b.y - a.y;
-    }
-    return a.x - b.x;
-  });
+  normalized.sort((a, b) => b.y - a.y || a.x - b.x);
 
   const minX = Math.min(...normalized.map((it) => it.x));
   const lines = [];
@@ -96,19 +89,15 @@ export function reconstructPageTextFromItems(items = []) {
     let prevEndX = null;
     for (const part of lineItems) {
       const txt = part.str;
-      if (
-        prevEndX !== null &&
-        part.x - prevEndX > 4 &&
-        !lineOut.endsWith(' ') &&
-        !txt.startsWith(' ')
-      ) {
-        lineOut += ' ';
+      const gap = prevEndX === null ? 0 : part.x - prevEndX;
+      if (gap > 2 && !lineOut.endsWith(' ') && !txt.startsWith(' ')) {
+        lineOut += gap > part.height * 2 ? '\t' : ' ';
       }
       lineOut += txt;
-      prevEndX = part.x + txt.length * 4;
+      prevEndX = part.x + (part.width || txt.length * part.height * 0.45);
     }
 
-    const collapsed = lineOut.replace(/[ \t]{2,}/g, ' ').trim();
+    const collapsed = lineOut.trim();
     const maxHeight = Math.max(...lineItems.map((i) => i.height || 10));
     if (collapsed.length >= 3 && collapsed.length <= 90 && maxHeight >= 13) {
       headings.push(collapsed);
@@ -116,10 +105,12 @@ export function reconstructPageTextFromItems(items = []) {
     return `${indentPrefix}${collapsed}`;
   });
 
-  const joined = lineTexts
-    .filter((l) => l.trim().length > 0)
-    .join('\n')
-    .replace(/\n+$/, '');
+  const joined = lineTexts.map((line, index) => {
+    const previous = lines[index - 1]?.[0];
+    const current = lines[index][0];
+    return previous && previous.y - current.y > Math.max(previous.height, current.height) * 1.65
+      ? '\n' + line : line;
+  }).join('\n');
 
   return {
     text: preserveLinesWithoutFlattening(joined),
@@ -456,7 +447,7 @@ export async function extractTextDocumentLossless(file, fileType = 'txt') {
 /**
  * Overlapping Semantic Chunker:
  * Partitions extracted pages into { chunkIndex, pageNumber, startPage, endPage, pageRef, heading, text, tokenEstimate }
- * with overlap across boundaries while preserving line breaks and indentation.
+ * with optional overlap within the same page, preserving line breaks and indentation.
  */
 export function buildSemanticChunks(
   pages = [],
@@ -465,61 +456,39 @@ export function buildSemanticChunks(
     overlapChars = DEFAULT_CHUNK_OVERLAP_CHARS,
   } = {}
 ) {
-  const validPages = (Array.isArray(pages) ? pages : [])
-    .map((p, idx) => ({
-      pageNumber: Number(p.pageNumber || idx + 1),
-      text: normalizeUnicodeAndLigatures(p.text || '').replace(/\n+$/, ''),
-      heading:
-        (Array.isArray(p.headings) && p.headings[0]) ||
-        p.heading ||
-        `Page ${Number(p.pageNumber || idx + 1)}`,
-    }))
-    .filter((p) => p.text.trim().length > 0);
-
-  if (validPages.length === 0) return [];
-
   const chunks = [];
-  let bufferText = '';
-  let startPage = validPages[0].pageNumber;
-  let endPage = validPages[0].pageNumber;
-  let currentHeading = validPages[0].heading;
-
-  const flushChunk = () => {
-    const trimmed = bufferText.replace(/\n+$/, '');
-    if (!trimmed.trim()) return;
-    const chunkIndex = chunks.length;
-    chunks.push({
-      chunkIndex,
-      pageNumber: startPage,
-      startPage,
-      endPage,
-      pageRef: startPage === endPage ? `Page ${startPage}` : `Pages ${startPage}–${endPage}`,
-      heading: currentHeading,
-      text: trimmed,
-      tokenEstimate: Math.max(1, Math.ceil(trimmed.length / 4)),
-    });
-  };
-
-  for (const page of validPages) {
-    if (!bufferText) {
-      startPage = page.pageNumber;
-      currentHeading = page.heading;
+  const limit = Math.max(1, Number(targetChars) || DEFAULT_CHUNK_TARGET_CHARS);
+  for (const [index, page] of (Array.isArray(pages) ? pages : []).entries()) {
+    const pageNumber = Number(page.pageNumber || index + 1);
+    const headings = new Set([...(page.headings || []), ...(page.heading ? [page.heading] : [])]);
+    let heading = headings.values().next().value || 'Page ' + pageNumber;
+    let lines = [];
+    let length = 0;
+    const flush = () => {
+      const text = lines.join('\n').trimEnd();
+      if (!text.trim()) return;
+      chunks.push({ chunkIndex: chunks.length, pageNumber, pageStart: pageNumber, pageEnd: pageNumber,
+        startPage: pageNumber, endPage: pageNumber, pageRef: 'Page ' + pageNumber,
+        heading, text, tokenEstimate: Math.ceil(text.length / 4) });
+    };
+    for (const line of normalizeUnicodeAndLigatures(page.text).split('\n')) {
+      if (headings.has(line.trim()) && line.trim() !== heading) {
+        flush();
+        heading = line.trim();
+        lines = [];
+        length = 0;
+      }
+      if (length > 0 && length + line.length > limit) {
+        flush();
+        // Overlap whole lines within a page only.
+        lines = overlapChars > 0 && lines.at(-1)?.trim() && lines.at(-1).length <= overlapChars ? [lines.at(-1)] : [];
+        length = lines.reduce((size, entry) => size + entry.length + 1, 0);
+      }
+      lines.push(line);
+      length += line.length + 1;
     }
-
-    if (bufferText && bufferText.length + page.text.length + 2 > targetChars) {
-      flushChunk();
-      const tail = overlapChars > 0 ? bufferText.slice(-overlapChars).replace(/^\n+|\n+$/g, '') : '';
-      bufferText = tail.trim() ? `${tail}\n${page.text}` : page.text;
-      startPage = page.pageNumber;
-      endPage = page.pageNumber;
-      currentHeading = page.heading;
-    } else {
-      bufferText = bufferText ? `${bufferText}\n\n${page.text}` : page.text;
-      endPage = page.pageNumber;
-    }
+    flush();
   }
-
-  flushChunk();
   return chunks;
 }
 
